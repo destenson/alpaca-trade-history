@@ -601,8 +601,15 @@ impl<'a> Report<'a> {
                             "hovertemplate": format!("{} close (est.): %{{y:$,.2f}}<extra></extra>", d.format("%a %m/%d"))}));
                     }
                 }
+                // the table's checkboxes: which strategies the whole-position curves add up (each one's legs)
+                let sel = leg_models.as_ref().filter(|_| r.groups.len() > 1).map(|lm| json!({
+                    "table": format!("t_read_{}_{}", i, j), "t_exp": r.groups.len(),
+                    "groups": r.groups.iter().enumerate().map(|(k, g)| {
+                        let gu: Vec<&crate::interpret::Unit> = g.units.iter().collect();
+                        json!({"key": format!("{}|{}", g.strategy, g.legs_label()), "t": k, "m": O::model_payload(&gu, lm).to_json()})
+                    }).collect::<Vec<_>>()}));
                 self.rp_views.push(json!({"kind": "pos", "fid": fid, "und": und, "x": super::jraw(&whole.x), "order": mp.to_json(), "pos": Value::Null, "net": 0.0, "um": Value::Null,
-                    "t_open": t_open, "t_mark": t_mark, "t_comb": Value::Null, "est": format!("est_rd_{}", i), "rows": [], "days": days}));
+                    "t_open": t_open, "t_mark": t_mark, "t_comb": Value::Null, "est": format!("est_rd_{}", i), "rows": [], "days": days, "sel": sel.unwrap_or(Value::Null)}));
             }
             // open closing orders: the P&L they lock in, and where today's value curve reaches it
             if !self.share {
