@@ -109,6 +109,16 @@ const el = (tag, attrs = {}, ...kids) => {
  */
 export function initStrategies(loadScript, acct) {
   const box = $('strat');
+  // where the explorer's scrolling boxes (the scanner's table) are scrolled to: a report redraw moves the
+  // explorer into the new report, which resets them, so they're put back (once the tab is visible)
+  const scrollMem = new Map();
+  box.addEventListener('scroll', (e) => { if (e.target !== box && e.target.nodeType === 1) scrollMem.set(e.target, [e.target.scrollTop, e.target.scrollLeft]); }, { capture: true, passive: true });
+  function restoreScroll() {
+    for (const [n, [t, l]] of scrollMem) {
+      if (!box.contains(n)) { scrollMem.delete(n); continue; }
+      if (n.offsetParent !== null && (n.scrollTop !== t || n.scrollLeft !== l)) { n.scrollTop = t; n.scrollLeft = l; }
+    }
+  }
   if (!box) return { mount() {}, shown() {} };
   const st = {
     pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
@@ -1365,6 +1375,7 @@ export function initStrategies(loadScript, acct) {
       box.hidden = false;
       const notes = root.querySelector('section.tab#notes');
       if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);
+      restoreScroll();
       fillSymbols();
     },
     /** Open order `id` in the explorer to change it (the Orders tab's Explore button). False
@@ -1386,6 +1397,7 @@ export function initStrategies(loadScript, acct) {
     /** The report switched to tab `id`. */
     shown(id) {
       if (id !== TAB) return;
+      restoreScroll();
       fillSymbols();
       if (!st.und && !st.pendingEdit) {
         build();

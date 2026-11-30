@@ -236,6 +236,20 @@ function drawVisible() {
   const setH = () => root.style.setProperty('--nav-h', nav.getBoundingClientRect().height + 'px');
   if (nav) { setH(); if (typeof ResizeObserver === 'function') { const ro = new ResizeObserver(setH); ro.observe(nav); ac.signal.addEventListener('abort', () => ro.disconnect()); } }
 }
+// where each scrolling table (.tablewrap) is scrolled to, so a live redraw puts it back (a hidden tab's
+// tables are put back when the tab shows)
+let wrapPos = {};
+on(root, 'scroll', (e) => {
+  const w = e.target;
+  const t = w.classList && w.classList.contains('tablewrap') && w.querySelector('table[id]');
+  if (t) wrapPos[t.id] = [w.scrollTop, w.scrollLeft];
+}, true);
+function restoreWraps() {
+  root.querySelectorAll('.tablewrap').forEach((w) => {
+    const t = w.querySelector('table[id]'), p = t && wrapPos[t.id];
+    if (p && w.offsetParent !== null && (w.scrollTop !== p[0] || w.scrollLeft !== p[1])) { w.scrollTop = p[0]; w.scrollLeft = p[1]; }
+  });
+}
 function show(id) {
   const secs = root.querySelectorAll('section.tab');
   if (!byId(id)) id = secs[0] && secs[0].id;
@@ -244,6 +258,7 @@ function show(id) {
   if (EMBEDDED) host.onTab(id);
   else try { localStorage.setItem('aa-tab', id); } catch (e) {}
   requestAnimationFrame(drawVisible);
+  restoreWraps();
 }
 root.querySelectorAll('nav a').forEach(a => a.addEventListener('click', e => {
   e.preventDefault();
@@ -771,6 +786,7 @@ function captureState() {
     const tr = cb.closest('tr'), t = cb.closest('table');
     (s.off[t.id] ||= []).push(`${tr.cells[0].dataset.v}|${tr.cells[1].dataset.v}`);
   });
+  s.wrap = { ...wrapPos };
   return s;
 }
 function applyState(s) {
@@ -805,6 +821,8 @@ function applyState(s) {
     iv.value = v[1];
     iv.dispatchEvent(new Event('input', { bubbles: true }));
   }
+  wrapPos = { ...(s.wrap || {}) };
+  restoreWraps();
   if (s.y > 0) { const go = () => window.scrollTo(0, s.y); go(); requestAnimationFrame(go); }
 }
 let start = null;
