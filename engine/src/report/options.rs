@@ -433,7 +433,9 @@ impl<'a> Report<'a> {
                     r.contract.clone()
                 };
                 tb.push_grouped(vec![Cell::s(&r.und), Cell::s(contract), Cell::F(r.qty), Cell::of(r.iv), Cell::F(r.d), Cell::F(r.g), Cell::F(r.t), Cell::F(r.v)], &r.und, total);
-                tb.badge("Contract", if total { self.und_badge(&r.und) } else { self.exp_badge(&[r.sym.as_str()]) });
+                if !total {
+                    tb.badge("Contract", self.exp_badge(&[r.sym.as_str()]));
+                }
             }
             html_g = format!(
                 "<figure class=\"card wide\"><h3>Open option Greeks</h3><p class=\"sub\">Position Greeks from Alpaca snapshots, totalled per underlying: ▸ shows the contracts and shares behind a total. Δ in share-equivalents; Θ is dollars per day; vega is dollars per 1 vol point.</p>{}</figure>",
