@@ -1715,11 +1715,16 @@ function renderCancelled() {
 // ------------------------------------------------------------------- scrollable tables and the wheel
 // While the wheel is scrolling the page, a scrollable table that comes under the pointer doesn't take the
 // wheel straight away: the page keeps scrolling until the pointer has been over that table for half a second,
-// or the wheel has paused for half a second. Applies to every scroll box holding a table, on every tab.
+// or the wheel has paused for half a second. Once a table has the wheel, it keeps it only while the pointer is
+// on it and it can still scroll that way: the moment the pointer leaves it (or it reaches its end), the page
+// scrolls again. Applies to every scroll box holding a table, on every tab.
 const WHEEL_HANDOVER_MS = 500;
 let pageWheelAt = -Infinity;      // last wheel step that scrolled the page
+let wheelAt = -Infinity;          // last wheel step of any kind
 let wheelBox = null, wheelBoxSince = 0;   // the table scroll box under the pointer, and since when
-let pageGlide = null;             // { target, until }: where the page is gliding to for steps redirected here
+let capturedBox = null;           // the table that has the wheel; let go when the pointer leaves it
+let releasedBox = null;           // a table just let go, that the browser may still be sending this run of steps to
+let pageGlide = null;             // { left, top, until }: where the page is gliding to for steps scrolled here
 function canScroll(el, dx, dy) {
   const cs = getComputedStyle(el);
   if (dy) {
@@ -1733,26 +1738,15 @@ function isTableBox(el) {
   const cs = getComputedStyle(el);
   return /(auto|scroll)/.test(cs.overflowY + cs.overflowX) && !!el.querySelector('table');
 }
-window.addEventListener('wheel', (e) => {
-  if (e.ctrlKey || e.defaultPrevented) return;              // pinch / ctrl-zoom: leave alone
-  const now = performance.now();
-  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
-  let dx = e.deltaX * unit, dy = e.deltaY * unit;
-  if (Math.abs(dy) >= Math.abs(dx)) dx = 0; else dy = 0;    // the axis the step is mostly along
-  if (!dx && !dy) return;
-  // the table box under the pointer (if any), and whether something inside the page would take this step
-  let box = null, taker = null;
-  for (let el = e.target instanceof Element ? e.target : null; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
-    if (!box && isTableBox(el)) box = el;
-    if (!taker && canScroll(el, dx, dy)) taker = el;
-    if (box && taker) break;
-  }
-  if (box !== wheelBox) { wheelBox = box; wheelBoxSince = now; }
-  if (!taker || !box || !box.contains(taker)) { pageWheelAt = now; pageGlide = null; return; }   // the page (or a non-table box) scrolls as usual
-  if (now - pageWheelAt >= WHEEL_HANDOVER_MS || now - wheelBoxSince >= WHEEL_HANDOVER_MS) return;  // the table takes it
-  // still scrolling the page: keep this step for the page instead of the table
+function releaseTable() {
+  if (!capturedBox) return;
+  capturedBox.removeEventListener('mouseleave', releaseTable);
+  releasedBox = capturedBox;
+  capturedBox = null;
+}
+// scroll the page by one wheel step here, instead of leaving the step to the browser
+function scrollPageBy(e, dx, dy, now) {
   e.preventDefault();
-  pageWheelAt = now;
   const se = document.scrollingElement || document.documentElement;
   const coarse = e.deltaMode !== 0 || Math.abs(dx + dy) >= 50;   // a mouse-wheel notch, not a touchpad's fine steps
   if (!coarse) { pageGlide = null; scrollBy(dx, dy); return; }
@@ -1761,4 +1755,36 @@ window.addEventListener('wheel', (e) => {
   const top = Math.max(0, Math.min(se.scrollHeight - innerHeight, (gliding ? pageGlide.top : scrollY) + dy));
   pageGlide = { left, top, until: now + 350 };
   scrollTo({ left, top, behavior: 'smooth' });
+}
+window.addEventListener('wheel', (e) => {
+  if (e.ctrlKey || e.defaultPrevented) return;              // pinch / ctrl-zoom: leave alone
+  const now = performance.now();
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
+  let dx = e.deltaX * unit, dy = e.deltaY * unit;
+  if (Math.abs(dy) >= Math.abs(dx)) dx = 0; else dy = 0;    // the axis the step is mostly along
+  if (!dx && !dy) return;
+  if (now - wheelAt >= WHEEL_HANDOVER_MS) releasedBox = null;   // a new run of steps: the browser starts afresh
+  wheelAt = now;
+  // the table box under the pointer (if any), and whether something inside the page would take this step
+  let box = null, taker = null;
+  for (let el = e.target instanceof Element ? e.target : null; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+    if (!box && isTableBox(el)) box = el;
+    if (!taker && canScroll(el, dx, dy)) taker = el;
+    if (box && taker) break;
+  }
+  if (box !== wheelBox) { wheelBox = box; wheelBoxSince = now; }
+  if (capturedBox && capturedBox !== box) releaseTable();   // in case the leave went unseen
+  const toTable = taker && box && box.contains(taker);
+  if (toTable && (box === capturedBox || now - pageWheelAt >= WHEEL_HANDOVER_MS || now - wheelBoxSince >= WHEEL_HANDOVER_MS)) {
+    if (box !== capturedBox) {                               // the table takes the wheel, until the pointer leaves it
+      releaseTable();
+      capturedBox = box;
+      box.addEventListener('mouseleave', releaseTable);
+    }
+    releasedBox = null;
+    return;
+  }
+  pageWheelAt = now;
+  if (toTable || box === capturedBox || (releasedBox && !taker)) { scrollPageBy(e, dx, dy, now); return; }   // the page's step: make sure the table can't keep it
+  pageGlide = null;                                          // the page (or a non-table box) scrolls as usual
 }, { capture: true, passive: false });
