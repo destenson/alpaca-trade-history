@@ -1367,13 +1367,29 @@ export function initStrategies(loadScript, acct) {
       if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);
       fillSymbols();
     },
+    /** Open order `id` in the explorer to change it (the Orders tab's Explore button). False
+     *  when the explorer can't show it (not an opening order, or legs in several expirations). */
+    edit(id) {
+      const x = openingOrders().find((o) => o.id === id);
+      if (!x || x.exps.length > 1) return false;
+      st.pendingEdit = x.und;
+      document.querySelector('#report nav a[data-tab="' + TAB + '"]')?.click();
+      (async () => {
+        try {
+          if (st.und !== x.und) { $('sSym').value = x.und; await loadUnderlying(x.und); }
+          if (st.und === x.und) await loadOrder(x, 'edit');
+        } finally { st.pendingEdit = null; }
+        box.scrollIntoView({ block: 'start' });
+      })();
+      return true;
+    },
     /** The report switched to tab `id`. */
     shown(id) {
       if (id !== TAB) return;
       fillSymbols();
-      if (!st.und) {
+      if (!st.und && !st.pendingEdit) {
         build();
-        fillSymbols().then((held) => { if (!st.und && held.length) { $('sSym').value = held[0]; loadUnderlying(held[0]); } });
+        fillSymbols().then((held) => { if (!st.und && !st.pendingEdit && held.length) { $('sSym').value = held[0]; loadUnderlying(held[0]); } });
         return;
       }
       requestAnimationFrame(update);

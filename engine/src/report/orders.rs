@@ -81,13 +81,21 @@ fn order_btn(o: &PendingOrder, v: Option<f64>, prefill: Option<f64>, est: bool) 
     }
 }
 
-/// Edit and Cancel buttons for one order, like the Strategy explorer's: Edit opens the order there to
-/// change it, Cancel goes to the change popup's cancel confirmation. Shown only inside the web app.
+/// Edit, Explore and Cancel buttons for one order: Edit opens the change popup, Explore
+/// switches to the Strategy explorer with the order loaded to change it (opening option orders in
+/// one expiration, what the explorer can show), Cancel goes to the change popup's cancel confirmation.
+/// Shown only inside the web app.
 fn order_actions(o: &PendingOrder) -> String {
     let Cell::Order(_, id, refs) = order_cell(o, px(o.net, o.net_is_estimate), None) else { return String::new() };
+    let exps: std::collections::BTreeSet<_> = o.legs.iter().filter_map(|l| crate::occ::parse_occ(&l.symbol).map(|c| c.expiry)).collect();
+    let explore = if o.is_option && o.legs.iter().all(|l| l.intent == "open") && o.order_type == "limit" && exps.len() == 1 && o.legs.iter().all(|l| crate::occ::parse_occ(&l.symbol).is_some()) {
+        format!("<button type=\"button\" class=\"ord-act\" data-act=\"explore\" data-oid=\"{}\" title=\"Open this order in the Strategy explorer to change it\">Explore</button>", esc(&id))
+    } else {
+        String::new()
+    };
     format!(
-        "<span class=\"ord-acts\"><button type=\"button\" class=\"ord-act\" data-act=\"edit\" data-oid=\"{0}\" data-ref=\"{1}\" title=\"Change or replace this order in the Strategy explorer\">Edit</button><button type=\"button\" class=\"ord-act\" data-act=\"kill\" data-oid=\"{0}\" data-ref=\"{1}\" title=\"Cancel this order at Alpaca\">Cancel</button></span>",
-        esc(&id), esc(&refs))
+        "<span class=\"ord-acts\"><button type=\"button\" class=\"ord-act\" data-act=\"edit\" data-oid=\"{0}\" data-ref=\"{1}\" title=\"Change this order's limit price\">Edit</button>{2}<button type=\"button\" class=\"ord-act\" data-act=\"kill\" data-oid=\"{0}\" data-ref=\"{1}\" title=\"Cancel this order at Alpaca\">Cancel</button></span>",
+        esc(&id), esc(&refs), explore)
 }
 
 fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {

@@ -259,6 +259,8 @@ on(document, 'click', (e) => {
   if (!b || !EMBEDDED) return;
   let ref = {};
   try { ref = JSON.parse(b.dataset.ref || '{}'); } catch (_) {}
+  // Explore: the one button that switches tabs, on purpose (it opens the order in the explorer)
+  if (b.dataset.act === 'explore') { host.editInExplorer?.(b.dataset.oid); return; }
   if (b.dataset.act === 'kill') ref.kill = true;
   host.editOrder({ id: b.dataset.oid, ref });
 });

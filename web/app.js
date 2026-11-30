@@ -1078,6 +1078,8 @@ const host = {
     if (switched) autoRefresh();
   },
   editOrder: (d) => openOrderDialog(d),
+  // an order's Explore button on the Orders tab: open it in the strategy explorer to change it
+  editInExplorer: (id) => strategies.edit(id),
   theme: (t) => setTheme(t),
   logIds: logCharts,
   log(id, on) {
