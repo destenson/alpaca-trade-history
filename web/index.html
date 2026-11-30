@@ -35,6 +35,25 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div id="sHeldL" class="sheld" hidden><span class="sgname">Held</span><span id="sHeld"></span></div>
     </div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>
+    <details id="sScan" class="sscan">
+      <summary>Scan the chain for strategies</summary>
+      <div class="srow sscanin">
+        <label title="Leave empty for any">Max loss ($)<input id="scMaxLoss" type="number" step="50" min="0" inputmode="decimal" placeholder="any"></label>
+        <label title="Leave empty for any">Min chance of profit (%)<input id="scMinPop" type="number" step="5" min="0" max="100" inputmode="decimal" placeholder="any"></label>
+        <div class="sfield"><span class="slabel">Price at</span><div class="sseg" role="group" aria-label="Price the candidates at"><button type="button" id="scNat" class="on">Natural</button><button type="button" id="scMid">Mid</button></div></div>
+        <button type="button" id="scRun" class="primary" disabled>Scan</button>
+        <button type="button" id="scStop" hidden>Stop</button>
+      </div>
+      <p id="scStatus" class="muted" role="status" aria-live="polite"></p>
+      <div class="sscanwrap"><table class="sscant" hidden><thead><tr>
+        <th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th>
+        <th data-k="maxP" class="num">Max profit</th><th data-k="maxL" class="num">Max loss</th><th data-k="rr" class="num">Reward / risk</th>
+        <th data-k="pop" class="num">Chance of profit</th><th data-k="ev" class="num">Expected P/L</th></tr></thead><tbody id="scRows"></tbody></table></div>
+      <p class="fine">Defined-risk strategies only (the most you can lose is known), expirations up to 60 days, quantity 1, every leg with a
+        live bid and ask. Chance of profit and expected P/L assume the price at expiration is lognormal at the at-the-money implied
+        volatility of that expiration, with no drift. Because the market prices out-of-the-money options (puts especially) above that
+        flat volatility, selling them tends to rank well: treat the ranking as a starting point. Click a row to load it below.</p>
+    </details>
     <div id="stratPick" class="spick" aria-label="Strategies"></div>
     <div class="srow sinputs">
       <div class="sfield"><span class="slabel">Side</span><div class="sseg" role="group" aria-label="Buy or sell the strategy"><button type="button" id="sSideBuy">Buy</button><button type="button" id="sSideSell">Sell</button></div></div>

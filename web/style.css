@@ -186,6 +186,24 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .slimit .sinline { align-items: center; }
 #strat .sorder > button:not(.primary) { padding: 8px 12px; }
 #strat .sorder #sNote { flex: 1 1 100%; }
+#strat .sscan { border: 1px solid var(--ring); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; }
+#strat .sscan > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+#strat .sscan[open] > summary { margin-bottom: 10px; }
+#strat .sscanin label { flex: 0 0 170px; }
+#strat .sscanin > button { padding: 8px 16px; }
+#strat .sscanwrap { max-height: 460px; overflow: auto; }
+#strat .sscant { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+#strat .sscant th { position: sticky; top: 0; background: var(--surface); text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
+  padding: 5px 8px 5px 0; border-bottom: 1px solid var(--grid); cursor: pointer; user-select: none; white-space: nowrap; }
+#strat .sscant th[aria-sort] { color: var(--ink); }
+#strat .sscant th[aria-sort="descending"]::after { content: " ▼"; }
+#strat .sscant th[aria-sort="ascending"]::after { content: " ▲"; }
+#strat .sscant td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; background: none; }
+#strat .sscant .num { text-align: right; }
+#strat .sscant tbody tr { cursor: pointer; }
+#strat .sscant tbody tr:hover td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+#strat .sscant td.gain { color: var(--ok); }
+#strat .sscant td.loss { color: var(--err); }
 #strat .slive { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 10px; }
 #strat .sliveh { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 #strat .sqchart { min-height: 220px; min-width: 0; }

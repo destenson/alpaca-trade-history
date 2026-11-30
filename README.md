@@ -45,6 +45,12 @@ much the mid has moved in the last minute. Your limit price follows the mid unti
 limit line; **Place order…** opens the same review-and-confirm popup as the order editor, with that limit
 filled in, and sends one multi-leg order for the option legs (shares are not part of the order).
 
+**Scan the chain for strategies** ranks every defined-risk strategy (each sold call or put covered by a bought
+one) across the expirations up to 60 days out, priced at the natural price or the mid, with max profit and
+loss, reward/risk, chance of profit and expected P/L. The last two assume a lognormal price at expiration at
+that expiration's at-the-money implied volatility, with no drift. Filter by max loss and minimum chance of
+profit, sort by any column, and click a row to load it into the builder.
+
 ## Using it
 
 Open the [web app](https://destenson.github.io/alpaca-trade-history/), paste an Alpaca API key and secret

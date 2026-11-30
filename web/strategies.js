@@ -236,6 +236,8 @@ export function initStrategies(loadScript, acct) {
       const exps = Object.keys(chain).sort();
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {};
+      sc.run++; sc.rows = []; sc.qcache = {}; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
+      $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
       // first expiration at least a week out (the nearest one when there is none)
       st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
       $('sExp').replaceChildren(...exps.map((e) => el('option', { value: e, text: expLabel(e) })));
@@ -685,6 +687,180 @@ export function initStrategies(loadScript, acct) {
       mid: single ? Math.abs(mid) : mid, natural: single ? Math.abs(nat) : nat,
       prefill: Math.round((single ? Math.abs(per(limitOf(n))) : per(limitOf(n))) * 100) / 100,
       maxloss: pay.maxL,
+    });
+  }
+
+
+  // ------------------------------------------------------------------ scanner
+  // Every defined-risk strategy on the listed, quoted contracts of each expiration up to 60 days out, both
+  // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
+  const sc = { run: 0, rows: [], key: 'ev', dir: -1, price: 'nat', qcache: {} };
+  const SCAN_DAYS = 60, SCAN_STRIKES = 30, SCAN_KEEP = 300;
+  const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
+  function strikeCombos(id, ks, spot) {
+    const n = ks.length, out = [];
+    const lo = ks.filter((k) => k <= spot), hi = ks.filter((k) => k >= spot);
+    const W = 8;
+    switch (id) {
+      case 'call': case 'put': for (const k of ks) out.push([k]); break;
+      case 'straddle': for (const k of ks) out.push([k, k]); break;
+      case 'call-vert': case 'call-ratio':
+        for (let i = 0; i < n; i++) for (let j = i + 1; j <= Math.min(n - 1, i + W); j++) out.push([ks[i], ks[j]]); break;
+      case 'put-vert': case 'put-ratio':
+        for (let i = 0; i < n; i++) for (let j = i + 1; j <= Math.min(n - 1, i + W); j++) out.push([ks[j], ks[i]]); break;
+      case 'strangle': case 'risk-reversal': for (const p of lo) for (const c of hi) if (p < c) out.push([p, c]); break;
+      case 'iron-condor':
+        for (const p2 of lo) for (const c1 of hi) {
+          if (!(p2 < c1)) continue;
+          const i = ks.indexOf(p2), j = ks.indexOf(c1);
+          for (let w = 1; w <= 5 && i - w >= 0 && j + w < n; w++) out.push([ks[i - w], p2, c1, ks[j + w]]);
+        }
+        break;
+      case 'iron-fly':
+        for (let i = 0; i < n; i++) for (let w = 1; w <= 6 && i - w >= 0 && i + w < n; w++) out.push([ks[i - w], ks[i], ks[i], ks[i + w]]); break;
+      case 'call-fly':
+        for (let i = 0; i < n; i++) for (let w = 1; w <= 6 && i - w >= 0 && i + w < n; w++) out.push([ks[i - w], ks[i], ks[i + w]]); break;
+      case 'put-fly':
+        for (let i = 0; i < n; i++) for (let w = 1; w <= 6 && i - w >= 0 && i + w < n; w++) out.push([ks[i + w], ks[i], ks[i - w]]); break;
+      default: break;
+    }
+    return out;
+  }
+  function scanExp(exp, quotes, spot, limits) {
+    const chain = st.chain[exp];
+    const T = Math.max(dteOf(exp), 0.5) / 365;
+    const q = (t, k) => quotes[chain[t].get(k)];
+    const ok = (x) => x && x.bid > 0 && x.ask > 0;
+    // at-the-money IV of this expiration
+    const all = [...chain.C.keys()].sort((a, b) => a - b);
+    if (!all.length) return [];
+    const atm = nearest(all, spot);
+    const iv = q('C', atm)?.iv || q('P', atm)?.iv;
+    if (!iv) return [];
+    const sig = iv * Math.sqrt(T);
+    // strikes quoted on both sides within two standard deviations, thinned to at most SCAN_STRIKES
+    let ks = all.filter((k) => ok(q('C', k)) && ok(q('P', k)) && Math.abs(Math.log(k / spot)) <= 2 * sig);
+    if (ks.length > SCAN_STRIKES) {
+      const step = ks.length / SCAN_STRIKES, i0 = ks.indexOf(nearest(ks, spot));
+      const keep = new Set();
+      for (let i = i0; i < ks.length; i += step) keep.add(ks[Math.round(i)]);
+      for (let i = i0; i >= 0; i -= step) keep.add(ks[Math.round(i)]);
+      ks = ks.filter((k) => keep.has(k));
+    }
+    const ev0 = (t, k) => bs(spot, k, T, iv, t, 0);   // expected payoff per share
+    const out = [];
+    for (const s0 of STRATEGIES) {
+      if (s0.legs.some((l) => l.t === 'S')) continue;
+      for (const ksets of strikeCombos(s0.id, ks, spot)) {
+        for (const side of ['buy', 'sell']) {
+          const sign = side === 'buy' ? 1 : -1;
+          // defined risk: every sold call and every sold put is covered by a bought one
+          if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
+          let net = 0, exp0 = 0;
+          const legs = s0.legs.map((l, i) => {
+            const x = q(l.t, ksets[i]), r = l.q * sign;
+            const p = sc.price === 'mid' ? (x.bid + x.ask) / 2 : (r > 0 ? x.ask : x.bid);
+            net += r * p; exp0 += r * ev0(l.t, ksets[i]);
+            return { t: l.t, q: r, strike: ksets[i], cost: 0 };
+          });
+          const a = analyze(legs, -net * 100);
+          if (a.maxL === null || !(a.maxP === null || a.maxP > 0.5) || a.maxL > -0.5) continue;
+          if (limits.maxLoss != null && -a.maxL > limits.maxLoss) continue;
+          // chance of profit: the stretches between breakevens where the P/L is positive
+          const edges = [0, ...a.be, Infinity];
+          let pop = 0;
+          for (let i = 0; i < edges.length - 1; i++) {
+            const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
+            if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
+          }
+          if (limits.minPop != null && pop * 100 < limits.minPop) continue;
+          out.push({ id: s0.id, side, exp, ks: ksets, name: nameOf(s0, side), net, maxP: a.maxP, maxL: a.maxL,
+            rr: a.maxP === null ? Infinity : a.maxP / -a.maxL, pop, ev: (exp0 - net) * 100,
+            strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
+        }
+      }
+    }
+    return out;
+  }
+  const scanLimits = () => {
+    const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop') };
+  };
+  async function runScan() {
+    if (!st.chain || !st.spot) return;
+    const run = ++sc.run, und = st.und, spot = st.spot;
+    const exps = Object.keys(st.chain).filter((e) => dteOf(e) <= SCAN_DAYS).sort();
+    $('scRun').disabled = true; $('scStop').hidden = false;
+    const limits = scanLimits();
+    sc.qcache = {};                           // fresh quotes on every scan
+    let rows = [], done = 0;
+    const keepTop = () => { rows.sort((a, b) => b.ev - a.ev); if (rows.length > SCAN_KEEP * 4) rows.length = SCAN_KEEP * 4; };
+    try {
+      for (const exp of exps) {
+        if (run !== sc.run || und !== st.und) return;
+        $('scStatus').textContent = `Scanning ${und}: ${expLabel(exp)} (${++done} of ${exps.length})…`;
+        const quotes = await loadQuotes(und, exp);
+        sc.qcache[und + exp] = quotes;
+        if (run !== sc.run) return;
+        rows.push(...scanExp(exp, quotes, spot, limits));
+        keepTop();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      rows.length = Math.min(rows.length, SCAN_KEEP);
+      sc.rows = rows;
+      $('scStatus').textContent = rows.length
+        ? `${rows.length === SCAN_KEEP ? `Top ${SCAN_KEEP}` : rows.length} ${und} candidates over ${exps.length} expirations, priced at ${sc.price === 'mid' ? 'the mid' : 'the natural price'}, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`
+        : 'Nothing matches those filters.';
+      renderScan();
+    } catch (e) {
+      if (run === sc.run) $('scStatus').textContent = `Scan failed: ${e.message || e}`;
+    } finally {
+      if (run === sc.run) { $('scRun').disabled = !st.chain; $('scStop').hidden = true; }
+    }
+  }
+  function renderScan() {
+    const tbl = $('scRows').closest('table');
+    tbl.hidden = !sc.rows.length;
+    const k = sc.key, d = sc.dir;
+    const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' ? r[k] : k === 'maxL' ? r.maxL : r[k] ?? Infinity);
+    const rows = [...sc.rows].sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
+    for (const th of tbl.querySelectorAll('th')) {
+      if (th.dataset.k === k) th.setAttribute('aria-sort', d > 0 ? 'ascending' : 'descending'); else th.removeAttribute('aria-sort');
+    }
+    $('scRows').replaceChildren(...rows.map((r) => {
+      const tr = el('tr', { tabindex: '0', title: 'Load into the builder' },
+        el('td', { text: r.name }), el('td', { text: expLabel(r.exp) }), el('td', { text: r.strikes }),
+        el('td', { class: 'num', text: dcTxt(r.net) }),
+        el('td', { class: 'num gain', text: r.maxP === null ? 'Unlimited' : usd(r.maxP, 0) }),
+        el('td', { class: 'num loss', text: usd(r.maxL, 0) }),
+        el('td', { class: 'num', text: r.rr === Infinity ? '∞' : r.rr.toFixed(2) }),
+        el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' }),
+        el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }));
+      const go = () => loadCandidate(r);
+      tr.addEventListener('click', go);
+      tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      return tr;
+    }));
+  }
+  function loadCandidate(r) {
+    const q = sc.qcache[st.und + r.exp];
+    if (!q || !st.chain?.[r.exp]) return;
+    st.pick = STRATEGIES.find((x) => x.id === r.id); st.side = r.side; store.set(PICK_KEY, r.id);
+    st.exp = r.exp; st.quotes = q; $('sExp').value = r.exp;
+    build(true);
+    st.legs.forEach((l, i) => { if (l.t !== 'S') l.strike = r.ks[i]; });
+    renderLegs(); update();
+    $('sName').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  $('scRun').addEventListener('click', runScan);
+  $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
+  const setPrice = (p) => { sc.price = p; $('scNat').classList.toggle('on', p === 'nat'); $('scMid').classList.toggle('on', p === 'mid'); };
+  $('scNat').addEventListener('click', () => setPrice('nat'));
+  $('scMid').addEventListener('click', () => setPrice('mid'));
+  for (const th of $('scRows').closest('table').querySelectorAll('th')) {
+    th.addEventListener('click', () => {
+      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['name', 'exp', 'strikes'].includes(th.dataset.k) ? 1 : -1);
+      sc.key = th.dataset.k; renderScan();
     });
   }
 
