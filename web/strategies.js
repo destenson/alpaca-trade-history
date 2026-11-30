@@ -296,37 +296,59 @@ export function initStrategies(loadScript, acct) {
     const k = nearest(ks, st.spot);
     return st.quotes[symOf('C', k)]?.iv || st.quotes[symOf('P', k)]?.iv || null;
   }
-  // default strikes: the body at the listed strike nearest the price and each offset a whole number of
-  // strike steps from it, about half an expected move per offset (3% of the price without an IV), so every
-  // offset gets its own strike, in order, and legs with the same offset share one even when strikes are
-  // sparse. Prefers contracts with a live bid and ask; narrows the spacing (and moves the body off the money
-  // as a last resort) when the chain is short. null when no placement keeps the shape.
+  // default strikes, in dollars rather than strike steps (strike spacing is often irregular): each offset
+  // aims at the price plus offset × about half an expected move (3% of the price without an IV); nearby
+  // listed strikes are tried for every offset and the best-scoring set wins. The score wants mirrored legs
+  // equidistant from the body (equal wings, a centered body), the body near the price, widths near the
+  // target, and contracts with a live bid and ask. Offsets stay strictly in order; equal offsets share a
+  // strike. null when no listed set keeps the shape.
   function defaultStrikes() {
     const spot = st.spot || 0;
     const opt = st.pick.legs.filter((l) => l.t !== 'S');
     if (!opt.length) return st.pick.legs.map(() => null);
     const quoted = (t, k) => { const q = st.quotes[symOf(t, k)]; return !!q && q.bid != null && q.ask != null; };
-    const listed = (t, k) => !!symOf(t, k);
-    const types = [...new Set(opt.map((l) => l.t))];
+    const typesAt = new Map();
+    for (const l of opt) typesAt.set(l.k, [...new Set([...(typesAt.get(l.k) || []), l.t])]);
+    const offs = [...typesAt.keys()].sort((a, b) => a - b);
     const iv = atmIv();
-    const width = iv ? 0.5 * spot * iv * Math.sqrt(Math.max(dteOf(st.exp), 1) / 365) : 0.03 * spot;
-    const offs = opt.map((l) => l.k), lo = Math.min(...offs), hi = Math.max(...offs);
-    for (const has of [quoted, listed]) {
-      const lad = [...new Set(types.flatMap((t) => strikesOf(t)))].filter((k) => types.some((t) => has(t, k))).sort((a, b) => a - b);
-      if (!lad.length) continue;
-      const i0 = lad.indexOf(nearest(lad, spot));
-      const j = Math.min(i0 + 1, lad.length - 1), i = Math.max(i0 - 1, 0);
-      const step = j > i ? (lad[j] - lad[i]) / (j - i) : 1;
-      const fits = (c, n) => opt.every((l) => { const x = c + l.k * n; return x >= 0 && x < lad.length && has(l.t, lad[x]); });
-      for (let n = Math.max(1, Math.round(width / step)); n >= 1; n--) {
-        // the body nearest the money that fits
-        const cs = [];
-        for (let d = 0; d < lad.length; d++) { cs.push(i0 + d); if (d) cs.push(i0 - d); }
-        const c = cs.find((x) => x + lo * n >= 0 && x + hi * n < lad.length && fits(x, n));
-        if (c !== undefined && Math.abs(lad[c] - spot) <= Math.max(width, step) * 1.5) return st.pick.legs.map((l) => (l.t === 'S' ? null : lad[c + l.k * n]));
+    const all = [...new Set(opt.flatMap((l) => strikesOf(l.t)))].sort((a, b) => a - b);
+    if (!all.length) return null;
+    const i0 = all.indexOf(nearest(all, spot));
+    const step = all.length > 1 ? Math.abs(all[Math.min(i0 + 1, all.length - 1)] - all[Math.max(i0 - 1, 0)]) / (Math.min(i0 + 1, all.length - 1) - Math.max(i0 - 1, 0)) : 1;
+    const w0 = Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(dteOf(st.exp), 1) / 365) : 0.03 * spot, step);
+    // candidates per offset: the listed strikes nearest its target (listed for every type at that offset)
+    const cands = offs.map((k) => {
+      const ok = all.filter((x) => typesAt.get(k).every((t) => symOf(t, x)));
+      const tgt = spot + k * w0;
+      return ok.sort((a, b) => Math.abs(a - tgt) - Math.abs(b - tgt)).slice(0, offs.length > 3 ? 5 : 7);
+    });
+    const has0 = offs.includes(0);
+    let best = null, bestScore = Infinity;
+    const pick = new Array(offs.length);
+    const score = () => {
+      const at = new Map(offs.map((k, i) => [k, pick[i]]));
+      let pen = 0;
+      for (const [k, x] of at) for (const t of typesAt.get(k)) if (!quoted(t, x)) pen += 100;
+      // the body: the shared middle strike, or the midpoint that best centers the mirrored pairs
+      const pairs = offs.filter((k) => k > 0 && at.has(-k));
+      const c = has0 ? at.get(0) : pairs.length ? pairs.reduce((a, k) => a + (at.get(k) + at.get(-k)) / 2, 0) / pairs.length : spot;
+      for (const k of pairs) pen += 10 * Math.abs((at.get(k) - c) - (c - at.get(-k))) / w0;
+      pen += 2 * Math.abs(c - spot) / w0;
+      // each offset near its target distance from the body
+      for (const [k, x] of at) if (k) pen += Math.abs(Math.abs(x - c) - Math.abs(k) * w0) / w0;
+      return pen;
+    };
+    const walk = (i) => {
+      if (i === offs.length) { const sc0 = score(); if (sc0 < bestScore) { bestScore = sc0; best = [...pick]; } return; }
+      for (const x of cands[i]) {
+        if (i && !(x > pick[i - 1])) continue;
+        pick[i] = x; walk(i + 1);
       }
-    }
-    return null;
+    };
+    walk(0);
+    if (!best) return null;
+    const at = new Map(offs.map((k, i) => [k, best[i]]));
+    return st.pick.legs.map((l) => (l.t === 'S' ? null : at.get(l.k)));
   }
   // do the chosen strikes keep the strategy's shape? (a higher offset needs a higher strike; equal offsets share one)
   function shapeOk() {
@@ -766,6 +788,11 @@ export function initStrategies(loadScript, acct) {
         for (let i = 0; i < n; i++) for (let w = 1; w <= 6 && i - w >= 0 && i + w < n; w++) out.push([ks[i + w], ks[i], ks[i - w]]); break;
       default: break;
     }
+    // wings of equal width (strike spacing is often irregular)
+    const eq = (a, b) => Math.abs(a - b) < 1e-6;
+    if (id === 'iron-condor' || id === 'iron-fly') return out.filter((x) => eq(x[1] - x[0], x[3] - x[2]));
+    if (id === 'call-fly') return out.filter((x) => eq(x[1] - x[0], x[2] - x[1]));
+    if (id === 'put-fly') return out.filter((x) => eq(x[0] - x[1], x[1] - x[2]));
     return out;
   }
   function scanExp(exp, quotes, spot, limits) {
