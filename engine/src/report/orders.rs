@@ -533,7 +533,9 @@ impl<'a> Report<'a> {
         for (j, (all, ids)) in items.iter().enumerate() {
             let vid = format!("ouv_{}_{}", gi, j);
             let Some((label, view)) = self.order_view("f_ordu", &vid, *all, und, ids, opening, today, market) else { continue };
-            opts.push(format!("<option value=\"{}\">{}</option>", vid, esc(&label)));
+            // an order's own entry carries its # (the tables' first column), so a table row can pick it
+            let num = if *all { String::new() } else { format!(" data-o=\"{}\"", ids[0] + 1) };
+            opts.push(format!("<option value=\"{}\"{}>{}</option>", vid, num, esc(&label)));
             views.push(format!("<div class=\"interp-view\" id=\"{}\"{}>{}</div>", vid, if views.is_empty() { "" } else { " hidden" }, view));
         }
         if views.is_empty() {

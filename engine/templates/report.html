@@ -109,6 +109,7 @@ td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
   border-radius: 8px; padding: 6px 8px; max-width: 100%; flex: 1 1 auto; }
 .interp-view .tablewrap { max-height: none; margin-bottom: 8px; }
 table[id^="t_read_"] tbody tr { cursor: pointer; }
+#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr { cursor: pointer; }
 input.rd-on { margin: 0 8px 0 0; vertical-align: -2px; cursor: pointer; }
 .rp-table td, .rp-table th { white-space: nowrap; }
 [data-tip] { text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
@@ -142,7 +143,7 @@ a.tv:hover, a.tv:focus-visible { opacity: 1; }
 #tvpop[hidden] { display: none; }
 #tvpop iframe { width: 100%; height: 100%; border: 0; display: block; }
 .tilelink { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
-figure.card[id] { scroll-margin-top: 64px; }
+figure.card[id], figure.card:has(select.interp) { scroll-margin-top: 64px; }
 .tilelink:hover { color: var(--ink); }
 .scalebtn { float: right; margin: -2px 0 4px 8px; font: inherit; font-size: 11.5px; padding: 2px 9px; border-radius: 999px;
   color: var(--ink-2); background: transparent; border: 1px solid var(--axis); cursor: pointer; position: relative; z-index: 2; }
@@ -284,6 +285,17 @@ on(root, 'click', (e) => {
   if (!opt) return;
   sel.value = opt.value;
   sel.dispatchEvent(new Event('change'));
+});
+// an order's row in the Orders tab tables: pick that order in its underlying's card and scroll to it
+on(root, 'click', (e) => {
+  const tr = e.target.closest('#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr');
+  if (!tr || e.target.closest('button, a, input, select')) return;
+  const opt = root.querySelector(`select.interp option[data-o="${tr.cells[0]?.dataset.v}"]`);
+  if (!opt) return;
+  const sel = opt.parentElement;
+  sel.value = opt.value;
+  sel.dispatchEvent(new Event('change'));
+  sel.closest('figure.card').scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
 // Re-pricing of open orders (Orders tab): Black-Scholes in the page so edited prices / IV changes
 // update the estimates, table cells and charts for that underlying. Mirrors engine/src/reprice.rs.
