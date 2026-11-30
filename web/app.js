@@ -645,7 +645,44 @@ function loadEngine() {
   return engineReady;
 }
 
+// The engine runs in a worker (engine-worker.js): a rebuild, including the live 5-second ones, never
+// blocks scrolling or clicks. Same code inline if the browser can't start the worker.
+let engineWorker = null, engineSeq = 0;
+const enginePending = new Map();
+function getWorker() {
+  if (engineWorker !== null) return engineWorker;
+  try {
+    engineWorker = new Worker(new URL('./engine-worker.js', import.meta.url));
+    engineWorker.onmessage = ({ data }) => {
+      const p = enginePending.get(data.id);
+      if (!p) return;
+      enginePending.delete(data.id);
+      if (data.error) p.reject(new Error(data.error)); else p.resolve(data.out);
+    };
+    engineWorker.onerror = (e) => {
+      console.warn('Engine worker failed; running the engine on the page instead:', e.message);
+      for (const p of enginePending.values()) p.reject(new Error('The analysis engine stopped: ' + (e.message || 'worker error')));
+      enginePending.clear();
+      engineWorker = false;
+    };
+  } catch (e) {
+    console.warn('No engine worker; running the engine on the page:', e);
+    engineWorker = false;
+  }
+  return engineWorker;
+}
 async function runEngine(mod, bundleJson, optsJson) {
+  const w = getWorker();
+  if (w) {
+    const id = ++engineSeq;
+    return new Promise((resolve, reject) => {
+      enginePending.set(id, { resolve, reject });
+      w.postMessage({ id, mod, bundleJson, optsJson, now: Date.now(), tz: -new Date().getTimezoneOffset() });
+    });
+  }
+  return runEngineHere(mod, bundleJson, optsJson);
+}
+async function runEngineHere(mod, bundleJson, optsJson) {
   const { exports: x } = await WebAssembly.instantiate(mod, {});   // a fresh instance (and heap) per run
   const enc = new TextEncoder();
   const put = (str) => {
@@ -813,6 +850,27 @@ function autoRefresh() {
 // of them moved. A changed position means a fill or expiration: that takes a full refresh instead.
 // The reader's view (tab, scroll, dropdowns, row checkboxes, sorting, re-pricing edits) is kept by render().
 let liveBusy = false;
+// The bundle as JSON: the history part (activities, bars, equity history...) only changes on a full
+// refresh, so its text is kept and the live part (positions, orders, quotes, clock) is spliced in.
+const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock'];
+let histJson = { acts: null, bars: null, text: '' };
+function bundleJson(b) {
+  if (histJson.acts !== b.activities || histJson.bars !== b.bars) {
+    const rest = { ...b };
+    for (const k of LIVE_KEYS) delete rest[k];
+    histJson = { acts: b.activities, bars: b.bars, text: JSON.stringify(rest) };
+  }
+  const live = JSON.stringify(Object.fromEntries(LIVE_KEYS.map((k) => [k, b[k] ?? null])));
+  return histJson.text.length > 2 ? histJson.text.slice(0, -1) + ',' + live.slice(1) : live;
+}
+// A redraw waits until the reader has stopped scrolling (or dragging, or touching) for a moment.
+let lastScrollAt = 0;
+for (const ev of ['scroll', 'wheel', 'touchmove', 'pointerdown', 'keydown']) {
+  addEventListener(ev, () => { lastScrollAt = Date.now(); }, { passive: true, capture: true });
+}
+async function whenStill(ms = 1200) {
+  while (Date.now() - lastScrollAt < ms) await new Promise((r) => setTimeout(r, 200));
+}
 async function liveTick() {
   if (liveBusy || refreshing || !lastCreds || !lastBundle || document.hidden || $('result').hidden || currentView !== 'full'
       || currentTab === 'explorer' || $('ordDlg').open || rpEdited()) return;
@@ -834,8 +892,9 @@ async function liveTick() {
     if (sig === lastSig || refreshing) return;
     const mod = await loadEngine();
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(mod, JSON.stringify(b), JSON.stringify({ benchmarks, start: $('start').value || null }));
-    if (refreshing || $('ordDlg').open || rpEdited()) return;          // something else took over meanwhile
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null }));
+    await whenStill();
+    if (refreshing || $('ordDlg').open || rpEdited() || lastBundle.activities !== b.activities) return;   // something else took over meanwhile
     lastBundle = b; lastSig = sig; lastOrders = orders; lastPositions = positions;
     applyResult(out);
   } catch (e) {

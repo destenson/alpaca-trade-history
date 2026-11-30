@@ -706,6 +706,8 @@ fn symbol_scorecard(a: &Analysis) -> Vec<SymRow> {
 pub fn peak_capital(ledger: &Ledger, until: Option<&HashMap<String, NaiveDate>>) -> HashMap<String, f64> {
     let mut peak: HashMap<String, f64> = HashMap::new();
     let mut pos: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
+    let mut mults: HashMap<String, f64> = HashMap::new();
+    let mut held: HashMap<String, f64> = HashMap::new();
     for e in &ledger.events {
         if !e.kind.is_position() {
             continue;
@@ -716,7 +718,9 @@ pub fn peak_capital(ledger: &Ledger, until: Option<&HashMap<String, NaiveDate>>)
                 _ => continue,
             }
         }
+        let mult = *mults.entry(e.symbol.clone()).or_insert_with(|| if parse_occ(&e.symbol).is_some() { 100.0 } else { 1.0 });
         let book = pos.entry(e.symbol.clone()).or_default();
+        let before: f64 = book.iter().map(|x| x.0.abs() * x.1 * mult).sum();
         let mut q = e.qty;
         while q.abs() > 1e-9 && !book.is_empty() && (book[0].0 > 0.0) != (q > 0.0) {
             let take = q.abs().min(book[0].0.abs());
@@ -737,13 +741,11 @@ pub fn peak_capital(ledger: &Ledger, until: Option<&HashMap<String, NaiveDate>>)
         if q.abs() > 1e-9 {
             book.push((q, e.price));
         }
-        let mut tot = 0.0;
-        for (sym, b) in &pos {
-            if underlying_of(sym) == e.underlying {
-                let mult = if parse_occ(sym).is_some() { 100.0 } else { 1.0 };
-                tot += b.iter().map(|x| x.0.abs() * x.1 * mult).sum::<f64>();
-            }
-        }
+        // capital in this underlying: a running total, adjusted by the one symbol that changed
+        let after: f64 = book.iter().map(|x| x.0.abs() * x.1 * mult).sum();
+        let t = held.entry(underlying_of(&e.symbol)).or_insert(0.0);
+        *t += after - before;
+        let tot = held.get(&e.underlying).copied().unwrap_or(0.0);
         let p = peak.entry(e.underlying.clone()).or_insert(0.0);
         if tot > *p {
             *p = tot;
