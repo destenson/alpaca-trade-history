@@ -294,7 +294,18 @@ on(root, 'click', (e) => {
   const sel = opt.parentElement;
   sel.value = opt.value;
   sel.dispatchEvent(new Event('change'));
+  // Back returns to the row that was clicked: this spot goes on the current history entry, the jump gets its own
+  try {
+    history.replaceState({ ...(history.state || {}), aaY: Math.round(scrollY), aaTab: tr.closest('section.tab')?.id }, '');
+    history.pushState({ ...(history.state || {}), aaY: undefined, aaJump: true }, '');
+  } catch (_) {}
   sel.closest('figure.card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+on(window, 'popstate', (e) => {
+  const st = e.state;
+  if (!st || typeof st.aaY !== 'number') return;
+  if (st.aaTab && !byId(st.aaTab)?.classList.contains('on')) return;     // never switch tabs for it
+  scrollTo({ top: st.aaY, behavior: 'smooth' });
 });
 // Re-pricing of open orders (Orders tab): Black-Scholes in the page so edited prices / IV changes
 // update the estimates, table cells and charts for that underlying. Mirrors engine/src/reprice.rs.

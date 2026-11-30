@@ -1005,6 +1005,7 @@ async function refresh(force = false, auto = false) {
   stepSink = (t) => { $('refreshStatus').textContent = '· ' + t; };
   try {
     const out = await analyze(lastCreds, force, auto);
+    if (out && auto) await whenStill();      // an automatic redraw waits until scrolling has stopped
     if (out) applyResult(out);
     $('refreshStatus').textContent = auto && out ? '· Updated: orders or quotes changed' : '';
   } catch (e) {
