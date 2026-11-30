@@ -46,8 +46,8 @@ limit line; **Place order…** opens the same review-and-confirm popup as the or
 filled in, and sends one multi-leg order for the option legs (shares are not part of the order).
 
 Your open orders that open option positions are badged on the symbol chips and listed under the symbol.
-**Load** puts one in the builder (as the named strategy it matches, or as a custom strategy) with its limit
-and quantity. **Update order…** changes its limit in place when only the price
+**Load** copies one into the builder (as the named strategy it matches, or as a custom strategy) with its
+limit and quantity, to place as a new order; **Edit** does the same and changes that order itself. **Update order…** changes its limit in place when only the price
 changed; with other strikes, legs or quantity it cancels the order and places the new one, and puts the
 original back if Alpaca rejects the new one.
 
@@ -55,7 +55,9 @@ original back if Alpaca rejects the new one.
 one) across the expirations up to 60 days out, priced at the natural price or the mid, with max profit and
 loss, reward/risk, chance of profit and expected P/L. The last two assume a lognormal price at expiration at
 that expiration's at-the-money implied volatility, with no drift. Filter by max loss and minimum chance of
-profit, sort by any column, and click a row to load it into the builder.
+profit (applied at once, without a new scan), sort by any column, and click a row to load it into the
+builder. Candidates are flagged when they trade a contract you hold or have an open order on, or one a
+higher-ranked candidate also trades ("overlaps #3"); a checkbox hides each kind.
 
 ## Using it
 

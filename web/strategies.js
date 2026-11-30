@@ -286,17 +286,21 @@ export function initStrategies(loadScript, acct) {
         if (!q || q.bid == null || q.ask == null || mid === null) { mid = nat = null; continue; }
         mid += l.r * (q.bid + q.ask) / 2; nat += l.r * (l.r > 0 ? q.ask : q.bid);
       }
-      const mkt = mid === null ? '' : ` · now mid ${dcTxt(mid)}, natural ${dcTxt(nat)}`;
       const exp = x.exps.length === 1 ? expLabel(x.exps[0]) : x.exps.map(expLabel).join(' / ');
-      const li = el('li', {}, el('span', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty} · limit ${dcTxt(x.net)} ${x.tif}${mkt}` }));
+      const mkt = mid === null ? 'no quote now' : `now mid ${dcTxt(mid)} · natural ${dcTxt(nat)}`;
+      const li = el('li', {}, el('div', { class: 'soline' }, el('b', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty}` }),
+        el('span', { class: 'muted', text: `limit ${dcTxt(x.net)} ${x.tif} · ${mkt}` })));
       const editing = st.order?.id === x.id;
       li.classList.toggle('on', editing);
       if (x.exps.length > 1) li.append(el('span', { class: 'muted', text: '(several expirations: change it on the Orders tab)' }));
       else {
-        const b = el('button', { type: 'button', text: editing ? 'Editing' : 'Load' });
-        b.disabled = editing;
-        b.addEventListener('click', () => loadOrder(x));
-        li.append(b);
+        // Load: a copy in the builder (Place order makes a new order); Edit: change this order itself
+        const ld = el('button', { type: 'button', text: 'Load', title: 'Copy this order into the builder; Place order makes a new order' });
+        ld.addEventListener('click', () => loadOrder(x, false));
+        const ed = el('button', { type: 'button', text: editing ? 'Editing' : 'Edit', title: 'Change or replace this order' });
+        ed.disabled = editing;
+        ed.addEventListener('click', () => loadOrder(x, true));
+        li.append(ld, ed);
       }
       return li;
     }));
@@ -338,7 +342,7 @@ export function initStrategies(loadScript, acct) {
       legs: legs.map((l) => ({ t: l.t, k: ks.indexOf(l.strike) - mid, q: l.r })), fixed: legs.map((l) => l.strike) };
     return { pick, side: 'buy', strikes: pick.fixed };
   }
-  async function loadOrder(x) {
+  async function loadOrder(x, edit) {
     const exp = x.exps[0];
     if (!st.chain?.[exp]) { status(`Alpaca no longer lists the contracts of this order (${expLabel(exp)}).`, true); return; }
     if (exp !== st.exp) {
@@ -357,7 +361,7 @@ export function initStrategies(loadScript, acct) {
     st.legs.forEach((l, i) => { if (l.t !== 'S') l.strike = m.strikes[i]; });
     st.qty = x.legs.length === 1 ? x.qty : x.qty;
     $('sQty').value = st.qty;
-    st.order = { id: x.id, x };
+    st.order = edit ? { id: x.id, x } : null;
     renderLegs();
     st.sig = legSig(); st.hist = [];
     st.limit = x.net * unitOf();
@@ -388,7 +392,7 @@ export function initStrategies(loadScript, acct) {
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       if (st.order && st.order.x.und !== und) stopEditing();
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {};
-      sc.run++; sc.rows = []; sc.qcache = {}; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
+      sc.run++; sc.rows = []; sc.qcache = {}; sc.about = ''; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
       // first expiration at least a week out (the nearest one when there is none)
       st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
@@ -626,23 +630,32 @@ export function initStrategies(loadScript, acct) {
     const lim = limitOf(n);
     const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat), lim: st.limit !== null && n.mid !== null && Math.abs(lim - n.mid) > 1e-9 ? tradeAt(lim) : null };
     st.view = { at };
-    const sm = at.mid && analyze(at.mid.legs, at.mid.c), sn = at.nat && analyze(at.nat.legs, at.nat.c);
-    const fmt = (v) => (v === null ? 'Unlimited' : usd(v, 0));
-    const two = (a, b, f) => `${a ? f(a) : '–'} / ${b ? f(b) : '–'}`;
-    const ror = (s) => (s && s.maxP !== null && s.maxL !== null && s.maxL < 0 ? (s.maxP / -s.maxL).toFixed(2) : '–');
+    // every figure at your limit (when it isn't the mid), at the mid, and at the natural price
+    const cols = [...(at.lim ? [['your limit', lim, at.lim]] : []), ['mid', n.mid, at.mid], ['natural', n.nat, at.nat]]
+      .map(([name, net, t]) => ({ name, net, s: t && analyze(t.legs, t.c) }));
+    const all = (f) => cols.map((x) => (x.s ? f(x.s, x.net) : '–'));
+    const prof = (s) => (s.maxP === null ? 'Unlimited' : s.maxP <= 0.5 ? 'none' : usd(s.maxP, 0));
+    const loss = (s) => (s.maxL === null ? 'Unlimited' : s.maxL >= -0.5 ? 'none' : usd(s.maxL, 0));
+    const ror = (s) => (s.maxP !== null && s.maxP > 0.5 && s.maxL !== null && s.maxL < -0.5 ? (s.maxP / -s.maxL).toFixed(2) : s.maxP === null ? '∞' : '–');
     const tot = (v) => (v === null ? '–' : usd(Math.abs(v * st.qty * 100), 0));
-    const tiles = !st.chain ? [] : [
-      ['Net premium (mid / natural)', `${dcTxt(n.mid)} / ${dcTxt(n.nat)}`, `per unit; ${st.qty}× = ${tot(n.mid)} / ${tot(n.nat)}`],
-      ['Max profit (mid / natural)', two(sm, sn, (s) => fmt(s.maxP)), 'at expiration', 'gain'],
-      ['Max loss (mid / natural)', two(sm, sn, (s) => fmt(s.maxL)), sm && sm.maxL === null ? 'unlimited as the stock rises' : 'at expiration', 'loss'],
-      ['Breakevens (mid / natural)', two(sm, sn, (s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none')), `${st.und || 'underlying'} at expiration`],
-      ['Reward / risk (mid / natural)', `${ror(sm)} / ${ror(sn)}`, 'max profit ÷ max loss'],
+    const sm = cols.find((x) => x.name === 'mid')?.s;
+    // one row per figure, one column per price (filled at your limit, at the mid, at the natural price)
+    const rows = !st.chain ? [] : [
+      ['Net premium, per unit', cols.map((x) => dcTxt(x.net))],
+      [`Total for ${st.qty}`, cols.map((x) => tot(x.net))],
+      ['Max profit', all(prof), 'gain'],
+      ['Max loss', all(loss), 'loss'],
+      [`Breakeven${sm && sm.be.length > 1 ? 's' : ''} (${st.und || 'price'} at expiration)`, all((s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none'))],
+      ['Reward / risk', all(ror)],
     ];
-    $('sStats').replaceChildren(...tiles.map(([k, v, sub, cls]) => {
-      const d = el('div', { class: 'stile' }, el('span', { class: 'k', text: k }), el('b', { text: v }), el('span', { class: 'sub', text: sub }));
-      if (cls) d.children[1].className = cls;
-      return d;
-    }));
+    // a price at which the trade can't make money (a debit above what it can ever be worth, or a credit below
+    // what it can cost): usually a very wide or stale quote
+    const hopeless = cols.filter((x) => x.s && x.s.maxP !== null && x.s.maxP <= 0.5);
+    $('sStats').replaceChildren(...(!rows.length ? [] : [el('table', { class: 'sstat' },
+      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.name === 'your limit' ? ' lim' : ''), text: x.name })))),
+      el('tbody', {}, ...rows.map(([k, vs, cls]) => el('tr', {}, el('th', { text: k }),
+        ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].name === 'your limit' ? ' lim' : ''), text: v })))))),
+    ]));
     const inp = $('sLimit');
     const shownLim = st.chain && lim !== null ? shown(lim, n) : null;
     if (document.activeElement !== inp) inp.value = shownLim === null ? '' : shownLim.toFixed(2);
@@ -651,12 +664,19 @@ export function initStrategies(loadScript, acct) {
     $('sLimitMid').disabled = st.limit === null;
     $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
     const name = nameOf(st.pick, st.side);
-    $('sNote').textContent = !st.chain ? '' : st.noFit
+    const wide = st.chain && n.nat !== null && n.far !== null && Math.abs(n.nat - n.far) > Math.max(0.5 * Math.abs(n.mid ?? 0), 0.5);
+    const qAge = Date.now() - Math.max(0, ...optLegs.map((l) => Date.parse(st.quotes[symOf(l.t, l.strike)]?.t || '') || 0));
+    const stale = qAge > 15 * 60e3 ? ` The quotes are from ${quoteTime()} (the market is closed or these contracts haven't traded since).` : '';
+    $('sNote').textContent = !st.chain ? '' : hopeless.length && !st.noFit && shapeOk()
+      ? `At the ${hopeless.map((x) => x.name).join(' and the ')} price this trade can't make money: it costs more than it can ever pay. ` +
+        (wide ? `The bid/ask is very wide (${usd(Math.abs(n.nat - n.far))} from natural to far side).` : '') + stale
+      : st.noFit
       ? `${st.und} doesn't list enough strikes near the money on ${expLabel(st.exp)} for ${an(name)}: try another expiration.`
       : !shapeOk() ? `These strikes don't make ${an(name)}: each leg needs its own strike in order${st.pick.legs.some((l, i, a) => a.findIndex((x) => x.k === l.k && x !== l) >= 0) ? ', and the body legs one shared strike' : ''}. Reset strikes to fix it.`
       : missing.length
       ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: pick another strike to price and place this strategy.`
-      : st.legs.some((l) => l.t === 'S') ? 'The order covers the option legs only: the shares are bought or held separately.' : '';
+      : (st.legs.some((l) => l.t === 'S') ? 'The order covers the option legs only: the shares are bought or held separately.' : '') +
+        (wide ? ` The bid/ask is very wide (${usd(Math.abs(n.nat - n.far))} from natural to far side): the mid is only a guess at a fill.` : '') + stale;
     draw();
   }
 
@@ -703,9 +723,10 @@ export function initStrategies(loadScript, acct) {
     const c = colors();
     const data = [];
     const ym = at.mid ? xs.map((x) => pnlAt(at.mid.legs, x, at.mid.c)) : null;
+    const yf = at.lim ? xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)) : ym;     // the shaded curve
     if (ym) {
-      data.push({ x: xs, y: ym.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false });
-      data.push({ x: xs, y: ym.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false });
+      data.push({ x: xs, y: yf.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false });
+      data.push({ x: xs, y: yf.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false });
       data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', line: { color: c.accent, width: at.lim ? 1.5 : 2.5, dash: at.lim ? 'dot' : 'solid' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
     }
     if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: 'Filled at your limit', line: { color: c.accent, width: 2.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>your limit</extra>' });
@@ -905,7 +926,7 @@ export function initStrategies(loadScript, acct) {
   // Every defined-risk strategy on the listed, quoted contracts of each expiration up to 60 days out, both
   // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
   const sc = { run: 0, rows: [], key: 'ev', dir: -1, price: 'nat', qcache: {} };
-  const SCAN_DAYS = 60, SCAN_STRIKES = 30, SCAN_KEEP = 300;
+  const SCAN_DAYS = 60, SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
   const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
   function strikeCombos(id, ks, spot) {
     const n = ks.length, out = [];
@@ -941,7 +962,7 @@ export function initStrategies(loadScript, acct) {
     if (id === 'put-fly') return out.filter((x) => eq(x[0] - x[1], x[1] - x[2]));
     return out;
   }
-  function scanExp(exp, quotes, spot, limits) {
+  function scanExp(exp, quotes, spot) {
     const chain = st.chain[exp];
     const T = Math.max(dteOf(exp), 0.5) / 365;
     const q = (t, k) => quotes[chain[t].get(k)];
@@ -980,7 +1001,6 @@ export function initStrategies(loadScript, acct) {
           });
           const a = analyze(legs, -net * 100);
           if (a.maxL === null || !(a.maxP === null || a.maxP > 0.5) || a.maxL > -0.5) continue;
-          if (limits.maxLoss != null && -a.maxL > limits.maxLoss) continue;
           // chance of profit: the stretches between breakevens where the P/L is positive
           const edges = [0, ...a.be, Infinity];
           let pop = 0;
@@ -988,8 +1008,7 @@ export function initStrategies(loadScript, acct) {
             const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
             if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
           }
-          if (limits.minPop != null && pop * 100 < limits.minPop) continue;
-          out.push({ id: s0.id, side, exp, ks: ksets, name: nameOf(s0, side), net, maxP: a.maxP, maxL: a.maxL,
+          out.push({ id: s0.id, side, exp, ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, maxP: a.maxP, maxL: a.maxL,
             rr: a.maxP === null ? Infinity : a.maxP / -a.maxL, pop, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
@@ -1006,10 +1025,9 @@ export function initStrategies(loadScript, acct) {
     const run = ++sc.run, und = st.und, spot = st.spot;
     const exps = Object.keys(st.chain).filter((e) => dteOf(e) <= SCAN_DAYS).sort();
     $('scRun').disabled = true; $('scStop').hidden = false;
-    const limits = scanLimits();
     sc.qcache = {};                           // fresh quotes on every scan
     let rows = [], done = 0;
-    const keepTop = () => { rows.sort((a, b) => b.ev - a.ev); if (rows.length > SCAN_KEEP * 4) rows.length = SCAN_KEEP * 4; };
+    const keepTop = () => { if (rows.length > SCAN_POOL * 2) { rows.sort((a, b) => b.ev - a.ev); rows.length = SCAN_POOL; } };
     try {
       for (const exp of exps) {
         if (run !== sc.run || und !== st.und) return;
@@ -1017,15 +1035,14 @@ export function initStrategies(loadScript, acct) {
         const quotes = await loadQuotes(und, exp);
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
-        rows.push(...scanExp(exp, quotes, spot, limits));
+        rows.push(...scanExp(exp, quotes, spot));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
       }
-      rows.length = Math.min(rows.length, SCAN_KEEP);
+      rows.sort((a, b) => b.ev - a.ev);
+      if (rows.length > SCAN_POOL) rows.length = SCAN_POOL;
       sc.rows = rows;
-      $('scStatus').textContent = rows.length
-        ? `${rows.length === SCAN_KEEP ? `Top ${SCAN_KEEP}` : rows.length} ${und} candidates over ${exps.length} expirations, priced at ${sc.price === 'mid' ? 'the mid' : 'the natural price'}, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`
-        : 'Nothing matches those filters.';
+      sc.about = `${und} over ${exps.length} expirations, priced at ${sc.price === 'mid' ? 'the mid' : 'the natural price'}, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
       renderScan();
     } catch (e) {
       if (run === sc.run) $('scStatus').textContent = `Scan failed: ${e.message || e}`;
@@ -1033,12 +1050,42 @@ export function initStrategies(loadScript, acct) {
       if (run === sc.run) { $('scRun').disabled = !st.chain; $('scStop').hidden = true; }
     }
   }
+  // the filters, sort and conflict marks apply to the scanned pool as they change (no new scan)
   function renderScan() {
     const tbl = $('scRows').closest('table');
-    tbl.hidden = !sc.rows.length;
+    const lim = scanLimits();
     const k = sc.key, d = sc.dir;
-    const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' ? r[k] : k === 'maxL' ? r.maxL : r[k] ?? Infinity);
-    const rows = [...sc.rows].sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
+    const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' ? r[k] : k === 'maxL' ? r.maxL : k === 'conf' ? r.conf : r[k] ?? Infinity);
+    // contracts you hold or have an open order on
+    const mine = new Map();
+    for (const p of acct.positions() || []) if (OCC.test(p.symbol || '')) mine.set(p.symbol, 'held');
+    for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '') && !mine.has(l.symbol)) mine.set(l.symbol, 'in an open order');
+    const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
+    const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop));
+    for (const r of pool) {
+      r.mine = r.syms.filter((x) => mine.has(x)).map((x) => `${occTxt(x)} ${mine.get(x)}`);
+    }
+    if (!showMine) pool = pool.filter((r) => !r.mine.length);
+    for (const r of pool) r.conf = r.mine.length;
+    pool.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
+    // overlaps: shares a contract with a candidate ranked above it (in this order)
+    const used = new Map();     // contract -> rank of the first row using it
+    const rows = [];
+    for (const r of pool) {
+      if (rows.length >= SCAN_KEEP) break;
+      const hit = r.syms.find((x) => used.has(x));
+      r.over = hit ? used.get(hit) : null;
+      if (hit && !showOver) continue;
+      rows.push(r);
+      for (const x of r.syms) if (!used.has(x)) used.set(x, rows.length);
+    }
+    tbl.hidden = !rows.length;
+    if (sc.about) {
+      $('scStatus').textContent = !sc.rows.length ? 'No defined-risk candidates with live quotes.'
+        : !rows.length ? `Nothing of ${sc.rows.length.toLocaleString()} candidates matches these filters (${sc.about}).`
+        : `${!showOver ? `${rows.length} sharing no contract, from ` : rows.length < pool.length ? `Top ${rows.length} of ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
+    }
     for (const th of tbl.querySelectorAll('th')) {
       if (th.dataset.k === k) th.setAttribute('aria-sort', d > 0 ? 'ascending' : 'descending'); else th.removeAttribute('aria-sort');
     }
@@ -1050,7 +1097,9 @@ export function initStrategies(loadScript, acct) {
         el('td', { class: 'num loss', text: usd(r.maxL, 0) }),
         el('td', { class: 'num', text: r.rr === Infinity ? '∞' : r.rr.toFixed(2) }),
         el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' }),
-        el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }));
+        el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }),
+        el('td', {}, ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
+          ...(r.over ? [el('span', { class: 'sflag', text: `overlaps #${r.over}` })] : [])));
       const go = () => loadCandidate(r);
       tr.addEventListener('click', go);
       tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
@@ -1068,6 +1117,7 @@ export function initStrategies(loadScript, acct) {
     $('sName').scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
   $('scRun').addEventListener('click', runScan);
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   const setPrice = (p) => { sc.price = p; $('scNat').classList.toggle('on', p === 'nat'); $('scMid').classList.toggle('on', p === 'mid'); };
   $('scNat').addEventListener('click', () => setPrice('nat'));
