@@ -1002,6 +1002,11 @@ const strategies = initStrategies(loadScript, {
   data: DATA,
   positions: () => lastPositions,
   place: (order, ref) => openOrderDialog({ id: 'strat', order, ref }, true),
+  orders: () => lastOrders,
+  // an open order changed in the explorer: a new limit only -> the usual change popup (replaced in place);
+  // other legs or quantity -> cancel it and place the new order, putting the original back if that fails
+  edit: (id, ref) => openOrderDialog({ id, ref }),
+  swap: (id, order, ref) => openOrderDialog({ id: 'swap', swapId: id, order, ref }),
 });
 let renderSeq = 0;
 async function render(html) {
@@ -1190,13 +1195,17 @@ function buyOrderFrom(d) {
 }
 function openOrderDialog(d, place = false) {
   if (typeof d.id !== 'string') return;
-  let o;
+  let o, swapOf = null;
   if (/^buy:[A-Z][A-Z0-9.]{0,9}$/.test(d.id)) {
     o = buyOrderFrom(d);
     place = true;
   } else if (d.id === 'strat') {
     o = openingOrderFrom(d.order);
     place = true;
+  } else if (d.id === 'swap') {
+    swapOf = typeof d.swapId === 'string' ? lastOrders.find((x) => x.id === d.swapId) : null;
+    o = swapOf && swapOf.type === 'limit' && swapOf.limit_price != null ? openingOrderFrom(d.order) : null;
+    place = false;
   } else if (/^new:\d{1,9}$/.test(d.id)) {
     o = closingOrderFrom(d.ref?.new);
     place = true;
@@ -1228,6 +1237,9 @@ function openOrderDialog(d, place = false) {
   if (o.synthetic && !o.buyNew && !o.opening) ordCur.closing = true;
   ordCur.opening = !!o.opening;
   ordCur.buyNew = !!o.buyNew;
+  if (swapOf) {         // cancel `swapOf`, then place `o`; `swapOf` is placed again if `o` is rejected
+    Object.assign(ordCur, { swap: swapOf, id: swapOf.id, recreate: true, opening: false, closing: false, heldBp: num(ref.held) });
+  }
   $('ordTif').value = o.time_in_force === 'day' ? 'day' : 'gtc';
   // shares are editable for a new buy and for an existing stock order (a plan click can prefill N)
   ordCur.qtyEdit = !!o.buyNew || (!mleg && !isOpt && !o.synthetic && o.type === 'limit' && o.order_class !== 'oco');
@@ -1269,6 +1281,7 @@ function openOrderDialog(d, place = false) {
   const stopLeg = isOco ? (o.legs || []).find((l) => l.stop_price != null) : null;
   ordCur.isOco = isOco;
   ordCur.recreate0 = ordCur.recreate;
+  if (ordCur.swap) $('ordMode').hidden = true;
   ordCur.stopLeg = stopLeg;
   ordCur.ocoOk = !mleg && ordCur.mult === 1 && o.type === 'limit' && Number.isInteger(+o.qty) &&
     (isOco || ordCur.basis !== null || /_to_close$/.test(o.position_intent || ''));
@@ -1322,9 +1335,11 @@ function setOrdMode() {
   $('ordKill').textContent = 'Cancel order…'; $('ordKill').disabled = false;
   $('ordGo').disabled = false;
   $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate ? 'Review cancel & re-place' : 'Review change';
-  $('ordMode').hidden = !ordCur?.recreate;
-  $('ordTitle').textContent = ordCur?.opening ? 'Place new order' : ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
+  $('ordMode').hidden = !ordCur?.recreate || !!ordCur?.swap;
+  $('ordTitle').textContent = ordCur?.swap ? 'Change open order' : ordCur?.opening ? 'Place new order' : ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
 }
+// an order's limit as the popup shows it: debit positive, credit negative
+const swapLim = (o) => (o.order_class === 'mleg' ? +o.limit_price : (o.side === 'sell' ? -o.limit_price : +o.limit_price));
 // the same order (legs, quantity, sides, time in force) at a new limit
 function orderBody(o, nl, tif) {
   const base = { type: 'limit', qty: o.qty, time_in_force: tif || o.time_in_force, limit_price: (nl < 0 ? '-' : '') + fmtPx(ordCur, nl) };
@@ -1457,7 +1472,7 @@ $('ordGo').addEventListener('click', async () => {
     // turning a plain order into an OCO: cancel it and place the OCO (Alpaca can't convert in place)
     c.convert = !!sl && !c.isOco && !c.place;
     c.recreate = c.recreate0 || c.convert;
-    if (nl === c.lim && !c.place && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
+    if (nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
     // buying power: the old order's share is released when it is replaced or cancelled
     $('ordGo').disabled = true;
     let bpNote = '';
@@ -1465,7 +1480,7 @@ $('ordGo').addEventListener('click', async () => {
       const acct = await new Alpaca(lastCreds).account();
       const stockBuy = c.mult === 1 && c.order.side === 'buy';
       const bp = +(stockBuy ? acct.buying_power : acct.options_buying_power);
-      const need = bpNeed(c, nl), held = c.place ? 0 : (bpNeed({ ...c, qty: c.qty0 ?? c.qty }, c.lim) || 0);
+      const need = bpNeed(c, nl), held = c.place ? 0 : c.swap ? (c.heldBp ?? 0) : (bpNeed({ ...c, qty: c.qty0 ?? c.qty }, c.lim) || 0);
       if (Number.isFinite(bp) && need !== null) {
         const avail = bp + held;
         if (need > avail + 0.005) {
@@ -1501,6 +1516,10 @@ $('ordGo').addEventListener('click', async () => {
       ? `Place a new ${T} OCO closing order for ${c.qty} sh: take-profit ${money2(nl)}${slTxt}.` + tifNote
       : c.isOco && !c.recreate
       ? `Change the OCO: take-profit ${dc(c.lim, false)} → ${money2(nl)}` + (c.slChanged ? `; stop-loss → ${money2(c.sl.stop)}${c.sl.limit ? ` (limit ${money2(c.sl.limit)})` : ''}` : '') + tifChg + '.'
+      : c.swap
+      ? `Cancel your open order (${legText(c.swap)}, quantity ${c.swap.qty}, at ${dc(swapLim(c.swap), true)}), then place a ${T} order to open: ` +
+        `${legText(c.order)}, quantity ${c.qty}, at ${dc(nl, c.mleg)}${c.mleg ? ' per spread' : ` per contract (${c.order.side})`} (${units}: ${sideTot} if it fills, before fees). ` +
+        'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
       : c.opening
       ? `Place a new ${T} order to open: ${legText(c.order)}, quantity ${c.qty}, at ${dc(nl, c.mleg)}${c.mleg ? ' per spread' : ` per contract (${c.order.side})`} (${units}: ${sideTot} if it fills, before fees).` + tifNote
       : c.closing
@@ -1583,12 +1602,17 @@ $('ordGo').addEventListener('click', async () => {
     const nb = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
     if (c.qtyChanged) nb.qty = String(c.qty);
     const res = await api.placeOrder(nb);
-    await afterOrderChange(`· ${c.und} order cancelled and placed again${c.convert ? ' as an OCO' : ''} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
+    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `cancelled and placed again${c.convert ? ' as an OCO' : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
   } catch (e) {
     // put the original order back at its old price
     $('ordGo').textContent = 'Restoring…';
     try {
       const old = c.stopLeg ? { stop: +c.stopLeg.stop_price, limit: c.stopLeg.limit_price != null ? +c.stopLeg.limit_price : null } : null;
+      if (c.swap) {
+        await api.placeOrder(orderBody(c.swap, +c.swap.limit_price));
+        await afterOrderChange(`· ${c.und}: Alpaca rejected the changed order (${e.message}); the original order was placed again at ${dc(swapLim(c.swap), true)}`, true);
+        return;
+      }
       await api.placeOrder(c.isOco && old ? ocoBody(c.order, c.lim, old) : orderBody(c.order, c.lim));
       await afterOrderChange(`· ${c.und}: Alpaca rejected the new price (${e.message}); the original order was placed again at ${dc(c.lim, c.mleg)}`, true);
     } catch (e2) {

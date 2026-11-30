@@ -45,6 +45,12 @@ much the mid has moved in the last minute. Your limit price follows the mid unti
 limit line; **Place order…** opens the same review-and-confirm popup as the order editor, with that limit
 filled in, and sends one multi-leg order for the option legs (shares are not part of the order).
 
+Your open orders that open option positions are badged on the symbol chips and listed under the symbol.
+**Load** puts one in the builder (as the named strategy it matches, or as a custom strategy) with its limit,
+quantity and your open position shown. **Update order…** changes its limit in place when only the price
+changed; with other strikes, legs or quantity it cancels the order and places the new one, and puts the
+original back if Alpaca rejects the new one.
+
 **Scan the chain for strategies** ranks every defined-risk strategy (each sold call or put covered by a bought
 one) across the expirations up to 60 days out, priced at the natural price or the mid, with max profit and
 loss, reward/risk, chance of profit and expected P/L. The last two assume a lognormal price at expiration at

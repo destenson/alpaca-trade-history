@@ -34,6 +34,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div id="sHeldL" class="sheld" hidden><span class="sgname">Held</span><span id="sHeld"></span></div>
     </div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>
+    <div id="sOrders" class="sorders" hidden><span class="sgname">Your open orders</span><ul id="sOrdList"></ul></div>
     <details id="sScan" class="sscan">
       <summary>Scan the chain for strategies</summary>
       <div class="srow sscanin">
@@ -64,6 +65,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     </div>
     <div class="sbody">
       <div class="sside">
+        <p id="sEditing" class="sediting" hidden><span></span> <button type="button" id="sEditStop" class="linkbtn">Stop editing</button></p>
         <h3 id="sName"></h3>
         <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">IV</th></tr></thead><tbody id="sLegs"></tbody></table>
         <div id="sStats" class="sstats"></div>

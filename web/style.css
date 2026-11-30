@@ -186,6 +186,16 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .slimit .sinline { align-items: center; }
 #strat .sorder > button:not(.primary) { padding: 8px 12px; }
 #strat .sorder #sNote { flex: 1 1 100%; }
+#strat .sbadge { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 5px; border-radius: 999px; background: var(--accent);
+  color: var(--accent-ink, #fff); font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center; vertical-align: 1px; }
+#strat .sorders { margin: -4px 0 14px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+#strat .sorders ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; flex: 1 1 400px; }
+#strat .sorders li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; font-variant-numeric: tabular-nums; }
+#strat .sorders li button { padding: 3px 10px; font-size: 12.5px; }
+#strat .sorders li.on { font-weight: 600; }
+#strat .sediting { margin: 0 0 8px; padding: 6px 10px; border-radius: 8px; font-size: 13px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid var(--accent); }
+#strat .linkbtn { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
 #strat .sscan { border: 1px solid var(--ring); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; }
 #strat .sscan > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 #strat .sscan[open] > summary { margin-bottom: 10px; }

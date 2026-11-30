@@ -229,16 +229,151 @@ export function initStrategies(loadScript, acct) {
     return syms.filter((_, i) => ok[i]);
   }
   async function fillSymbols() {
-    const held = await heldUnderlyings();
+    const counts = {};
+    for (const o of openingOrders()) counts[o.und] = (counts[o.und] || 0) + 1;
+    const held = [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort();
     $('sHeld').replaceChildren(...held.map((s) => {
       const b = el('button', { type: 'button', class: 'chip small', text: s });
+      if (counts[s]) {
+        b.append(el('span', { class: 'sbadge', text: String(counts[s]) }));
+        b.title = `${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`;
+      }
       b.setAttribute('aria-pressed', String(s === st.und));
       b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
       return b;
     }));
     $('sHeldL').hidden = !held.length;
+    // the order being edited is gone (filled, cancelled or replaced): stop editing it
+    if (st.order && !openingOrders().some((o) => o.id === st.order.id)) stopEditing();
+    renderOrders();
     return held;
   }
+
+  // ------------------------------------------------------------------ open orders
+  // Working limit orders whose every leg opens an option position (closing orders are left out), parsed.
+  function openingOrders() {
+    const out = [];
+    for (const o of (acct.orders?.() || [])) {
+      if (!o || o.type !== 'limit' || o.limit_price == null) continue;
+      const raw = o.legs?.length ? o.legs : [o];
+      const legs = [];
+      for (const l of raw) {
+        const m = OCC.exec(l?.symbol || '');
+        if (!m || !/_to_open$/.test(l.position_intent || '')) { legs.length = 0; break; }
+        const d = m[2];
+        legs.push({ symbol: l.symbol, und: m[1], exp: `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`, t: m[3], strike: +m[4] / 1000,
+          r: (l.side === 'sell' ? -1 : 1) * (o.legs?.length ? (+l.ratio_qty || 1) : 1) });
+      }
+      if (!legs.length || legs.some((l) => l.und !== legs[0].und)) continue;
+      const lim = +o.limit_price;
+      // the order's price as the explorer shows a net: per spread, debit positive
+      const net = o.order_class === 'mleg' ? lim : (o.side === 'sell' ? -lim : lim);
+      out.push({ id: o.id, o, und: legs[0].und, legs, qty: +o.qty, net, exps: [...new Set(legs.map((l) => l.exp))],
+        tif: (o.time_in_force || '').toUpperCase(), status: o.status });
+    }
+    return out;
+  }
+  const legTxt = (legs) => legs.map((l) => `${l.r > 0 ? 'buy' : 'sell'} ${Math.abs(l.r) > 1 ? Math.abs(l.r) + '× ' : ''}${l.strike}${l.t}`).join(', ');
+  let ordQuoteSeq = 0;
+  function renderOrders(fetchQuotes = true) {
+    const mine = st.und ? openingOrders().filter((x) => x.und === st.und) : [];
+    $('sOrders').hidden = !mine.length;
+    $('sOrdList').replaceChildren(...mine.map((x) => {
+      // the order's limit against the market now (from the latest quotes of its contracts)
+      let mid = 0, nat = 0;
+      for (const l of x.legs) {
+        const q = st.quotes[l.symbol];
+        if (!q || q.bid == null || q.ask == null || mid === null) { mid = nat = null; continue; }
+        mid += l.r * (q.bid + q.ask) / 2; nat += l.r * (l.r > 0 ? q.ask : q.bid);
+      }
+      const mkt = mid === null ? '' : ` · now mid ${dcTxt(mid)}, natural ${dcTxt(nat)}`;
+      const exp = x.exps.length === 1 ? expLabel(x.exps[0]) : x.exps.map(expLabel).join(' / ');
+      const li = el('li', {}, el('span', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty} · limit ${dcTxt(x.net)} ${x.tif}${mkt}` }));
+      const editing = st.order?.id === x.id;
+      li.classList.toggle('on', editing);
+      if (x.exps.length > 1) li.append(el('span', { class: 'muted', text: '(several expirations: change it on the Orders tab)' }));
+      else {
+        const b = el('button', { type: 'button', text: editing ? 'Editing' : 'Load' });
+        b.disabled = editing;
+        b.addEventListener('click', () => loadOrder(x));
+        li.append(b);
+      }
+      return li;
+    }));
+    if (fetchQuotes && mine.length) {
+      const seq = ++ordQuoteSeq;
+      const syms = [...new Set(mine.flatMap((x) => x.legs.map((l) => l.symbol)))];
+      loadLatest(syms).then(() => { if (seq === ordQuoteSeq) renderOrders(false); }, () => {});
+    }
+  }
+  // which named strategy (and side) an order's legs are, if any: a leg-for-leg match of type and ratio whose
+  // strikes keep that strategy's shape
+  function perms(n) {
+    if (n <= 1) return [[0].slice(0, n)];
+    const out = [];
+    for (const p of perms(n - 1)) for (let i = 0; i < n; i++) out.push([...p.slice(0, i), n - 1, ...p.slice(i)]);
+    return out;
+  }
+  function matchStrategy(legs) {
+    for (const s0 of STRATEGIES) {
+      if (s0.legs.length !== legs.length || s0.legs.some((l) => l.t === 'S')) continue;
+      for (const side of [s0.side, s0.side === 'buy' ? 'sell' : 'buy']) {
+        const sign = side === 'buy' ? 1 : -1;
+        for (const p of perms(legs.length)) {
+          const at = s0.legs.map((l, i) => legs[p[i]]);
+          if (!s0.legs.every((l, i) => l.t === at[i].t && l.q * sign === at[i].r)) continue;
+          let ok = true;
+          for (let i = 0; i < at.length && ok; i++) for (let j = 0; j < at.length; j++) {
+            const a = s0.legs[i], b = s0.legs[j];
+            if ((a.k < b.k && !(at[i].strike < at[j].strike)) || (a.k === b.k && at[i].strike !== at[j].strike)) { ok = false; break; }
+          }
+          if (ok) return { pick: s0, side, strikes: at.map((l) => l.strike) };
+        }
+      }
+    }
+    // custom: the order's own legs (offsets = strike rank), loaded as they are
+    const ks = [...new Set(legs.map((l) => l.strike))].sort((a, b) => a - b);
+    const mid = (ks.length - 1) / 2;
+    const pick = { id: 'custom', group: '', names: ['Custom strategy', 'Custom strategy'], side: 'buy',
+      legs: legs.map((l) => ({ t: l.t, k: ks.indexOf(l.strike) - mid, q: l.r })), fixed: legs.map((l) => l.strike) };
+    return { pick, side: 'buy', strikes: pick.fixed };
+  }
+  async function loadOrder(x) {
+    const exp = x.exps[0];
+    if (!st.chain?.[exp]) { status(`Alpaca no longer lists the contracts of this order (${expLabel(exp)}).`, true); return; }
+    if (exp !== st.exp) {
+      const seq = ++st.loading;
+      status(`Loading ${st.und} quotes for ${expLabel(exp)}…`);
+      try { st.quotes = await loadQuotes(st.und, exp); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
+      if (seq !== st.loading) return;
+      st.exp = exp; $('sExp').value = exp;
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}`);
+    }
+    const m = matchStrategy(x.legs);
+    st.pick = m.pick; st.side = m.side;
+    if (m.pick.id !== 'custom') store.set(PICK_KEY, m.pick.id);
+    // order ratios are per spread; the builder's legs carry the strategy's own ratios
+    build(true);
+    st.legs.forEach((l, i) => { if (l.t !== 'S') l.strike = m.strikes[i]; });
+    st.qty = x.legs.length === 1 ? x.qty : x.qty;
+    $('sQty').value = st.qty;
+    st.order = { id: x.id, x };
+    st.showPos = true; $('sShowPos').checked = true;
+    renderLegs();
+    st.sig = legSig(); st.hist = [];
+    st.limit = x.net * unitOf();
+    editingBanner();
+    renderOrders(false);
+    update();
+    $('sName').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  function editingBanner() {
+    const x = st.order?.x;
+    $('sEditing').hidden = !x;
+    $('sOrder').textContent = x ? 'Update order…' : 'Place order…';
+    if (x) $('sEditing').firstChild.textContent = `Editing your open order: ${legTxt(x.legs)} · ×${x.qty} at ${dcTxt(x.net)} ${x.tif}.`;
+  }
+  function stopEditing() { st.order = null; editingBanner(); renderOrders(false); }
 
   function status(t, err) { $('sStatus').textContent = t || ''; $('sStatus').classList.toggle('err', !!err); }
 
@@ -252,6 +387,7 @@ export function initStrategies(loadScript, acct) {
       if (seq !== st.loading) return;
       const exps = Object.keys(chain).sort();
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
+      if (st.order && st.order.x.und !== und) stopEditing();
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {};
       sc.run++; sc.rows = []; sc.qcache = {}; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
@@ -276,6 +412,7 @@ export function initStrategies(loadScript, acct) {
       const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
       status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}`);
       build(reset);
+      renderOrders();
     } catch (e) {
       if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true);
     }
@@ -365,7 +502,7 @@ export function initStrategies(loadScript, acct) {
     $('sSideSell').classList.toggle('on', st.side === 'sell');
     if (!st.chain) { st.noFit = false; renderLegs(); update(); return; }
     const sign = st.side === 'buy' ? 1 : -1;
-    const ks = defaultStrikes() || st.pick.legs.map(() => null);
+    const ks = (st.pick.fixed && [...st.pick.fixed]) || defaultStrikes() || st.pick.legs.map(() => null);
     st.noFit = ks.some((k, i) => k === null && st.pick.legs[i].t !== 'S');
     const old = st.legs;
     st.legs = st.pick.legs.map((l, i) => {
@@ -746,12 +883,22 @@ export function initStrategies(loadScript, acct) {
       ? { order_class: 'simple', symbol: ol[0].symbol, side: ol[0].side, position_intent: ol[0].position_intent, qty: String(qty) }
       : { order_class: 'mleg', qty: String(qty), legs: ol };
     const mid = per(n.mid), nat = per(n.nat);
-    acct.place(order, {
+    const ref = {
       label: `${st.und} ${nameOf(st.pick, st.side)} · ${expLabel(st.exp)} · ${legs.map((l) => `${l.r > 0 ? 'buy' : 'sell'} ${Math.abs(l.r) / g > 1 ? Math.abs(l.r) / g + '× ' : ''}${l.strike}${l.t}`).join(', ')}`,
       mid: single ? Math.abs(mid) : mid, natural: single ? Math.abs(nat) : nat,
       prefill: Math.round((single ? Math.abs(per(limitOf(n))) : per(limitOf(n))) * 100) / 100,
       maxloss: pay.maxL,
-    });
+    };
+    if (!st.order) { acct.place(order, ref); return; }
+    // editing an open order: the same contracts, sides, ratios and quantity -> change its limit in place;
+    // anything else -> cancel it and place this one (the original is put back if this one is rejected)
+    const x = st.order.x;
+    const key = (o) => (o.legs?.length ? o.legs : [o]).map((l) => `${l.symbol}:${l.side}:${o.legs?.length ? (+l.ratio_qty || 1) : 1}`).sort().join(',') + '×' + o.qty;
+    if (key(order) === key(x.o)) { acct.edit(x.id, ref); return; }
+    // options buying power the original holds now (released when it is cancelled)
+    const held = analyze(x.legs.map((l) => ({ t: l.t, q: l.r * x.qty, strike: l.strike, cost: 0 })), -x.net * x.qty * 100);
+    ref.held = Math.max(Math.max(0, x.net) * x.qty * 100, held.maxL === null ? 0 : -held.maxL);
+    acct.swap(x.id, order, ref);
   }
 
 
@@ -948,6 +1095,7 @@ export function initStrategies(loadScript, acct) {
   $('sShowPos').addEventListener('change', () => { st.showPos = $('sShowPos').checked; update(); });
   $('sReset').addEventListener('click', () => build(true));
   $('sOrder').addEventListener('click', placeOrder);
+  $('sEditStop').addEventListener('click', stopEditing);
   $('sLimit').addEventListener('change', setLimitFromInput);
   $('sLimit').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('sLimit').blur(); setLimitFromInput(); } });
   $('sLimitMid').addEventListener('click', () => { st.limit = null; update(); });
