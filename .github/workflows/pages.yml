@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: Branch whose push started this deployment (dev: its engine tests must pass too)
+        description: "Branch whose push started this deployment (for dev, its engine tests must pass too)"
         default: main
 
 permissions:
