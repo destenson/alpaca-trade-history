@@ -109,11 +109,13 @@ pub struct Tbl<'a> {
     pub groups: Vec<Option<(String, bool)>>,
     /// HTML shown after a cell's content: (row, column) -> badge (see `Tbl::badge`)
     pub badges: std::collections::HashMap<(usize, String), String>,
+    /// What a cell sorts by when it isn't its shown value: (row, column) -> number (see `Tbl::sort_key`)
+    pub sort_keys: std::collections::HashMap<(usize, String), f64>,
 }
 
 impl<'a> Tbl<'a> {
     pub fn new(cols: &[&str]) -> Tbl<'a> {
-        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default() }
+        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default() }
     }
     /// A badge (HTML, e.g. `exp_badge`) after column `col` of the last row pushed; empty = none.
     pub fn badge(&mut self, col: &str, html: String) {
@@ -121,8 +123,14 @@ impl<'a> Tbl<'a> {
             self.badges.insert((self.rows.len() - 1, col.to_string()), html);
         }
     }
+    /// Sort column `col` of the last row pushed by `v` instead of its value (which stays in `data-v`).
+    pub fn sort_key(&mut self, col: &str, v: f64) {
+        if !self.rows.is_empty() {
+            self.sort_keys.insert((self.rows.len() - 1, col.to_string()), v);
+        }
+    }
     pub fn with_cols(cols: Vec<String>) -> Tbl<'a> {
-        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default() }
+        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default() }
     }
     pub fn f(mut self, col: &str, f: impl Fn(&Cell) -> String + 'a) -> Self {
         self.fmt.push((col.to_string(), Box::new(f)));
@@ -444,7 +452,11 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
                 None => html,
             };
             let html = if ci == 0 { format!("{}{}", std::mem::take(&mut toggle), html) } else { html };
-            body.push_str(&format!("<td data-v=\"{}\"{}>{}</td>", esc(&raw), cls, html));
+            let sk = match t.sort_keys.get(&(ri, c.clone())) {
+                Some(k) => format!(" data-s=\"{}\"", py_float(*k)),
+                None => String::new(),
+            };
+            body.push_str(&format!("<td data-v=\"{}\"{}{}>{}</td>", esc(&raw), sk, cls, html));
         }
         body.push_str("</tr>");
     }
@@ -622,6 +634,21 @@ impl<'a> Report<'a> {
             }
         }
         n
+    }
+
+    /// Trading sessions from today to `exp` as `dte_sessions` counts them, negative for an expiration
+    /// already past (sessions since it).
+    pub fn dte_signed(&self, exp: NaiveDate) -> i64 {
+        let mut d = exp;
+        let today = self.today();
+        let mut n = 0;
+        while d < today {
+            d += chrono::Duration::days(1);
+            if crate::reprice::is_trading_day(d) {
+                n += 1;
+            }
+        }
+        if n > 0 { -n } else { self.dte_sessions(exp) }
     }
 
     /// A "DTE<n>" badge for an open option position or order expiring `exp`: red at DTE0, brown at DTE1,

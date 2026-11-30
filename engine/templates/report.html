@@ -750,7 +750,7 @@ root.querySelectorAll('table.sortable').forEach(t => {
     t.querySelectorAll('th').forEach(h => h.classList.remove('asc', 'desc'));
     th.classList.add(asc ? 'asc' : 'desc');
     const rows = Array.from(t.tBodies[0].rows);
-    const val = r => { const v = r.cells[i].dataset.v; const n = parseFloat(v); return isNaN(n) || !/^-?[\d.e+-]+$/.test(v) ? v : n; };
+    const val = r => { const v = r.cells[i].dataset.s ?? r.cells[i].dataset.v; const n = parseFloat(v); return isNaN(n) || !/^-?[\d.e+-]+$/.test(v) ? v : n; };
     const cmp = (a, b) => { const x = val(a), y = val(b);
       const c = (typeof x === 'number' && typeof y === 'number') ? x - y : String(x).localeCompare(String(y));
       return (asc ? c : -c) || (orig.get(a) ?? Infinity) - (orig.get(b) ?? Infinity); };

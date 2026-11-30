@@ -230,6 +230,15 @@ impl<'a> Report<'a> {
                 let held: Vec<&str> = a_ledger_syms(self.a, r.combo_id);
                 tb.badge("Legs", self.exp_badge(&held));
             }
+            // Legs sorts by DTE from now, counted like the badge: an open strategy's soonest-expiring held leg
+            // (closed ones: their soonest leg, negative once past); ties keep the table's order
+            let held: std::collections::HashSet<&str> = self.a.open_positions.iter().filter(|p| p.qty != 0.0).map(|p| p.symbol.as_str()).collect();
+            let legs: Vec<&str> = self.a.ledger.combos.get(r.combo_id.wrapping_sub(1)).map(|c| c.legs.keys().map(|s| s.as_str()).collect()).unwrap_or_default();
+            let soonest = |syms: &[&str]| syms.iter().filter_map(|s| crate::occ::parse_occ(s).map(|c| c.expiry)).min();
+            let still: Vec<&str> = if r.is_open { a_ledger_syms(self.a, r.combo_id).into_iter().filter(|s| held.contains(*s)).collect() } else { vec![] };
+            if let Some(e) = soonest(&still).or_else(|| soonest(&legs)) {
+                tb.sort_key("Legs", self.dte_signed(e) as f64);
+            }
         }
         let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's row to see it in its underlying's card above, or its P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit.";
         if self.share {
