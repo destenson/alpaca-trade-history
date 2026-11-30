@@ -178,6 +178,7 @@ impl<'a> Report<'a> {
         } else {
             format!("<p class=\"note\">Not projected here: {} (take-profits and exits on positions you already hold).</p>", skipped.join(" and "))
         };
+        let closing: Vec<PendingOrder> = allo.iter().filter(|o| o.is_option && o.effect == "close").cloned().collect();
         let mut opening: Vec<PendingOrder> = allo.into_iter().filter(|o| o.is_option && o.effect != "close").collect();
         if opening.is_empty() {
             self.section("orders", "Orders", format!("<p class=\"empty\">No open option strategy orders.</p>{}", skip_note));
@@ -602,8 +603,226 @@ impl<'a> Report<'a> {
                 w
             ));
         }
+        // ---- one card per underlying: every order on it together, like the Options tab's position cards
+        for (gi, (und, os)) in groups.iter().enumerate() {
+            parts.push(self.underlying_card(gi, und, os, &opening, &closing, today, &market));
+        }
         parts.push(skip_note);
         self.section("orders", "Orders", parts.concat());
+    }
+
+    /// The orders on one underlying as if they all filled: each order's payoff, the total, the estimate
+    /// now and at each later close, your current position on it and open orders that close part of it.
+    #[allow(clippy::too_many_arguments)]
+    fn underlying_card(&mut self, gi: usize, und: &str, os: &[usize], opening: &[PendingOrder], closing: &[PendingOrder], today: NaiveDate, market: &rp::Market) -> String {
+        let a = self.a;
+        let snaps = &a.bundle.option_snapshots;
+        let w = when(market);
+        let n = os.len();
+        let no_market = os.iter().any(|&i| opening[i].unpriced());
+        // the whole set: combined when there are several orders, the order itself otherwise
+        let (cur, max_gain, max_loss, zones, net_total, est_total, model, sp) = if n > 1 {
+            let refs: Vec<&PendingOrder> = os.iter().map(|&i| &opening[i]).collect();
+            let Some(d) = O::combine(&refs, &a.open_positions, snaps, today, Some(market)) else { return String::new() };
+            (d.curves, d.max_gain, d.max_loss, d.zones, d.net, d.est_open, d.model, d.spot)
+        } else {
+            let o = &opening[os[0]];
+            let u = o.units * o.mult();
+            (o.curves.clone().unwrap(), o.max_gain, o.max_loss, o.zones.clone(), o.net.unwrap_or(0.0) * u, o.est_open.map(|e| e * u), o.model.clone(), o.spot.unwrap())
+        };
+        let all = if n > 1 { format!("If all {} fill", n) } else { "If it fills".into() };
+        let mut head = format!("{}: net {} · max profit {} · max loss {} · profit zone {}", all, px(Some(net_total), false), lim(max_gain), super::lim_loss(max_loss), super::zones_text(&zones));
+        if cur.combined.is_some() {
+            head.push_str(&format!(
+                "<br>With your current {} position: max loss after {} {} · max profit {} · profit zone {}",
+                esc(und),
+                if n > 1 { "all fill" } else { "the fill" },
+                super::lim_loss(cur.comb_max_loss),
+                lim(cur.comb_max_gain),
+                super::zones_text(&cur.comb_zones)
+            ));
+        }
+        if model.is_some() {
+            head.push_str(&format!("<br><span class=\"rp-est\" id=\"est_ou_{}\">Estimated value at {}: <b>{}</b> vs {} at your limits</span>", gi, w, px(est_total, false), px(Some(net_total), false)));
+        }
+        if no_market {
+            head.push_str("<br>Some of these contracts have no quotes yet: the estimate curves appear once they all trade.");
+        }
+
+        // ---- chart: each order, all of them, the estimate now and at each later close
+        let mut data = Vec::new();
+        for (k, &i) in os.iter().enumerate() {
+            let o = &opening[i];
+            if o.curves.is_none() {
+                continue;
+            }
+            // on the shared price grid, so every curve spans the whole chart
+            let us = O::order_units(o);
+            let ur: Vec<&crate::interpret::Unit> = us.iter().collect();
+            let g = crate::interpret::evaluate(&ur, &o.strategy, sp, today, &cur.x, &cur.x);
+            data.push(json!({"type": "scatter", "mode": "lines", "name": format!("#{} {} @ {}", i + 1, name(o), px(o.net, o.net_is_estimate)),
+                "x": super::jraw(&g.curve_x), "y": super::jraw(&g.curve_expiry), "line": {"color": S[k % 8], "width": 2}}));
+        }
+        let (all_exp, all_now) = if n > 1 { ("All orders at expiration", "All orders") } else { ("Order at expiration", "Order") };
+        if n > 1 {
+            data.push(json!({"type": "scatter", "mode": "lines", "name": all_exp, "x": super::jraw(&cur.x), "y": super::jraw(&cur.expiry), "line": {"color": "var:ink", "width": 2, "dash": "dash"}}));
+        }
+        let mut t_open = Value::Null;
+        let mut t_mark = Value::Null;
+        let mut t_comb = Value::Null;
+        let mut days = Vec::new();
+        if !no_market {
+            let nm = match (&model, market.is_open) {
+                (Some(_), true) => format!("{} now (est.)", all_now),
+                (Some(_), false) => format!("{} at next open (est.)", all_now),
+                _ => format!("{} today (at IV)", all_now),
+            };
+            t_open = json!(data.len());
+            data.push(json!({"type": "scatter", "mode": "lines", "name": nm, "x": super::jraw(&cur.x), "y": super::jraw(&cur.today), "line": {"color": NEUTRAL, "width": 2, "dash": "dot"}}));
+        }
+        if let Some(m) = &model {
+            let y0 = interp(sp, &cur.x, &cur.today);
+            t_mark = json!(data.len());
+            data.push(json!({"type": "scatter", "mode": "markers", "name": "Estimated P&L at that price", "x": [jf(sp)], "y": [jr(y0, 2)],
+                "marker": {"color": "var:ink", "size": 9, "symbol": "circle-open", "line": {"width": 2}}, "hovertemplate": "est. P&L %{y:$,.2f}<extra></extra>"}));
+            // the estimate at each later trading day's close until the first expiration, fading out
+            let mp = &m.order;
+            let first = mp.legs.iter().map(|l| l[3]).fold(f64::INFINITY, f64::min);
+            let mut ds = Vec::new();
+            let mut d = util::ny_date(&market.valuation);
+            for _ in 0..400 {
+                d += chrono::Duration::days(1);
+                if !rp::is_trading_day(d) {
+                    continue;
+                }
+                let dt = rp::trading_days(&market.valuation, &util::from_ny(d, 16, 0, 0)) / rp::TRADING_DAYS;
+                if dt >= first - 0.5 / rp::TRADING_DAYS {
+                    break;
+                }
+                ds.push((d, dt));
+            }
+            let step = (ds.len() as f64 / 12.0).ceil().max(1.0) as usize;
+            let nd = ds.len();
+            let picked: Vec<(NaiveDate, f64)> = ds.into_iter().enumerate().filter(|(k, _)| (nd - 1 - k) % step == 0).map(|x| x.1).collect();
+            let np = picked.len();
+            for (k, (d, dt)) in picked.into_iter().enumerate() {
+                let y: Vec<f64> = cur.x.iter().map(|&x| {
+                    let mut v = -mp.cost + mp.shares * x;
+                    for l in &mp.legs {
+                        v += l[2] * rp::bs(x, l[0], (l[3] - dt).max(0.0), l[4].max(1e-3), if l[1] == 1.0 { 'C' } else { 'P' });
+                    }
+                    v
+                }).collect();
+                let fade = 0.75 - 0.55 * k as f64 / (np.max(2) - 1) as f64;
+                days.push(json!([data.len(), jr(dt, 8)]));
+                data.push(json!({"type": "scatter", "mode": "lines", "name": "Each later trading day's close (est.)", "x": super::jraw(&cur.x), "y": super::jraw(&y),
+                    "line": {"color": NEUTRAL, "width": 1.5, "dash": "dot"}, "opacity": jr(fade, 3), "legendgroup": "days", "showlegend": k == 0,
+                    "hovertemplate": format!("{} close (est.): %{{y:$,.2f}}<extra></extra>", d.format("%a %m/%d"))}));
+            }
+        }
+        let plus = if n > 1 { "Position + all orders" } else { "Position + order" };
+        if let (Some(pos), Some(comb)) = (&cur.position, &cur.combined) {
+            data.push(json!({"type": "scatter", "mode": "lines", "name": "Current position at expiration", "x": super::jraw(&cur.x), "y": super::jraw(pos), "line": {"color": "var:muted", "width": 1.5}, "visible": "legendonly", "legendgroup": "pos"}));
+            data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} at expiration", plus), "x": super::jraw(&cur.x), "y": super::jraw(comb), "line": {"color": "var:series-5", "width": 2, "dash": "dash"}, "visible": "legendonly", "legendgroup": "pos"}));
+            if let (Some(m), Some(ct)) = (&model, &cur.combined_today) {
+                if m.pos.is_some() {
+                    t_comb = json!(data.len());
+                    data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} at next open (est.)", plus), "x": super::jraw(&cur.x), "y": super::jraw(ct), "line": {"color": "var:series-5", "width": 1.2, "dash": "dot"}, "visible": "legendonly", "legendgroup": "pos"}));
+                }
+            }
+        }
+        // open orders that close part of what you hold on it: the P&L they lock in against the legs' cost
+        let mut closers = Vec::new();
+        for o in closing.iter().filter(|o| o.underlying == und) {
+            let Some(net) = o.net else { continue };
+            let mut basis = 0.0;
+            let mut ok = true;
+            for l in &o.legs {
+                match a.open_positions.iter().find(|p| p.symbol == l.symbol && p.qty != 0.0) {
+                    Some(p) => basis += p.cost_basis / p.qty * -l.ratio * o.units,
+                    None => ok = false,
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let pnl = -net * o.units * o.mult() - basis;
+            let price = format!("${:.2} {}", net.abs(), if net < 0.0 { "credit" } else { "debit" });
+            closers.push(format!("{} at {} ({} if filled)", o.legs_label(), price, money(pnl, true, 2)));
+            data.push(json!({"type": "scatter", "mode": "lines", "name": format!("Closing order ({}) at {}: {} if filled", o.legs_label(), price, money(pnl, true, 2)),
+                "x": super::jraw(&cur.x), "y": cur.x.iter().map(|_| jr(pnl, 2)).collect::<Vec<_>>(), "line": {"color": "var:series-6", "width": 2, "dash": "dashdot"},
+                "visible": "legendonly", "legendgroup": "close", "hovertemplate": "%{y:$,.2f}"}));
+        }
+        if !closers.is_empty() {
+            head.push_str(&format!("<br>Open closing order{} on your {} position: {}", if closers.len() != 1 { "s" } else { "" }, esc(und), closers.join("; ")));
+        }
+        let mu = market.underlyings.get(und);
+        let spot_lbl = if mu.map(|u| u.stale()).unwrap_or(false) { "latest" } else { "spot" };
+        let first_exp = os.iter().filter_map(|&i| opening[i].expiry).min();
+        let xt = format!("{} price at expiration{}", und, first_exp.map(|e| format!(" ({})", e.format("%b %d"))).unwrap_or_default());
+        let fid = format!("f_ordu_{}", slug(&[und]));
+        let shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
+                            {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
+        let fig = self.fig(&fid, data, json!({"shapes": shapes, "hovermode": "x unified", "showlegend": true,
+            "legend": {"orientation": "h", "y": -0.22, "yanchor": "top"},
+            "xaxis": {"tickprefix": "$", "title": {"text": xt}}, "yaxis": {"tickprefix": "$"},
+            "annotations": [{"x": sp, "yref": "paper", "y": 1, "text": format!("{} ${}", spot_lbl, commas(sp, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
+            420, "", "", "", false);
+        if let (Some(m), false) = (&model, t_open.is_null()) {
+            self.rp_views.push(json!({"kind": "order", "fid": fid, "und": und, "x": super::jraw(&cur.x), "order": m.order.to_json(),
+                "pos": if t_comb.is_null() { Value::Null } else { m.pos.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null) },
+                "net": jf(net_total), "um": Value::Null, "t_open": t_open, "t_mark": t_mark, "t_comb": t_comb,
+                "est": format!("est_ou_{}", gi), "rows": [], "days": days}));
+        }
+
+        // ---- table: the orders on it
+        let mut tb = Tbl::new(&["#", "Strategy", "Legs", "Expires", "Limit", "Mid (quoted)", "Natural", "Max profit", "Max loss", "Profit zone", "Prob. profit"])
+            .f("Max profit", super::flim())
+            .f("Max loss", super::flim_loss())
+            .f("Prob. profit", super::fp(false, 0));
+        for &i in os {
+            let o = &opening[i];
+            let exp = match o.expiry {
+                Some(e) => Cell::T(format!("{} · {}d", e.format("%m/%d"), (e - today).num_days()), (e - today).num_days() as f64),
+                None => Cell::s("–"),
+            };
+            tb.push(vec![
+                Cell::I(i as i64 + 1),
+                strat(o),
+                Cell::s(o.legs_label()),
+                exp,
+                limit_cell(o),
+                Cell::s(px(o.mid_now, false)),
+                price_cell(o, o.natural),
+                Cell::F(o.max_gain),
+                Cell::F(o.max_loss),
+                super::zone_cell(&o.zones, &o.breakevens),
+                Cell::F(o.pop.unwrap_or(f64::NAN)),
+            ]);
+        }
+        let sum_loss: f64 = os.iter().map(|&i| opening[i].max_loss.min(0.0)).sum();
+        let summary = if n > 1 {
+            format!(
+                "<p class=\"sub\">{} orders · sum of each one's own max loss {}{}.</p>",
+                n,
+                lim(sum_loss),
+                if !sum_loss.is_infinite() && (sum_loss - max_loss).abs() > 0.5 { " (each order's worst price differs, so together they can lose less than this; but if only some fill, this is what you could be left exposed to)" } else { "" }
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "<figure class=\"card wide\"><h3>{}: {} open order{}</h3><p class=\"sub\">{}</p>{}{}{}<p class=\"note\">P&amp;L at your limit prices, fees excluded, as if every order here filled now. Expiration curves value every leg at intrinsic (later-dated legs of calendars/diagonals are approximated). The dotted curves are the estimated value at {} and at each later trading day's close, from the re-pricing inputs. Click “Current position”, “{}” or a closing order in the legend to add them.</p></figure>",
+            super::ticker(und),
+            n,
+            if n != 1 { "s" } else { "" },
+            head,
+            summary,
+            table(&tb, &format!("t_ordu_{}", gi), &[]),
+            fig,
+            w,
+            plus
+        )
     }
 
     /// Per-underlying re-pricing inputs. Rows for the same underlying stay in sync across tabs.
