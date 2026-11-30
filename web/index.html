@@ -42,7 +42,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div class="srow sscanin">
         <label title="Leave empty for any">Max loss ($)<input id="scMaxLoss" type="number" step="50" min="0" inputmode="decimal" placeholder="any"></label>
         <label title="Leave empty for any">Min chance of profit (%)<input id="scMinPop" type="number" step="5" min="0" max="100" inputmode="decimal" placeholder="any"></label>
-        <div class="sfield"><span class="slabel">Price at</span><div class="sseg" role="group" aria-label="Price the candidates at"><button type="button" id="scNat" class="on">Natural</button><button type="button" id="scMid">Mid</button></div></div>
+        <div class="sfield"><span class="slabel">Price at</span><div class="sseg" role="group" aria-label="Price the candidates at"><button type="button" id="scNat">Natural</button><button type="button" id="scMid" class="on">Mid</button></div></div>
         <button type="button" id="scRun" class="primary" disabled>Scan</button>
         <button type="button" id="scStop" hidden>Stop</button>
       </div>

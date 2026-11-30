@@ -1092,7 +1092,7 @@ export function initStrategies(loadScript, acct) {
   // ------------------------------------------------------------------ scanner
   // Every defined-risk strategy on the listed, quoted contracts of each expiration up to 60 days out, both
   // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
-  const sc = { run: 0, rows: [], key: 'ev', dir: -1, price: 'nat', qcache: {} };
+  const sc = { run: 0, rows: [], key: 'ev', dir: -1, price: 'mid', qcache: {} };
   const SCAN_DAYS = 60, SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
   const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
   function strikeCombos(id, ks, spot) {
