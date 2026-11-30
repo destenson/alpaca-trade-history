@@ -189,3 +189,36 @@ fn partly_closed_strategy_shows_legs_still_held() {
     assert!(open[0].legs.contains("83P") && !open[0].legs.contains("82.5P"), "{}", open[0].legs);
     assert!(approx(open[0].max_risk, 70.0), "{}", open[0].max_risk);
 }
+
+#[test]
+fn close_basis_counts_the_whole_fill_group() {
+    // a put spread with its short leg bought back: closing the long put is measured against the cash still in
+    // the spread, not the long put's own $517
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2026-11-02", "net_amount": "10000"}),
+        fill("2026-11-25T17:34:30Z", "ANT261204P00082500", "sell", 1.0, 4.90, Some("a")),
+        fill("2026-11-25T17:34:30Z", "ANT261204P00083000", "buy", 1.0, 5.17, Some("b")),
+        fill("2026-11-30T17:10:43Z", "ANT261204P00082500", "buy", 1.0, 0.43, Some("c")),
+    ];
+    let b = json!({"activities": acts, "positions": [{"symbol": "ANT261204P00083000", "asset_class": "us_option", "qty": "1",
+                   "avg_entry_price": "5.17", "current_price": "0.5", "market_value": "50", "cost_basis": "517"}]});
+    let a = alpaca_engine::analysis::run(alpaca_engine::bundle_from_json(&b), &[], 120.0, None, 0.0);
+    let basis = a.close_basis(&[("ANT261204P00083000".into(), 1.0)]);
+    assert!(approx(basis, 70.0), "{}", basis);
+
+    // a butterfly, closing one wing: group cash in, less today's value of the legs that stay open
+    let pos = |s: &str, q: f64, avg: f64, px: f64| json!({"symbol": s, "asset_class": "us_option", "qty": q.to_string(), "avg_entry_price": avg.to_string(),
+        "current_price": px.to_string(), "market_value": (q * px * 100.0).to_string(), "cost_basis": (q * avg * 100.0).to_string()});
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2026-11-02", "net_amount": "10000"}),
+        fill("2026-11-25T15:00:00Z", "ANT261218C00080000", "buy", 1.0, 5.0, Some("a")),
+        fill("2026-11-25T15:00:00Z", "ANT261218C00085000", "sell", 2.0, 3.0, Some("b")),
+        fill("2026-11-25T15:00:00Z", "ANT261218C00090000", "buy", 1.0, 2.0, Some("c")),
+    ];
+    let b = json!({"activities": acts, "positions": [pos("ANT261218C00080000", 1.0, 5.0, 6.0), pos("ANT261218C00085000", -2.0, 3.0, 3.5), pos("ANT261218C00090000", 1.0, 2.0, 1.0)]});
+    let a = alpaca_engine::analysis::run(alpaca_engine::bundle_from_json(&b), &[], 120.0, None, 0.0);
+    let wing = a.close_basis(&[("ANT261218C00090000".into(), 1.0)]);
+    assert!(approx(wing, 200.0), "{}", wing); // $100 in, the rest of the fly worth −$100 now
+    let all = a.close_basis(&[("ANT261218C00080000".into(), 1.0), ("ANT261218C00085000".into(), -2.0), ("ANT261218C00090000".into(), 1.0)]);
+    assert!(approx(all, 100.0), "{}", all);
+}

@@ -103,14 +103,14 @@ fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {
 
 /// A position's unrealized P&L, clickable to close it at a chosen profit: the open single-leg limit order
 /// that closes exactly this position (to change it), or a new closing order ("new:p") for it.
-fn position_close_cell(p: &crate::analysis::OpenPos, orders: &[PendingOrder]) -> Cell {
-    let upl = p.unrealized_pl;
+fn position_close_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[PendingOrder]) -> Cell {
+    let upl = p.market_value - basis;
     if upl.is_nan() || p.qty == 0.0 || p.qty.fract() != 0.0 {
         return Cell::F(upl);
     }
     let mult = if p.is_option { 100.0 } else { 1.0 };
     let what = if p.is_option { leg(&p.symbol) } else { format!("{} sh", p.symbol) };
-    let mut refs = json!({"basis": jr(p.cost_basis, 2), "target": jr(upl, 2),
+    let mut refs = json!({"basis": jr(basis, 2), "target": jr(upl, 2),
         "label": format!("{} close · {}{} {}", p.underlying, if p.qty > 0.0 { "+" } else { "" }, util::g(p.qty), what)});
     let exact = orders.iter().find(|o| o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == p.symbol && (o.legs[0].ratio * o.units + p.qty).abs() < 1e-9);
     let id = match exact {
@@ -839,7 +839,11 @@ impl<'a> Report<'a> {
             ),
             None => sym.to_string(),
         };
+        // cost basis, unrealized and % against what closing the position is measured by (its cost group's
+        // cash in, as in every close popup)
+        let basis = |x: &crate::analysis::OpenPos| a.close_basis(&[(x.symbol.clone(), x.qty)]);
         let row = |x: &crate::analysis::OpenPos| {
+            let b = basis(x);
             vec![
                 Cell::s(short(&x.symbol)),
                 Cell::F(x.qty),
@@ -847,9 +851,9 @@ impl<'a> Report<'a> {
                 Cell::F(x.broker_avg_price),
                 Cell::F(x.price),
                 Cell::F(x.market_value),
-                Cell::F(x.cost_basis),
-                position_close_cell(x, &orders),
-                Cell::F(x.unrealized_pct),
+                Cell::F(b),
+                position_close_cell(x, b, &orders),
+                Cell::F(if b != 0.0 { (x.market_value - b) / b.abs() } else { f64::NAN }),
             ]
         };
         let mut st = mk();
@@ -871,8 +875,9 @@ impl<'a> Report<'a> {
             let mut ot = mk();
             for (und, xs) in &by {
                 let val: f64 = xs.iter().map(|x| x.market_value).sum();
-                let cost: f64 = xs.iter().map(|x| x.cost_basis).sum();
-                let upl: f64 = xs.iter().map(|x| x.unrealized_pl).sum();
+                let all: Vec<(String, f64)> = xs.iter().map(|x| (x.symbol.clone(), x.qty)).collect();
+                let cost = a.close_basis(&all);
+                let upl = val - cost;
                 let n: f64 = xs.iter().map(|x| x.qty.abs()).sum();
                 // the whole underlying's options: close them all at a chosen profit
                 let legs: Vec<(String, f64)> = xs.iter().filter(|x| x.qty.fract() == 0.0).map(|x| (x.symbol.clone(), x.qty)).collect();
@@ -962,8 +967,9 @@ impl<'a> Report<'a> {
             let n_pos: usize = un.values().map(|v| v.len()).sum();
             for (und, xs) in &un {
                 let val: f64 = xs.iter().map(|x| x.market_value).sum();
-                let cost: f64 = xs.iter().map(|x| x.cost_basis).sum();
-                let upl: f64 = xs.iter().map(|x| x.unrealized_pl).sum();
+                let all: Vec<(String, f64)> = xs.iter().map(|x| (x.symbol.clone(), x.qty)).collect();
+                let cost = a.close_basis(&all);
+                let upl = val - cost;
                 if xs.len() == 1 {
                     // a single position: no group, just its row (named with the underlying)
                     let mut r = row(xs[0]);
@@ -1021,7 +1027,7 @@ impl<'a> Report<'a> {
         for o in &allo {
             let units = o.units;
             let mut closes = Vec::new();
-            let mut basis = 0.0;
+            let mut closed_legs: Vec<(String, f64)> = Vec::new();
             let mut value = 0.0;          // market value of what it closes (NaN if any is unknown)
             let mut all_close = true;
             for l in &o.legs {
@@ -1029,7 +1035,7 @@ impl<'a> Report<'a> {
                 match pos_of(&l.symbol).filter(|p| (p.qty > 0.0) != (q > 0.0)) {
                     Some(p) => {
                         let closed = q.abs().min(p.qty.abs()) * p.qty.signum();
-                        basis += p.cost_basis / p.qty * closed;
+                        closed_legs.push((p.symbol.clone(), closed));
                         value += p.market_value / p.qty * closed;
                         if q.abs() > p.qty.abs() + 1e-9 {
                             all_close = false;            // also opens the other way
@@ -1045,6 +1051,8 @@ impl<'a> Report<'a> {
             if closes.is_empty() {
                 continue;
             }
+            // what it closes is measured against its cost group's cash in, as in every close popup
+            let basis = a.close_basis(&closed_legs);
             k += 1;
             let kind = match (o.order_type.as_str(), o.stop) {
                 (t, Some(sp)) if t.contains("stop") => format!("{} · stop ${} · {}", t.replace('_', " "), commas(sp, 2), o.tif.to_uppercase()),

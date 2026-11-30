@@ -536,6 +536,9 @@ impl<'a> Report<'a> {
             let v: Vec<(String, f64)> = m.into_iter().filter(|x| x.1.abs() > 1e-9).collect();
             (!v.is_empty()).then_some(v)
         };
+        // what closing a group is measured against: its cost group's cash in (Analysis::close_basis)
+        let share = self.share;
+        let basis_of = |units: &[crate::interpret::Unit], own: f64| legs_of(units).filter(|_| !share).map(|l| a.close_basis(&l)).unwrap_or(own);
         let mut opts = Vec::new();
         let mut views = Vec::new();
         for (j, r) in rs.iter().enumerate() {
@@ -616,11 +619,13 @@ impl<'a> Report<'a> {
                 let mut seen: Vec<String> = Vec::new();
                 let mut cands: Vec<(Vec<(String, f64)>, f64, &[f64], &[f64], String)> = Vec::new();
                 if let Some(l) = legs_of(&units) {
-                    cands.push((l, whole_cost(&units), &whole.x, &whole.today, "whole position".into()));
+                    let b = a.close_basis(&l);
+                    cands.push((l, b, &whole.x, &whole.today, "whole position".into()));
                 }
                 for grp in &r.groups {
                     if let Some(l) = legs_of(&grp.units) {
-                        cands.push((l, grp.cost, &grp.curve_x, &grp.curve_today, grp.strategy.clone()));
+                        let b = a.close_basis(&l);
+                        cands.push((l, b, &grp.curve_x, &grp.curve_today, grp.strategy.clone()));
                     }
                 }
                 for (l, basis, xs, now, what) in cands {
@@ -669,21 +674,22 @@ impl<'a> Report<'a> {
                 .f("Δ sh", super::fnum(1))
                 .f("Θ $/day", super::fm(true, 2));
             for grp in &r.groups {
+                let gb = basis_of(&grp.units, grp.cost);
                 tb.push(vec![
                     Cell::s(&grp.strategy),
                     Cell::s(grp.legs_label()),
-                    Cell::F(grp.cost),
+                    Cell::F(gb),
                     Cell::F(grp.value),
                     match legs_of(&grp.units).filter(|_| !self.share) {
                         Some(l) => {
-                            let (id, refs, _) = closer(&l, grp.cost, grp.value, &orders, &format!("{}{}", i, j));
-                            Cell::OrderF(grp.unrealized(), id, refs)
+                            let (id, refs, _) = closer(&l, gb, grp.value, &orders, &format!("{}{}", i, j));
+                            Cell::OrderF(grp.value - gb, id, refs)
                         }
-                        None => Cell::F(grp.unrealized()),
+                        None => Cell::F(grp.value - gb),
                     },
                     // the open order that closes exactly these legs, if it fills at its limit
                     match legs_of(&grp.units).filter(|_| !self.share) {
-                        Some(l) => match closer(&l, grp.cost, f64::NAN, &orders, "0") {
+                        Some(l) => match closer(&l, gb, f64::NAN, &orders, "0") {
                             (id, refs, Some((pnl, _))) => {
                                 let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
                                 v["profit"] = json!(true);
@@ -736,14 +742,15 @@ impl<'a> Report<'a> {
                 let vid = format!("iv_{}_g{}", i, k);
                 let fid = format!("f_readg_{}", slug(&[und, &grp.strategy, &grp.legs_label()]));
                 let gname = format!("{} ({})", grp.strategy, grp.legs_label());
+                let gb = basis_of(&grp.units, grp.cost);
                 one_opts.push(format!("<option value=\"{}\" data-g=\"{}\">{}</option>", vid, esc(&format!("{}|{}", grp.strategy, grp.legs_label())), esc(&gname)));
                 let gu: Vec<&crate::interpret::Unit> = grp.units.iter().collect();
                 let mut stats = format!(
                     "{} · cost {} · value {} · unrealized {} · max gain {} · max loss {} · profit zone {}{}",
                     esc(&gname),
-                    money(grp.cost, true, 2),
+                    money(gb, true, 2),
                     money(grp.value, true, 2),
-                    money(grp.unrealized(), true, 2),
+                    money(grp.value - gb, true, 2),
                     lim(grp.max_gain),
                     super::lim_loss(grp.max_loss),
                     super::zones_text(&grp.zones),
@@ -810,11 +817,11 @@ impl<'a> Report<'a> {
                 }
                 // its open closing order: the P&L it locks in
                 let mut close_cell = Cell::N;
-                let mut unreal_cell = Cell::F(grp.unrealized());
+                let mut unreal_cell = Cell::F(grp.value - gb);
                 if let Some(l) = legs_of(&grp.units).filter(|_| !self.share) {
-                    let (id, refs, fill) = closer(&l, grp.cost, grp.value, &orders, &format!("{}{}", i, k));
-                    unreal_cell = Cell::OrderF(grp.unrealized(), id, refs);
-                    if let (id, refs, Some((pnl, net))) = (closer(&l, grp.cost, f64::NAN, &orders, "0").0, closer(&l, grp.cost, f64::NAN, &orders, "0").1, fill.or(closer(&l, grp.cost, f64::NAN, &orders, "0").2)) {
+                    let (id, refs, fill) = closer(&l, gb, grp.value, &orders, &format!("{}{}", i, k));
+                    unreal_cell = Cell::OrderF(grp.value - gb, id, refs);
+                    if let (id, refs, Some((pnl, net))) = (closer(&l, gb, f64::NAN, &orders, "0").0, closer(&l, gb, f64::NAN, &orders, "0").1, fill.or(closer(&l, gb, f64::NAN, &orders, "0").2)) {
                         let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
                         v["profit"] = json!(true);
                         close_cell = Cell::OrderF(pnl, id, v.to_string());
@@ -843,7 +850,7 @@ impl<'a> Report<'a> {
                 tb.push(vec![
                     Cell::s(&grp.strategy),
                     Cell::s(grp.legs_label()),
-                    Cell::F(grp.cost),
+                    Cell::F(gb),
                     Cell::F(grp.value),
                     unreal_cell,
                     close_cell,
@@ -907,18 +914,15 @@ impl<'a> Report<'a> {
             }
         }
         let orders = O::parse_orders(&a.bundle.orders);
-        // a partly closed strategy: what its closed lots already made counts too, so the basis is the cash
-        // still in it (what the strategy table's P&L if filled uses)
-        let realized: HashMap<usize, f64> = a.combos.iter().map(|r| (r.combo_id, r.realized_pnl)).collect();
         let mut out = HashMap::new();
         for (cid, lg) in legs {
             let lg: Vec<(String, f64, f64, f64)> = lg.into_iter().filter(|(_, v)| v.0.abs() > 1e-9).map(|(k, v)| (k, v.0, v.1, v.2)).collect();
             if lg.is_empty() {
                 continue;
             }
-            let basis: f64 = lg.iter().map(|x| x.2).sum::<f64>() - realized.get(&cid).copied().unwrap_or(0.0);
             let value: f64 = lg.iter().map(|x| x.3).sum();
             let qty: Vec<(String, f64)> = lg.iter().map(|x| (x.0.clone(), x.1)).collect();
+            let basis = a.close_basis(&qty);
             let (id, refs, fill) = closer(&qty, basis, value, &orders, &cid.to_string());
             let if_filled = fill.map(|f| f.0);
             if !id.is_empty() {
@@ -971,10 +975,6 @@ pub fn closer(legs: &[(String, f64)], basis: f64, value: f64, orders: &[O::Pendi
         }
     };
     (id, refs.to_string(), fill)
-}
-
-fn whole_cost(units: &[crate::interpret::Unit]) -> f64 {
-    units.iter().map(|u| u.cost).sum()
 }
 
 fn gcd(a: u64, b: u64) -> u64 {

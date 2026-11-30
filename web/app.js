@@ -864,18 +864,24 @@ function bundleJson(b) {
   return histJson.text.length > 2 ? histJson.text.slice(0, -1) + ',' + live.slice(1) : live;
 }
 // A redraw waits until the reader has stopped scrolling (or dragging, or touching) for a moment.
-let lastScrollAt = 0;
-for (const ev of ['scroll', 'wheel', 'touchmove', 'pointerdown', 'keydown']) {
+// A redraw must never interrupt you: it waits while you scroll, move or hold the mouse, type, hover a
+// chart (its tooltip would vanish) or have a field or dropdown focused (the cursor or open list would go).
+let lastScrollAt = 0, pointerHeld = false, overChart = false;
+for (const ev of ['scroll', 'wheel', 'touchstart', 'touchmove', 'pointerdown', 'pointermove', 'keydown', 'input']) {
   addEventListener(ev, () => { lastScrollAt = Date.now(); }, { passive: true, capture: true });
 }
+addEventListener('pointerdown', () => { pointerHeld = true; }, { passive: true, capture: true });
+for (const ev of ['pointerup', 'pointercancel', 'blur']) addEventListener(ev, () => { pointerHeld = false; }, { passive: true, capture: true });
+addEventListener('pointerover', (e) => { overChart = !!e.target.closest?.('.js-plotly-plot'); }, { passive: true, capture: true });
+document.addEventListener('pointerleave', () => { overChart = false; }, { passive: true });
+const editing = () => { const a = document.activeElement; return !!a && a !== document.body && a.matches('input, select, textarea, [contenteditable]'); };
+const userBusy = (ms = 1200) => Date.now() - lastScrollAt < ms || pointerHeld || overChart || editing();
 async function whenStill(ms = 1200) {
-  while (Date.now() - lastScrollAt < ms) await new Promise((r) => setTimeout(r, 200));
+  while (userBusy(ms)) await new Promise((r) => setTimeout(r, 200));
 }
 async function liveTick() {
   if (liveBusy || refreshing || !lastCreds || !lastBundle || document.hidden || $('result').hidden || currentView !== 'full'
       || $('ordDlg').open || rpEdited()) return;
-  const a = document.activeElement;
-  if (a && $('report').contains(a) && a.matches('input, select, textarea')) return;   // mid-edit: wait
   liveBusy = true;
   const sink = stepSink;
   stepSink = () => {};

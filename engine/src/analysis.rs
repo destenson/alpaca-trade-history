@@ -146,6 +146,65 @@ pub struct Analysis {
     pub marks: HashMap<String, f64>,
 }
 
+impl Analysis {
+    /// The cash a close of `legs` (symbol, signed held qty) is measured against, so every popup and table
+    /// agrees: contracts that filled together are one cost group, whenever each is exited. For each group
+    /// the close touches: the group's total cash in, less what its already-closed legs made, less today's
+    /// value of its legs that stay open (so P&L if filled = cash in + all cash out + what is left). Shares
+    /// and other lots outside a group count their own (Alpaca) cost.
+    pub fn close_basis(&self, legs: &[(String, f64)]) -> f64 {
+        let pos = |s: &str| self.open_positions.iter().find(|p| p.symbol == s && p.qty != 0.0);
+        let mut basis = 0.0;
+        let mut taken: HashMap<(usize, &str), f64> = HashMap::new();
+        for (sym, q) in legs {
+            let mut left = q.abs();
+            let mut own = 0.0; // qty outside any group
+            for l in self.ledger.open_lots.get(sym).map(|v| v.as_slice()).unwrap_or(&[]) {
+                if left <= 1e-9 {
+                    break;
+                }
+                let take = l.qty.abs().min(left);
+                left -= take;
+                match l.combo_id {
+                    Some(cid) => *taken.entry((cid, sym.as_str())).or_insert(0.0) += take * l.qty.signum(),
+                    None => own += take,
+                }
+            }
+            own += left.max(0.0);
+            if own > 1e-9 {
+                basis += match pos(sym) {
+                    Some(p) => p.cost_basis / p.qty.abs() * own,
+                    None => own * q.signum() * self.ledger.open_lots.get(sym).and_then(|v| v.first()).map(|l| l.price * l.multiplier).unwrap_or(0.0),
+                };
+            }
+        }
+        let groups: BTreeSet<usize> = taken.keys().map(|k| k.0).collect();
+        for g in groups {
+            let mut held: HashMap<&str, (f64, f64, f64)> = HashMap::new(); // qty, cost, multiplier
+            for (sym, lots) in &self.ledger.open_lots {
+                for l in lots.iter().filter(|l| l.combo_id == Some(g)) {
+                    let e = held.entry(sym.as_str()).or_insert((0.0, 0.0, l.multiplier));
+                    e.0 += l.qty;
+                    e.1 += l.qty * l.price * l.multiplier;
+                }
+            }
+            for (sym, (qty, cost, mult)) in held {
+                basis += cost;
+                let rest = qty - taken.get(&(g, sym)).copied().unwrap_or(0.0);
+                if rest.abs() > 1e-9 {
+                    // a leg that stays open: its value now (its own cost when there is no mark)
+                    basis -= match pos(sym).map(|p| p.price).filter(|v| v.is_finite()) {
+                        Some(px) => rest * px * mult,
+                        None => cost / qty * rest,
+                    };
+                }
+            }
+            basis -= self.combos.iter().find(|r| r.combo_id == g).map(|r| r.realized_pnl).unwrap_or(0.0);
+        }
+        basis
+    }
+}
+
 pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {
     let mut events = normalize(&bundle.activities);
     allocate_fees(&mut events, &daily_fee_fallback(&bundle));

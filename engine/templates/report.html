@@ -143,7 +143,7 @@ a.tv:hover, a.tv:focus-visible { opacity: 1; }
 #tvpop[hidden] { display: none; }
 #tvpop iframe { width: 100%; height: 100%; border: 0; display: block; }
 .tilelink { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
-figure.card[id], figure.card:has(select.interp) { scroll-margin-top: 64px; }
+figure.card[id], figure.card:has(select.interp) { scroll-margin-top: var(--nav-h, 64px); }
 .tilelink:hover { color: var(--ink); }
 .scalebtn { float: right; margin: -2px 0 4px 8px; font: inherit; font-size: 11.5px; padding: 2px 9px; border-radius: 999px;
   color: var(--ink-2); background: transparent; border: 1px solid var(--axis); cursor: pointer; position: relative; z-index: 2; }
@@ -229,6 +229,12 @@ function draw(id) {
 }
 function drawVisible() {
   root.querySelectorAll('section.tab.on .plot').forEach(el => { if (el.offsetParent !== null) draw(el.id); });
+}
+// the tab bar stays pinned at the top: a card scrolled into view stops just below it, at its actual height
+{
+  const nav = root.querySelector('nav');
+  const setH = () => root.style.setProperty('--nav-h', nav.getBoundingClientRect().height + 'px');
+  if (nav) { setH(); if (typeof ResizeObserver === 'function') { const ro = new ResizeObserver(setH); ro.observe(nav); ac.signal.addEventListener('abort', () => ro.disconnect()); } }
 }
 function show(id) {
   const secs = root.querySelectorAll('section.tab');
