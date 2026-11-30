@@ -56,11 +56,15 @@ jobs:
           workspaces: |
             engine
             dev-src/engine
+      # Tests build in the normal (debug) profile: the release profile's LTO made each test build take about a
+      # minute, while the shipped engine is still built with full optimizations by build_site.py.
+      # A dev push only tests dev: main is unchanged and was tested when it was deployed.
       - name: Test the analysis engine (Rust)
         run: |
-          cargo test --release --manifest-path engine/Cargo.toml
           if [ "${{ inputs.branch }}" = "dev" ]; then
-            cargo test --release --manifest-path dev-src/engine/Cargo.toml
+            cargo test --manifest-path dev-src/engine/Cargo.toml
+          else
+            cargo test --manifest-path engine/Cargo.toml
           fi
       - name: Configure Pages (source must be "GitHub Actions")
         uses: actions/configure-pages@v5
