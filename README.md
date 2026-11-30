@@ -59,7 +59,7 @@ changed; with other strikes, legs or quantity it cancels the order and places th
 original back if Alpaca rejects the new one.
 
 **Scan the chain for strategies** ranks every defined-risk strategy (each sold call or put covered by a bought
-one) across the expirations up to 60 days out, priced at the natural price or the mid, with max profit and
+one) across the expirations up to 60 days out, priced at the mid (or the natural price), with max profit and
 loss, reward/risk, chance of profit and expected P/L. The last two assume a lognormal price at expiration at
 that expiration's at-the-money implied volatility, with no drift. Filter by max loss and minimum chance of
 profit (applied at once, without a new scan), sort by any column, and click a row to load it into the
