@@ -2,8 +2,10 @@
 
 Portfolio and trade analytics for an **Alpaca** brokerage account, as a web app that runs entirely in your
 browser: **[open it here](https://destenson.github.io/alpaca-trade-history/)**. It pulls your full activity
-history (read-only), rebuilds every position with FIFO lot matching, groups option legs into strategies,
-and shows an interactive report you can also download as one self-contained HTML file.
+history, rebuilds every position with FIFO lot matching, groups option legs into strategies, and shows an
+interactive report you can also download as one self-contained HTML file. From the report you can also
+change, cancel and place limit orders (see [Placing and changing orders](#placing-and-changing-orders));
+nothing is sent to Alpaca until you confirm it.
 
 ## What's in the report
 
@@ -28,9 +30,30 @@ butterflies, iron condors/butterflies, reverse condors, double verticals, ratio 
 ## Using it
 
 Open the [web app](https://destenson.github.io/alpaca-trade-history/), paste an Alpaca API key and secret
-(a live-account key; only GET endpoints are called) and press the button. Options on the form: live or
-paper account, benchmarks, an analysis start date (default: the start of the funded equity history), and
+and press the button. Building the report only reads from Alpaca; the key is used to send orders only when
+you confirm one in the order popup, so use a paper-account key if you want to try that safely. Options on
+the form: live or paper account, benchmarks, an analysis start date (default: the start of the funded equity history), and
 whether to remember the keys on this device.
+
+## Placing and changing orders
+
+The web app is not read-only: clickable prices in the report open an order popup that can **change,
+cancel or place limit orders** on the account the key belongs to (`PATCH`, `DELETE` and `POST /v2/orders`).
+Every action takes two clicks: the first shows exactly what will be sent (price, quantity, time in force,
+cash paid or received if it fills, and a buying-power check where the risk is defined), the second sends it.
+After a change the report refreshes. Order controls exist only in the web app: a downloaded report
+(full or shareable) can't send anything.
+
+| Opened from | What it can do |
+|---|---|
+| **Orders** tab: an open order's limit price | Change the limit price; for a stock limit order also the share count; switch time in force between **DAY** and **GTC**. Alpaca replaces the order in place; where it can't (an order in `accepted` state, or a time-in-force change it refuses), the popup offers to cancel and place the same order again instead, and puts the original back if the new one is rejected. **Cancel order…** cancels it outright. |
+| **Options** tab: an open position's unrealized P&L | Place a new limit order closing that position (all legs reversed, up to 4 legs), priced either directly or from a target profit against the position's cost basis. |
+| *In the popup*, for a stock closing order | Add a **stop-loss** (stop or stop-limit): the order becomes an OCO, take-profit limit plus stop, whichever fills first cancels the other. An existing plain order is cancelled and re-placed as the OCO. Alpaca has no OCO for options, so this is stocks only. |
+| **Options** tab: option profits reinvested in the underlying | Place a new limit buy of the whole shares that name's option profits would have bought beyond what you hold; the quantity stays editable. |
+| *Cancelled in the last day* (list below the report) | Option limit orders cancelled in the last day and not placed again: **Re-place…** places the same legs and quantity again at a price you choose. |
+
+All orders are limit orders (the only market order possible is a triggered stop-loss without a stop limit).
+Closing orders only ever close (part of) a position Alpaca lists. The page never reloads itself for a new deployment while the popup is open.
 
 ## Sharing a report publicly
 
@@ -48,7 +71,8 @@ Name, email, account number and API keys are never written to any report.
 ## Web app (GitHub Pages)
 
 `web/` is a static page that runs the same analysis for anyone with Alpaca keys, entirely in their
-browser: it calls Alpaca's API directly (GET requests only; Alpaca allows browser access) and runs the
+browser: it calls Alpaca's API directly (Alpaca allows browser access; reads for the report, and the order
+requests you confirm, see [Placing and changing orders](#placing-and-changing-orders)) and runs the
 analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about 0.5 MB compressed). Nothing is sent to any other server. A full report builds in under a second.
 
 * **Engine**: `engine/` (Rust) does the whole analysis and renders the report. The page talks to it
@@ -69,8 +93,9 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
   after-hours/overnight session trades; anything else comes from the saved copy. Bars are re-downloaded in
   full weekly and after splits. **Re-download everything** bypasses it; Lock and Forget delete it.
 * **Isolation**: a Content-Security-Policy limits network access to Alpaca's hosts and this site; the
-  report's charting library comes from a pinned CDN with an SRI hash. The report renders in a sandboxed iframe with no access to the page's
-  storage. Both the full and the shareable report can be downloaded.
+  report's charting library comes from a pinned CDN with an SRI hash. The report is drawn straight into the
+  page (its styles scoped to the report box), so it runs with the page's access. Both the full and the
+  shareable report can be downloaded; a downloaded file has no keys and can't send orders.
 * **Updates**: every build gets new file names (`app.js?v=<build>`, `engine-<build>.wasm`), so a
   browser reload never runs a stale cached copy. The open page also checks for a newer deployment on
   **Refresh** and when you return to the tab, and reloads into it (back to the same report tab when kept
