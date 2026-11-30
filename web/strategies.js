@@ -1112,10 +1112,10 @@ export function initStrategies(loadScript, acct) {
 
 
   // ------------------------------------------------------------------ scanner
-  // Every defined-risk strategy on the listed, quoted contracts of each expiration up to 60 days out, both
+  // Every defined-risk strategy on the listed, quoted contracts of every listed expiration, both
   // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
   const sc = { run: 0, rows: [], key: 'ev', dir: -1, qcache: {} };
-  const SCAN_DAYS = 60, SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
+  const SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
   const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
   function strikeCombos(id, ks, spot) {
     const n = ks.length, out = [];
@@ -1209,12 +1209,13 @@ export function initStrategies(loadScript, acct) {
   }
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: num('scMaxSpr') };
+    const spr = num('scMaxSpr');
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null };   // a 0% spread is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
     const run = ++sc.run, und = st.und, spot = st.spot;
-    const exps = Object.keys(st.chain).filter((e) => dteOf(e) <= SCAN_DAYS).sort();
+    const exps = Object.keys(st.chain).sort();
     $('scRun').disabled = true; $('scStop').hidden = false;
     sc.qcache = {};                           // fresh quotes on every scan
     let rows = [], done = 0;
@@ -1316,6 +1317,8 @@ export function initStrategies(loadScript, acct) {
     renderLegs(); update();     // the page stays where it is: the builder below updates in place
   }
   $('scRun').addEventListener('click', runScan);
+  // Max spread: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
+  $('scMaxSpr').addEventListener('input', (e) => { if (!e.inputType && $('scMaxSpr').value !== '' && Number($('scMaxSpr').value) <= 0) $('scMaxSpr').value = ''; });
   for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
