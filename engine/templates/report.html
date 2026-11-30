@@ -125,10 +125,12 @@ button.ord-edit { font: inherit; color: inherit; background: none; border: 0; pa
 :scope.embedded button.ord-edit::after { content: "✎"; margin-left: 4px; font-size: 0.85em; color: var(--series-1); opacity: 0.75; }
 :scope.embedded button.ord-edit:hover, :scope.embedded button.ord-edit:focus-visible {
   background: color-mix(in srgb, var(--series-1) 14%, transparent); border-bottom-style: solid; }
-/* Edit / Cancel buttons above an order's payoff chart (the app's own button style): only in the web app */
+/* Edit / Cancel at the right of one order's stats, as on the Strategy explorer's open-order rows (the
+   web app styles the buttons with the explorer's own rules); hidden outside the app, where they can't work */
 .ord-acts { display: none; }
-:scope.embedded .ord-acts { display: flex; gap: 10px; margin: 2px 0 10px; }
-:scope.embedded button.ord-act { padding: 3px 10px; font-size: 12.5px; }
+.ord-row { display: flex; gap: 10px; align-items: center; }
+.ord-row > p { flex: 1 1 auto; }
+:scope.embedded .ord-acts { display: flex; gap: 10px; flex: 0 0 auto; margin-left: auto; }
 :scope.embedded button.ord-edit:hover::after, :scope.embedded button.ord-edit:focus-visible::after { opacity: 1; }
 a.tk:hover, a.tk:focus-visible { color: var(--series-1); border-bottom-color: currentColor; }
 a.tv { text-decoration: none; font-size: 0.85em; margin-left: 0.3em; opacity: 0.6; }

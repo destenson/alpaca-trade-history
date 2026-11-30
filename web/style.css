@@ -120,9 +120,9 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .fine { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
 #strat .shead { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 12px; }
 #strat .shead .muted { margin-top: 4px; }
-#strat button { font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer;
+#strat button, #report button.ord-act { font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer;
   background: transparent; color: var(--ink); border: 1px solid var(--axis); }
-#strat button:focus-visible, #strat input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#strat button:focus-visible, #strat input:focus-visible, #report button.ord-act:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #strat .spick { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-bottom: 16px; }
 #strat .sgroup { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 #strat .sgname { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-right: 2px; }
@@ -156,7 +156,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .slegs tr.noquote td { color: var(--muted); }
 #strat .sorder { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
 #strat button.primary { background: var(--accent); color: var(--accent-ink, #fff); border-color: var(--accent); font-weight: 600; padding: 8px 16px; }
-#strat button:disabled { opacity: 0.55; cursor: not-allowed; }
+#strat button:disabled, #report button.ord-act:disabled { opacity: 0.55; cursor: not-allowed; }
 #strat label { display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
 #strat input { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 8px 10px; width: 100%; }
@@ -204,7 +204,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .sorders { margin: -4px 0 14px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
 #strat .sorders ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; flex: 1 1 400px; }
 #strat .sorders li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; font-variant-numeric: tabular-nums; }
-#strat .sorders li button { padding: 3px 10px; font-size: 12.5px; }
+#strat .sorders li button, #report button.ord-act { padding: 3px 10px; font-size: 12.5px; }
 #strat .sorders li.on .soline b { color: var(--accent); }
 #strat .sorders li { padding: 4px 0; border-bottom: 1px solid var(--grid); align-items: center; }
 #strat .soline { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; }

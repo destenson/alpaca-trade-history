@@ -561,6 +561,7 @@ impl<'a> Report<'a> {
         let snaps = &a.bundle.option_snapshots;
         let w = when(market);
         let all = &all;
+        let mut acts = String::new();
         let (label, cur, mut stats, comb_ml, comb_mg, sp, exp_lbl, model, net_total, um, rows_k, est_total);
         let no_market = os.iter().all(|&i| opening[i].unpriced());
         if *all {
@@ -595,7 +596,7 @@ impl<'a> Report<'a> {
                 super::zones_text(&o.zones),
                 o.pop.map(|p| format!(" · prob. of profit ~{}", pyfmt_pct(p, 0, false))).unwrap_or_default()
             );
-            stats = format!("{}{}", order_actions(o), stats);
+            acts = order_actions(o);
             comb_ml = cur.comb_max_loss;
             comb_mg = cur.comb_max_gain;
             sp = o.spot.unwrap();
@@ -676,7 +677,8 @@ impl<'a> Report<'a> {
                 "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "t_open": 1, "t_mark": t_mark, "t_comb": t_comb,
                 "est": format!("est_{}", vid), "rows": rows_k}));
         }
-        Some((label, format!("<p class=\"sub\">{}</p>{}", stats, fig)))
+        // one order: its Edit / Cancel buttons at the right, like the Strategy explorer's open-order rows
+        Some((label, if acts.is_empty() { format!("<p class=\"sub\">{}</p>{}", stats, fig) } else { format!("<div class=\"ord-row\"><p class=\"sub\">{}</p>{}</div>{}", stats, acts, fig) }))
     }
 
     /// Per-underlying re-pricing inputs. Rows for the same underlying stay in sync across tabs.
