@@ -109,6 +109,7 @@ td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
   border-radius: 8px; padding: 6px 8px; max-width: 100%; flex: 1 1 auto; }
 .interp-view .tablewrap { max-height: none; margin-bottom: 8px; }
 table[id^="t_read_"] tbody tr { cursor: pointer; }
+input.rd-on { margin: 0 8px 0 0; vertical-align: -2px; cursor: pointer; }
 .rp-table td, .rp-table th { white-space: nowrap; }
 [data-tip] { text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
 [data-tip]:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; border-radius: 3px; }
@@ -394,6 +395,41 @@ on(root, 'click', (e) => {
       update(tr, true);
     });
     update(src);
+  }
+  // Options tab readings: a checkbox on each strategy's row says whether the whole-position curves count it
+  const rpRow = (und) => [...root.querySelectorAll('.rp-table tbody tr')].find((tr) => tr.dataset.und === und);
+  for (const v of RP.views) {
+    const tbl = v.sel && byId(v.sel.table);
+    if (!tbl) continue;
+    v.est0 = v.est;
+    const boxes = [];
+    for (const tr of tbl.tBodies[0].rows) {
+      const g = v.sel.groups.find((x) => x.key === `${tr.cells[0]?.dataset.v}|${tr.cells[1]?.dataset.v}`);
+      if (!g) continue;
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.checked = true; cb.className = 'rd-on';
+      cb.title = 'Count this strategy on the chart';
+      cb.setAttribute('aria-label', `Show ${g.key.split('|')[0]} on the chart`);
+      cb.dataset.k = String(g.t);
+      tr.cells[0].prepend(cb);
+      boxes.push(cb);
+      cb.addEventListener('change', () => {
+        const on = new Set(boxes.filter((b) => b.checked).map((b) => +b.dataset.k));
+        const gs = v.sel.groups.filter((x) => on.has(x.t));
+        v.order = { legs: gs.flatMap((x) => x.m.legs), shares: gs.reduce((a, x) => a + x.m.shares, 0), cost: gs.reduce((a, x) => a + x.m.cost, 0) };
+        // the head line's estimate is the whole position: only while every strategy is counted
+        v.est = on.size === v.sel.groups.length ? v.est0 : null;
+        const spec = FIGS[v.fid];
+        for (const x of v.sel.groups) spec.data[x.t].visible = on.has(x.t);
+        spec.data[v.sel.t_exp].y = v.x.map((S) => {
+          let y = -v.order.cost + v.order.shares * S;
+          for (const [K, c, q] of v.order.legs) y += q * Math.max(c === 1 ? S - K : K - S, 0);
+          return r2(y);
+        });
+        const tr2 = rpRow(v.und);
+        if (tr2) update(tr2); else draw(v.fid);
+      });
+    }
   }
   root.querySelectorAll('.rp-table tbody tr').forEach((tr) => {
     tr.querySelectorAll('input').forEach((i) => i.addEventListener('input', () => sync(tr)));
