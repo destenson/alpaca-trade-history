@@ -358,7 +358,6 @@ export function initStrategies(loadScript, acct) {
     st.qty = x.legs.length === 1 ? x.qty : x.qty;
     $('sQty').value = st.qty;
     st.order = { id: x.id, x };
-    st.showPos = true; $('sShowPos').checked = true;
     renderLegs();
     st.sig = legSig(); st.hist = [];
     st.limit = x.net * unitOf();

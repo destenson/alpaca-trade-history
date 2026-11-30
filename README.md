@@ -46,8 +46,8 @@ limit line; **Place order…** opens the same review-and-confirm popup as the or
 filled in, and sends one multi-leg order for the option legs (shares are not part of the order).
 
 Your open orders that open option positions are badged on the symbol chips and listed under the symbol.
-**Load** puts one in the builder (as the named strategy it matches, or as a custom strategy) with its limit,
-quantity and your open position shown. **Update order…** changes its limit in place when only the price
+**Load** puts one in the builder (as the named strategy it matches, or as a custom strategy) with its limit
+and quantity. **Update order…** changes its limit in place when only the price
 changed; with other strikes, legs or quantity it cancels the order and places the new one, and puts the
 original back if Alpaca rejects the new one.
 
