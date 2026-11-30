@@ -218,7 +218,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .sscan[open] > summary { margin-bottom: 10px; }
 #strat .sscanin label { flex: 0 0 170px; }
 #strat .sscanin > button { padding: 8px 16px; }
-#strat .sscanwrap { max-height: 460px; overflow: auto; }
+#strat .sscanwrap { max-height: 260px; overflow: auto; }   /* about 7 rows: the builder below stays in view */
 #strat .sscant { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 #strat .sscant th { position: sticky; top: 0; background: var(--surface); text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
   padding: 5px 8px 5px 0; border-bottom: 1px solid var(--grid); cursor: pointer; user-select: none; white-space: nowrap; }

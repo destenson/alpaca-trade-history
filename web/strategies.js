@@ -279,6 +279,8 @@ export function initStrategies(loadScript, acct) {
   const legTxt = (legs) => legs.map((l) => `${l.r > 0 ? 'buy' : 'sell'} ${Math.abs(l.r) > 1 ? Math.abs(l.r) + '× ' : ''}${l.strike}${l.t}`).join(', ');
   let ordQuoteSeq = 0;
   function renderOrders(fetchQuotes = true) {
+    // the scanner's Conflicts column follows your orders and positions (no new scan)
+    if (sc.rows.length && mineKey() !== sc.mineKey) renderScan();
     const mine = st.und ? openingOrders().filter((x) => x.und === st.und) : [];
     $('sOrders').hidden = !mine.length;
     $('sOrdList').replaceChildren(...mine.map((x) => {
@@ -303,7 +305,11 @@ export function initStrategies(loadScript, acct) {
         const ed = el('button', { type: 'button', text: editing ? 'Editing' : 'Edit', title: 'Change or replace this order' });
         ed.disabled = editing;
         ed.addEventListener('click', () => loadOrder(x, true));
-        li.append(ld, ed);
+        // Cancel: the change-order popup, opened at its cancel confirmation (as on the Orders tab)
+        const one = x.legs.length === 1;
+        const kl = el('button', { type: 'button', text: 'Cancel', title: 'Cancel this order at Alpaca' });
+        kl.addEventListener('click', () => acct.edit(x.id, { kill: true, ...(mid === null ? {} : { mid: one ? Math.abs(mid) : mid, natural: one ? Math.abs(nat) : nat }) }));
+        li.append(ld, ed, kl);
       }
       return li;
     }));
@@ -1225,16 +1231,22 @@ export function initStrategies(loadScript, acct) {
       if (run === sc.run) { $('scRun').disabled = !st.chain; $('scStop').hidden = true; }
     }
   }
+  // contracts you hold or have an open order on
+  function mineMap() {
+    const mine = new Map();
+    for (const p of acct.positions() || []) if (OCC.test(p.symbol || '')) mine.set(p.symbol, 'held');
+    for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '') && !mine.has(l.symbol)) mine.set(l.symbol, 'in an open order');
+    return mine;
+  }
+  const mineKey = (m = mineMap()) => [...m].map((x) => x.join(':')).sort().join(',');
   // the filters, sort and conflict marks apply to the scanned pool as they change (no new scan)
   function renderScan() {
     const tbl = $('scRows').closest('table');
     const lim = scanLimits();
     const k = sc.key, d = sc.dir;
     const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' ? r[k] : k === 'maxL' ? r.maxL : k === 'conf' ? r.conf : r[k] ?? Infinity);
-    // contracts you hold or have an open order on
-    const mine = new Map();
-    for (const p of acct.positions() || []) if (OCC.test(p.symbol || '')) mine.set(p.symbol, 'held');
-    for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '') && !mine.has(l.symbol)) mine.set(l.symbol, 'in an open order');
+    const mine = mineMap();
+    sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
     let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr));
