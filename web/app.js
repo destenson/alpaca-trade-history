@@ -972,6 +972,8 @@ const host = {
     if (switched) autoRefresh();
   },
   editOrder: (d) => openOrderDialog(d),
+  // an order's Edit button on the Orders tab: open it in the strategy explorer (false: it can't show it there)
+  editInExplorer: (id) => !!strategies.edit?.(id),
   theme: (t) => setTheme(t),
   logIds: logCharts,
   log(id, on) {
@@ -1345,6 +1347,8 @@ function openOrderDialog(d, place = false) {
   }
   const focus = ordCur.basis !== null && ref.profit ? $('ordProfit') : $('ordPx');
   focus.focus(); focus.select();
+  // "Cancel order…" on an order's payoff card: open straight at the cancel confirmation
+  if (ref.kill && !place && !$('ordKill').hidden) { $('ordKill').click(); $('ordKill').focus(); }
 }
 // stop-loss inputs: enabled with the checkbox; the note shows the P&L at the stop against the cost basis
 function slVals() {

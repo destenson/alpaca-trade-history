@@ -74,6 +74,15 @@ fn order_btn(o: &PendingOrder, v: Option<f64>, prefill: Option<f64>, est: bool) 
     }
 }
 
+/// Edit and Cancel buttons for one order, like the Strategy explorer's: Edit opens the order there to
+/// change it, Cancel goes to the change popup's cancel confirmation. Shown only inside the web app.
+fn order_actions(o: &PendingOrder) -> String {
+    let Cell::Order(_, id, refs) = order_cell(o, px(o.net, o.net_is_estimate), None) else { return String::new() };
+    format!(
+        "<span class=\"ord-acts\"><button type=\"button\" class=\"ord-act\" data-act=\"edit\" data-oid=\"{0}\" data-ref=\"{1}\" title=\"Change or replace this order in the Strategy explorer\">Edit</button><button type=\"button\" class=\"ord-act\" data-act=\"kill\" data-oid=\"{0}\" data-ref=\"{1}\" title=\"Cancel this order at Alpaca\">Cancel</button></span>",
+        esc(&id), esc(&refs))
+}
+
 fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {
     if o.id.is_empty() || o.net_is_estimate || o.net.is_none() || text == "–" {
         return Cell::s(text);
@@ -586,6 +595,7 @@ impl<'a> Report<'a> {
                 super::zones_text(&o.zones),
                 o.pop.map(|p| format!(" · prob. of profit ~{}", pyfmt_pct(p, 0, false))).unwrap_or_default()
             );
+            stats = format!("{}{}", order_actions(o), stats);
             comb_ml = cur.comb_max_loss;
             comb_mg = cur.comb_max_gain;
             sp = o.spot.unwrap();
