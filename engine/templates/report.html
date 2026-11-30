@@ -108,6 +108,7 @@ td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
 .pick select { font: inherit; font-size: 13px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 6px 8px; max-width: 100%; flex: 1 1 auto; }
 .interp-view .tablewrap { max-height: none; margin-bottom: 8px; }
+table[id^="t_read_"] tbody tr { cursor: pointer; }
 .rp-table td, .rp-table th { white-space: nowrap; }
 [data-tip] { text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
 [data-tip]:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; border-radius: 3px; }
@@ -269,6 +270,17 @@ root.querySelectorAll('select.interp').forEach(sel => sel.addEventListener('chan
   box.querySelectorAll(':scope > .interp-view').forEach(v => { v.hidden = v.id !== sel.value; });
   box.querySelectorAll('#' + sel.value + ' .plot').forEach(el => draw(el.id));
 }));
+// a strategy's row in a combined reading: show that one strategy on its own (its entry in the dropdown)
+on(root, 'click', (e) => {
+  const tr = e.target.closest('table[id^="t_read_"] tbody tr');
+  if (!tr || e.target.closest('button, a, input, select')) return;
+  const sel = tr.closest('figure.card')?.querySelector('select.interp');
+  const key = `${tr.cells[0]?.dataset.v}|${tr.cells[1]?.dataset.v}`;
+  const opt = sel && [...sel.options].find((o) => o.dataset.g === key);
+  if (!opt) return;
+  sel.value = opt.value;
+  sel.dispatchEvent(new Event('change'));
+});
 // Re-pricing of open orders (Orders tab): Black-Scholes in the page so edited prices / IV changes
 // update the estimates, table cells and charts for that underlying. Mirrors engine/src/reprice.rs.
 (function () {

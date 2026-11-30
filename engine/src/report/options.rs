@@ -462,6 +462,7 @@ impl<'a> Report<'a> {
         let n_legs = g.len();
         let snaps = &a.bundle.option_snapshots;
         let mut model = None;
+        let mut leg_models = None;
         let mut est_unreal = 0.0;
         let mut is_open = false;
         let mut when_s = String::new();
@@ -470,6 +471,7 @@ impl<'a> Report<'a> {
             let models = O::models_for(&ur, snaps, Some(&m), und, &rp::underlying_ivs(snaps));
             whole.today = O::curve_open(&ur, &models, &whole.x, 0.0);
             model = Some(O::model_payload(&ur, &models));
+            leg_models = Some(models);
             est_unreal = interp(spot, &whole.x, &whole.today);
             is_open = m.is_open;
             when_s = when(&m);
@@ -712,6 +714,149 @@ impl<'a> Report<'a> {
                 table(&tb, &format!("t_read_{}_{}", i, j), &["Unrealized", "P&L if filled"]),
                 fig
             ));
+        }
+        // ---- one position at a time: every distinct strategy group of the readings above, on its own
+        let mut seen_g: Vec<String> = Vec::new();
+        let mut one_opts = Vec::new();
+        for r in &rs {
+            for grp in &r.groups {
+                let key = format!("{}|{}", grp.strategy, grp.legs_label());
+                if seen_g.contains(&key) || rs.iter().all(|r| r.groups.len() < 2) {
+                    continue;
+                }
+                seen_g.push(key);
+                let k = seen_g.len() - 1;
+                let vid = format!("iv_{}_g{}", i, k);
+                let fid = format!("f_readg_{}", slug(&[und, &grp.strategy, &grp.legs_label()]));
+                let gname = format!("{} ({})", grp.strategy, grp.legs_label());
+                one_opts.push(format!("<option value=\"{}\" data-g=\"{}\">{}</option>", vid, esc(&format!("{}|{}", grp.strategy, grp.legs_label())), esc(&gname)));
+                let gu: Vec<&crate::interpret::Unit> = grp.units.iter().collect();
+                let mut stats = format!(
+                    "{} · cost {} · value {} · unrealized {} · max gain {} · max loss {} · profit zone {}{}",
+                    esc(&gname),
+                    money(grp.cost, true, 2),
+                    money(grp.value, true, 2),
+                    money(grp.unrealized(), true, 2),
+                    lim(grp.max_gain),
+                    super::lim_loss(grp.max_loss),
+                    super::zones_text(&grp.zones),
+                    match grp.greeks.theta.filter(|t| *t != 0.0) {
+                        Some(t) => format!(" · Δ {} sh · Θ {}/day", num(grp.greeks.delta.unwrap_or(0.0), 1), money(t, true, 2)),
+                        None => String::new(),
+                    }
+                );
+                let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": format!("{} at expiration", grp.strategy), "x": super::jraw(&grp.curve_x), "y": super::jraw(&grp.curve_expiry), "line": {"color": S[0], "width": 2.5}})];
+                let gm = leg_models.as_ref().map(|lm| (O::model_payload(&gu, lm), O::curve_open(&gu, lm, &grp.curve_x, 0.0)));
+                let today_y = gm.as_ref().map(|g| g.1.clone()).unwrap_or_else(|| grp.curve_today.clone());
+                let nm = match (&gm, is_open) {
+                    (Some(_), true) => format!("{} now (est.)", grp.strategy),
+                    (Some(_), false) => format!("{} at next open (est.)", grp.strategy),
+                    _ => format!("{} today", grp.strategy),
+                };
+                data.push(json!({"type": "scatter", "mode": "lines", "name": nm, "x": super::jraw(&grp.curve_x), "y": super::jraw(&today_y), "line": {"color": NEUTRAL, "width": 2, "dash": "dot"}}));
+                if let Some((mp, _)) = &gm {
+                    let est = interp(spot, &grp.curve_x, &today_y);
+                    stats.push_str(&format!(
+                        "<br><span class=\"rp-est\" id=\"est_rdg_{}_{}\">Estimated at {}: unrealized <b>{}</b> · value {}</span>",
+                        i, k, when_s, money(est, true, 2), money(est + mp.cost, true, 2)
+                    ));
+                    data.push(json!({"type": "scatter", "mode": "markers", "name": "Estimated P&L at that price", "x": [jf(spot)], "y": [jr(est, 2)],
+                        "marker": {"color": "var:ink", "size": 9, "symbol": "circle-open", "line": {"width": 2}}, "hovertemplate": "est. P&L %{y:$,.2f}<extra></extra>"}));
+                    let (t_open, t_mark) = (data.len() - 2, data.len() - 1);
+                    let mut days = Vec::new();
+                    if let Some(m) = self.market().cloned() {
+                        let first = mp.legs.iter().map(|l| l[3]).fold(f64::INFINITY, f64::min);
+                        let mut ds = Vec::new();
+                        let mut d = util::ny_date(&m.valuation);
+                        for _ in 0..400 {
+                            d += chrono::Duration::days(1);
+                            if !rp::is_trading_day(d) {
+                                continue;
+                            }
+                            let dt = rp::trading_days(&m.valuation, &util::from_ny(d, 16, 0, 0)) / rp::TRADING_DAYS;
+                            if dt >= first - 0.5 / rp::TRADING_DAYS {
+                                break;
+                            }
+                            ds.push((d, dt));
+                        }
+                        let step = (ds.len() as f64 / 12.0).ceil().max(1.0) as usize;
+                        let n = ds.len();
+                        let picked: Vec<(NaiveDate, f64)> = ds.into_iter().enumerate().filter(|(k, _)| (n - 1 - k) % step == 0).map(|x| x.1).collect();
+                        let np = picked.len();
+                        for (kk, (d, dt)) in picked.into_iter().enumerate() {
+                            let y: Vec<f64> = grp.curve_x.iter().map(|&x| {
+                                let mut v = -mp.cost + mp.shares * x;
+                                for l in &mp.legs {
+                                    v += l[2] * rp::bs(x, l[0], (l[3] - dt).max(0.0), l[4].max(1e-3), if l[1] == 1.0 { 'C' } else { 'P' });
+                                }
+                                v
+                            }).collect();
+                            let fade = 0.75 - 0.55 * kk as f64 / (np.max(2) - 1) as f64;
+                            days.push(json!([data.len(), jr(dt, 8)]));
+                            data.push(json!({"type": "scatter", "mode": "lines", "name": "Each later trading day's close (est.)", "x": super::jraw(&grp.curve_x), "y": super::jraw(&y),
+                                "line": {"color": NEUTRAL, "width": 1.5, "dash": "dot"}, "opacity": jr(fade, 3), "legendgroup": "days", "showlegend": kk == 0,
+                                "hovertemplate": format!("{} close (est.): %{{y:$,.2f}}<extra></extra>", d.format("%a %m/%d"))}));
+                        }
+                    }
+                    self.rp_views.push(json!({"kind": "pos", "fid": fid, "und": und, "x": super::jraw(&grp.curve_x), "order": mp.to_json(), "pos": Value::Null, "net": 0.0, "um": Value::Null,
+                        "t_open": t_open, "t_mark": t_mark, "t_comb": Value::Null, "est": format!("est_rdg_{}_{}", i, k), "rows": [], "days": days}));
+                }
+                // its open closing order: the P&L it locks in
+                let mut close_cell = Cell::N;
+                let mut unreal_cell = Cell::F(grp.unrealized());
+                if let Some(l) = legs_of(&grp.units).filter(|_| !self.share) {
+                    let (id, refs, fill) = closer(&l, grp.cost, grp.value, &orders, &format!("{}{}", i, k));
+                    unreal_cell = Cell::OrderF(grp.unrealized(), id, refs);
+                    if let (id, refs, Some((pnl, net))) = (closer(&l, grp.cost, f64::NAN, &orders, "0").0, closer(&l, grp.cost, f64::NAN, &orders, "0").1, fill.or(closer(&l, grp.cost, f64::NAN, &orders, "0").2)) {
+                        let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
+                        v["profit"] = json!(true);
+                        close_cell = Cell::OrderF(pnl, id, v.to_string());
+                        let price = format!("${:.2} {}", net.abs(), if net < 0.0 { "credit" } else { "debit" });
+                        data.push(json!({"type": "scatter", "mode": "lines", "name": format!("Closing order at {}: {} if filled", price, money(pnl, true, 2)),
+                            "x": super::jraw(&grp.curve_x), "y": grp.curve_x.iter().map(|_| jr(pnl, 2)).collect::<Vec<_>>(), "line": {"color": "var:series-6", "width": 2, "dash": "dashdot"},
+                            "hovertemplate": "%{y:$,.2f}"}));
+                    }
+                }
+                let shapes = json!([{"type": "line", "x0": spot, "x1": spot, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
+                                    {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
+                let fig = self.fig(&fid, data, json!({"shapes": shapes, "hovermode": "x unified", "showlegend": true,
+                    "legend": {"orientation": "h", "y": -0.22, "yanchor": "top"},
+                    "xaxis": {"tickprefix": "$", "title": {"text": format!("{} price at expiration", und)}}, "yaxis": {"tickprefix": "$"},
+                    "annotations": [{"x": spot, "yref": "paper", "y": 1, "text": format!("spot ${}", util::commas(spot, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
+                    380, "", "", "", false);
+                let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
+                    .f("Cost", super::fm(true, 2))
+                    .f("Value", super::fm(true, 2))
+                    .f("Unrealized", super::fm(true, 2))
+                    .f("P&L if filled", super::fm(true, 2))
+                    .f("Max gain", super::flim())
+                    .f("Max loss", super::flim_loss())
+                    .f("Δ sh", super::fnum(1))
+                    .f("Θ $/day", super::fm(true, 2));
+                tb.push(vec![
+                    Cell::s(&grp.strategy),
+                    Cell::s(grp.legs_label()),
+                    Cell::F(grp.cost),
+                    Cell::F(grp.value),
+                    unreal_cell,
+                    close_cell,
+                    Cell::F(grp.max_gain),
+                    Cell::F(grp.max_loss),
+                    super::zone_cell(&grp.zones, &grp.breakevens),
+                    Cell::F(grp.greeks.delta.unwrap_or(f64::NAN)),
+                    Cell::F(grp.greeks.theta.unwrap_or(f64::NAN)),
+                ]);
+                views.push(format!(
+                    "<div class=\"interp-view\" id=\"{}\" hidden><p class=\"sub\">{}</p>{}{}</div>",
+                    vid,
+                    stats,
+                    table(&tb, &format!("t_readg_{}_{}", i, k), &["Unrealized", "P&L if filled"]),
+                    fig
+                ));
+            }
+        }
+        if !one_opts.is_empty() {
+            opts = vec![format!("<optgroup label=\"All positions together\">{}</optgroup><optgroup label=\"One position\">{}</optgroup>", opts.concat(), one_opts.concat())];
         }
         let more = if split { "" } else { " Legs with several contracts are kept whole here (too many contracts to split every way)." };
         format!(
