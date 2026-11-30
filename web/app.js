@@ -1361,7 +1361,7 @@ function expWarning(o) {
   const tomorrow = today && new Date(Date.parse(today + 'T12:00:00Z') + 864e5).toISOString().slice(0, 10) === worst.exp;
   const when = worst.n === 0 ? 'today' : tomorrow ? 'tomorrow' : new Date(worst.exp + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
   const many = worst.what.length > 1;
-  return { cls: worst.n === 0 ? 'today' : 'next', text: `⚠ DTE${worst.n}: this order opens ${worst.what.join(', ')}, which expire${many ? '' : 's'} ${when} at ${worst.n === 0 ? "today's" : 'the next trading session\u2019s'} close.` };
+  return { cls: worst.n === 0 ? 'today' : 'next', text: `⚠ DTE${worst.n}: this order opens ${worst.what.join(', ')}, which expire${many ? '' : 's'} at ${worst.n === 0 ? "today's close" : `the close ${when} (the next trading session)`}.` };
 }
 function openOrderDialog(d, place = false) {
   if (typeof d.id !== 'string') return;
