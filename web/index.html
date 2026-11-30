@@ -23,11 +23,43 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
   </div>
   <div class="tools">
     <a class="src" href="https://github.com/destenson/alpaca-trade-history" rel="noopener">Source on GitHub</a>
+    <button type="button" id="stratBtn" class="ghost" aria-expanded="false" aria-controls="strat" title="Pick an options strategy and see its profit/loss at expiration; no account needed">Strategy explorer</button>
     <button type="button" id="themeBtn" class="ghost" aria-label="Toggle color theme">Theme</button>
   </div>
 </header>
 
 <main>
+  <section class="card" id="strat" hidden aria-labelledby="stratTitle">
+    <div class="shead">
+      <div>
+        <h2 id="stratTitle">Options strategy explorer</h2>
+        <p class="muted">Pick a strategy to see its profit and loss at expiration. Strikes and premiums are estimated from the
+          price, spacing, implied volatility and days to expiry below (Black-Scholes); type over any of them. No account needed.</p>
+      </div>
+      <button type="button" id="stratClose" class="ghost" aria-label="Close the strategy explorer">Close</button>
+    </div>
+    <div id="stratPick" class="spick" aria-label="Strategies"></div>
+    <div class="row sinputs">
+      <label>Underlying price ($)<input id="sSpot" type="number" step="0.01" min="0.01" value="100" inputmode="decimal"></label>
+      <label title="Distance between neighbouring strikes of the strategy; blank for about 5% of the price">Strike spacing ($)<input id="sWidth" type="number" step="0.5" min="0.01" inputmode="decimal"></label>
+      <label>Implied volatility (%)<input id="sIv" type="number" step="1" min="1" value="30" inputmode="decimal"></label>
+      <label>Days to expiry<input id="sDays" type="number" step="1" min="0" value="30" inputmode="numeric"></label>
+      <label title="How many of the strategy to trade (contracts per leg; 100-share lots for stock legs)">Quantity<input id="sQty" type="number" step="1" min="1" value="1" inputmode="numeric"></label>
+      <button type="button" id="sReset" class="ghost" title="Strikes and premiums back to the estimates">Reset strikes &amp; premiums</button>
+    </div>
+    <div class="sbody">
+      <div class="sside">
+        <h3 id="sName"></h3>
+        <p id="sAbout" class="muted"></p>
+        <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike</th><th>Premium / price</th></tr></thead><tbody id="sLegs"></tbody></table>
+        <div id="sStats" class="sstats"></div>
+      </div>
+      <div id="sChart" class="schart"></div>
+    </div>
+    <p class="fine">At expiration every option is worth its intrinsic value; fees and early assignment are left out. The dotted curve
+      estimates the value today at the same volatility (r = 4%, no dividends). Not investment advice.</p>
+  </section>
+
   <section class="card" id="login">
     <form id="form" autocomplete="off">
       <div class="row two">

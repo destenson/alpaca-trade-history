@@ -2,6 +2,8 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
+import { initStrategies } from './strategies.js';
+
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
 const DATA = 'https://data.alpaca.markets';
@@ -986,6 +988,7 @@ async function render(html) {
 }
 
 // ------------------------------------------------------------------------------ wiring
+initStrategies(loadScript);
 $('origin').textContent = location.origin;
 $('remember').addEventListener('change', (e) => {
   $('passrow').hidden = !e.target.checked;

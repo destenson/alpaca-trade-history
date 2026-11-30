@@ -1,7 +1,8 @@
 """Assemble the static GitHub Pages site into ./site (or the directory given as argv[1]).
 
 site/
-  index.html, app.js, style.css      <- web/ (index.html references app.js / style.css with ?v=<build>)
+  index.html, app.js, style.css,     <- web/ (index.html references app.js / style.css with ?v=<build>,
+  strategies.js                         app.js imports strategies.js with ?v=<build>)
   engine-<build>.wasm                <- the Rust analysis engine (engine/), compiled to WebAssembly
   manifest.json                      <- {"engine": "<wasm filename>", "build": "<build>"}
 
@@ -40,6 +41,11 @@ for asset in ("app.js", "style.css"):
         sys.exit(f"index.html no longer references {asset}")
     html = html.replace(f'"{asset}"', f'"{asset}?v={build}"')
 index.write_text(html)
+app = out / "app.js"
+js = app.read_text()
+if "'./strategies.js'" not in js:
+    sys.exit("app.js no longer imports ./strategies.js")
+app.write_text(js.replace("'./strategies.js'", f"'./strategies.js?v={build}'"))
 (out / "manifest.json").write_text(json.dumps({"engine": name, "build": build}))
 (out / ".nojekyll").write_text("")
 print(f"site built in {out}: build {build}, {name} ({(out / name).stat().st_size / 1e6:.1f} MB)")
