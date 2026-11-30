@@ -30,8 +30,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
 <main>
   <div id="strat" hidden>
     <div class="srow">
-      <label class="ssym">Symbol<span class="sinline"><input id="sSym" list="sSymList" spellcheck="false" autocapitalize="characters" placeholder="e.g. SPY"><button type="button" id="sLoad">Load</button></span></label>
-      <datalist id="sSymList"></datalist>
+      <label class="ssym">Symbol<span class="sinline"><input id="sSym" spellcheck="false" autocapitalize="characters" placeholder="e.g. SPY"><button type="button" id="sLoad">Load</button></span></label>
       <div id="sHeldL" class="sheld" hidden><span class="sgname">Held</span><span id="sHeld"></span></div>
     </div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>

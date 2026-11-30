@@ -8,6 +8,7 @@
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
 const PLOTLY_SRI = 'sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7';
 const PICK_KEY = 'alpaca-analyzer.strategies.pick';
+const TICKER = /^[A-Z][A-Z0-9.]{0,9}$/;
 const OCC = /^([A-Z0-9.]{1,6}?)(\d{6})([CP])(\d{8})$/;
 
 // Legs in the "Buy" orientation: k = strike offset in widths from the at-the-money strike, q = ratio
@@ -203,17 +204,31 @@ export function initStrategies(loadScript, acct) {
   }
 
   // symbols: everything with an open position (shares or options), plus anything typed
-  function heldUnderlyings() {
+  // held names that have listed options: an option position proves it, otherwise Alpaca's asset record
+  // says (its has_options attribute); CUSIPs and other non-tickers are left out
+  const hasOpts = new Map();   // symbol -> true/false, or a pending promise
+  async function optionable(sym) {
+    if (!hasOpts.has(sym)) {
+      const api = acct.api();
+      if (!api) return false;
+      hasOpts.set(sym, api.get(`${api.base}/v2/assets/${encodeURIComponent(sym)}`)
+        .then((a) => Array.isArray(a?.attributes) && a.attributes.includes('has_options'))
+        .catch(() => { hasOpts.delete(sym); return false; }));
+    }
+    return hasOpts.get(sym);
+  }
+  async function heldUnderlyings() {
     const out = new Set();
     for (const p of acct.positions() || []) {
       const m = OCC.exec(p.symbol || '');
-      out.add(m ? m[1] : p.symbol);
+      if (m) { out.add(m[1]); hasOpts.set(m[1], true); } else if (TICKER.test(p.symbol || '')) out.add(p.symbol);
     }
-    return [...out].filter(Boolean).sort();
+    const syms = [...out].sort();
+    const ok = await Promise.all(syms.map(optionable));
+    return syms.filter((_, i) => ok[i]);
   }
-  function fillSymbols() {
-    const held = heldUnderlyings();
-    $('sSymList').replaceChildren(...held.map((s) => el('option', { value: s })));
+  async function fillSymbols() {
+    const held = await heldUnderlyings();
     $('sHeld').replaceChildren(...held.map((s) => {
       const b = el('button', { type: 'button', class: 'chip small', text: s });
       b.setAttribute('aria-pressed', String(s === st.und));
@@ -221,13 +236,14 @@ export function initStrategies(loadScript, acct) {
       return b;
     }));
     $('sHeldL').hidden = !held.length;
+    return held;
   }
 
   function status(t, err) { $('sStatus').textContent = t || ''; $('sStatus').classList.toggle('err', !!err); }
 
   async function loadUnderlying(sym) {
     const und = String(sym || '').trim().toUpperCase();
-    if (!/^[A-Z][A-Z0-9.]{0,9}$/.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
+    if (!TICKER.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
     const seq = ++st.loading;
     status(`Loading ${und} option contracts…`);
     try {
@@ -913,8 +929,7 @@ export function initStrategies(loadScript, acct) {
       fillSymbols();
       if (!st.und) {
         build();
-        const held = heldUnderlyings();
-        if (held.length) { $('sSym').value = held[0]; loadUnderlying(held[0]); }
+        fillSymbols().then((held) => { if (!st.und && held.length) { $('sSym').value = held[0]; loadUnderlying(held[0]); } });
         return;
       }
       requestAnimationFrame(update);
