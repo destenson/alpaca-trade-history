@@ -23,20 +23,17 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
   </div>
   <div class="tools">
     <a class="src" href="https://github.com/destenson/alpaca-trade-history" rel="noopener">Source on GitHub</a>
-    <button type="button" id="stratBtn" class="ghost" aria-expanded="false" aria-controls="strat" title="Pick an options strategy and see its profit/loss at expiration; no account needed">Strategy explorer</button>
     <button type="button" id="themeBtn" class="ghost" aria-label="Toggle color theme">Theme</button>
   </div>
 </header>
 
 <main>
-  <section class="card" id="strat" hidden aria-labelledby="stratTitle">
+  <div id="strat" hidden>
     <div class="shead">
       <div>
-        <h2 id="stratTitle">Options strategy explorer</h2>
-        <p class="muted">Pick a strategy to see its profit and loss at expiration. Strikes and premiums are estimated from the
-          price, spacing, implied volatility and days to expiry below (Black-Scholes); type over any of them. No account needed.</p>
+        <p class="muted" style="margin:0">Pick a strategy to see its profit and loss at expiration. Strikes and premiums are estimated from the
+          price, spacing, implied volatility and days to expiry below (Black-Scholes); type over any of them.</p>
       </div>
-      <button type="button" id="stratClose" class="ghost" aria-label="Close the strategy explorer">Close</button>
     </div>
     <div id="stratPick" class="spick" aria-label="Strategies"></div>
     <div class="row sinputs">
@@ -58,7 +55,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     </div>
     <p class="fine">At expiration every option is worth its intrinsic value; fees and early assignment are left out. The dotted curve
       estimates the value today at the same volatility (r = 4%, no dividends). Not investment advice.</p>
-  </section>
+  </div>
 
   <section class="card" id="login">
     <form id="form" autocomplete="off">
