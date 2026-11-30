@@ -281,19 +281,24 @@ impl<'a> Report<'a> {
             .f("Vs. plan", diff)
             .f("Shares (L)", super::fg())
             .f("Cash left (L)", super::fm(true, 2));
-        // a limit buy of the stock at today's price: N shares from "Vs. plan", 1 share from "Price now". When a
-        // limit buy for it is already open, the cells change that order instead (N prefilled from Vs. plan).
+        // a limit buy of the stock at today's price: N shares from "Vs. plan". When a limit buy for it is already
+        // open, "Vs. plan" changes that order instead (N prefilled). "Price now" always places a new one, so orders
+        // of other sizes at other limits can sit next to it: N minus the shares still to fill on its open limit
+        // buys, or 1 share when that leaves none.
         let orders = if self.share { Vec::new() } else { O::parse_orders(&a.bundle.orders) };
         let open_buy = |und: &str| {
             orders.iter().find(|o| !o.is_option && o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == und && o.legs[0].ratio > 0.0)
+        };
+        let on_order = |und: &str| -> f64 {
+            orders.iter().filter(|o| !o.is_option && o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == und && o.legs[0].ratio > 0.0).map(|o| o.units).sum()
         };
         let buy = |r: &crate::reinvest::Row, v: f64, n: f64, from_plan: bool| -> Cell {
             if self.share || !r.price_now.is_finite() || r.price_now <= 0.0 || !super::is_ticker(&r.underlying) {
                 return Cell::F(v);
             }
-            if let Some(o) = open_buy(&r.underlying) {
+            if let Some(o) = open_buy(&r.underlying).filter(|_| from_plan) {
                 let mut refs = json!({"label": format!("{} limit buy", r.underlying), "prefill": jr(r.price_now, 4), "open": o.units});
-                if from_plan && n >= 1.0 {
+                if n >= 1.0 {
                     refs["qty"] = json!(n);
                 }
                 return Cell::OrderF(v, o.id.clone(), refs.to_string());
@@ -315,7 +320,7 @@ impl<'a> Report<'a> {
                 Cell::F(r.avg_cost),
                 Cell::F(r.cash),
                 Cell::F(r.net_cash),
-                buy(r, r.price_now, 1.0, false),
+                buy(r, r.price_now, (r.short_by.ceil() - on_order(&r.underlying)).ceil().max(1.0), false),
                 Cell::F(if r.shares > 0 { r.value } else { f64::NAN }),
                 Cell::F(r.gain),
                 Cell::F(r.held),
