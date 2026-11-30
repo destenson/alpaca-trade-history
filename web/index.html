@@ -42,7 +42,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div class="srow sscanin">
         <label title="Leave empty for any">Max loss ($)<input id="scMaxLoss" type="number" step="50" min="0" inputmode="decimal" placeholder="any"></label>
         <label title="Leave empty for any">Min chance of profit (%)<input id="scMinPop" type="number" step="5" min="0" max="100" inputmode="decimal" placeholder="any"></label>
-        <div class="sfield"><span class="slabel">Price at</span><div class="sseg" role="group" aria-label="Price the candidates at"><button type="button" id="scNat">Natural</button><button type="button" id="scMid" class="on">Mid</button></div></div>
+        <label title="Each leg's bid/ask width as a share of its mid, averaged over the legs. Leave empty for any">Max spread (%)<input id="scMaxSpr" type="number" step="5" min="0" inputmode="decimal" placeholder="any"></label>
         <button type="button" id="scRun" class="primary" disabled>Scan</button>
         <button type="button" id="scStop" hidden>Stop</button>
       </div>
@@ -52,14 +52,16 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       </div>
       <p id="scStatus" class="muted" role="status" aria-live="polite"></p>
       <div class="sscanwrap"><table class="sscant" hidden><thead><tr>
-        <th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th>
+        <th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th><th data-k="nat" class="num">Natural</th><th data-k="spr" class="num">Spread</th><th data-k="sprPct" class="num" title="Each leg's bid/ask width as a share of its mid, averaged over the legs">Spread %</th>
         <th data-k="maxP" class="num">Max profit</th><th data-k="maxL" class="num">Max loss</th><th data-k="rr" class="num">Reward / risk</th>
         <th data-k="pop" class="num">Chance of profit</th><th data-k="ev" class="num">Expected P/L</th><th data-k="conf">Conflicts</th></tr></thead><tbody id="scRows"></tbody></table></div>
       <p class="fine">Defined-risk strategies only (the most you can lose is known), expirations up to 60 days, quantity 1, every leg with a
         live bid and ask. Chance of profit and expected P/L assume the price at expiration is lognormal at the at-the-money implied
         volatility of that expiration, with no drift. Because the market prices out-of-the-money options (puts especially) above that
-        flat volatility, selling them tends to rank well: treat the ranking as a starting point. Filters and the two checkboxes apply right away, without a new scan; the price
-        choice needs one. Conflicts: a contract you hold or have an open order on, or one a higher-ranked row also uses ("overlaps #3").
+        flat volatility, selling them tends to rank well: treat the ranking as a starting point. Prices are at the mid; Natural is
+        the net at the natural price (buy at the ask, sell at the bid) and Spread is what that costs over the mid, per contract. Spread % and Max spread
+        compare each leg's bid/ask width with its mid, averaged over the legs. Filters and the two checkboxes apply right away, without a
+        new scan. Conflicts: a contract you hold or have an open order on, or one a higher-ranked row also uses ("overlaps #3").
         Click a row to load it below.</p>
     </details>
     <div id="stratPick" class="spick" aria-label="Strategies"></div>

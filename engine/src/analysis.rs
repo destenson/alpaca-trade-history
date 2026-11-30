@@ -203,6 +203,29 @@ impl Analysis {
         }
         basis
     }
+
+    /// One contract's (or share position's) part of its cost group's cash in, for payoff curves and other
+    /// per-leg sums: its own lots' cost, less its share (by contracts held) of what the group's
+    /// already-closed legs made. A group's held legs add up to its close_basis.
+    pub fn held_cost(&self, sym: &str) -> f64 {
+        let p = self.open_positions.iter().find(|p| p.symbol == sym && p.qty != 0.0);
+        let Some(lots) = self.ledger.open_lots.get(sym).filter(|l| !l.is_empty()) else { return p.map(|p| p.cost_basis).unwrap_or(0.0) };
+        let mut cost = 0.0;
+        for l in lots {
+            match l.combo_id {
+                Some(g) => {
+                    let n: f64 = self.ledger.open_lots.values().flatten().filter(|x| x.combo_id == Some(g)).map(|x| x.qty.abs()).sum();
+                    let realized = self.combos.iter().find(|r| r.combo_id == g).map(|r| r.realized_pnl).unwrap_or(0.0);
+                    cost += l.qty * l.price * l.multiplier - realized * l.qty.abs() / n;
+                }
+                None => cost += match p {
+                    Some(p) => p.cost_basis / p.qty * l.qty,
+                    None => l.qty * l.price * l.multiplier,
+                },
+            }
+        }
+        cost
+    }
 }
 
 pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {

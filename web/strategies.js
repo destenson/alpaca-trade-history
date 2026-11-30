@@ -1098,7 +1098,7 @@ export function initStrategies(loadScript, acct) {
   // ------------------------------------------------------------------ scanner
   // Every defined-risk strategy on the listed, quoted contracts of each expiration up to 60 days out, both
   // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
-  const sc = { run: 0, rows: [], key: 'ev', dir: -1, price: 'mid', qcache: {} };
+  const sc = { run: 0, rows: [], key: 'ev', dir: -1, qcache: {} };
   const SCAN_DAYS = 60, SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
   const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
   function strikeCombos(id, ks, spot) {
@@ -1165,11 +1165,13 @@ export function initStrategies(loadScript, acct) {
           const sign = side === 'buy' ? 1 : -1;
           // defined risk: every sold call and every sold put is covered by a bought one
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
-          let net = 0, exp0 = 0;
+          // priced at the mid; the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
+          // width as a share of its mid, for the Natural, Spread and Max spread figures
+          let net = 0, nat = 0, exp0 = 0, wide = 0;
           const legs = s0.legs.map((l, i) => {
-            const x = q(l.t, ksets[i]), r = l.q * sign;
-            const p = sc.price === 'mid' ? (x.bid + x.ask) / 2 : (r > 0 ? x.ask : x.bid);
-            net += r * p; exp0 += r * ev0(l.t, ksets[i]);
+            const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
+            net += r * mid; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
+            wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
           });
           const a = analyze(legs, -net * 100);
@@ -1181,7 +1183,7 @@ export function initStrategies(loadScript, acct) {
             const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
             if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
           }
-          out.push({ id: s0.id, side, exp, ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, maxP: a.maxP, maxL: a.maxL,
+          out.push({ id: s0.id, side, exp, ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
             rr: a.maxP === null ? Infinity : a.maxP / -a.maxL, pop, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
@@ -1191,7 +1193,7 @@ export function initStrategies(loadScript, acct) {
   }
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop') };
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: num('scMaxSpr') };
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
@@ -1215,7 +1217,7 @@ export function initStrategies(loadScript, acct) {
       rows.sort((a, b) => b.ev - a.ev);
       if (rows.length > SCAN_POOL) rows.length = SCAN_POOL;
       sc.rows = rows;
-      sc.about = `${und} over ${exps.length} expirations, priced at ${sc.price === 'mid' ? 'the mid' : 'the natural price'}, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+      sc.about = `${und} over ${exps.length} expirations, priced at the mid, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
       renderScan();
     } catch (e) {
       if (run === sc.run) $('scStatus').textContent = `Scan failed: ${e.message || e}`;
@@ -1235,7 +1237,7 @@ export function initStrategies(loadScript, acct) {
     for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '') && !mine.has(l.symbol)) mine.set(l.symbol, 'in an open order');
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop));
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr));
     for (const r of pool) {
       r.mine = r.syms.filter((x) => mine.has(x)).map((x) => `${occTxt(x)} ${mine.get(x)}`);
     }
@@ -1266,6 +1268,9 @@ export function initStrategies(loadScript, acct) {
       const tr = el('tr', { tabindex: '0', title: 'Load into the builder' },
         el('td', { text: r.name }), el('td', { text: expLabel(r.exp) }), el('td', { text: r.strikes }),
         el('td', { class: 'num', text: dcTxt(r.net) }),
+        el('td', { class: 'num', text: dcTxt(r.nat) }),
+        el('td', { class: 'num', text: usd(r.spr, 0) }),
+        el('td', { class: 'num', text: (r.sprPct * 100).toFixed(0) + '%' }),
         el('td', { class: 'num gain', text: r.maxP === null ? 'Unlimited' : usd(r.maxP, 0) }),
         el('td', { class: 'num loss', text: usd(r.maxL, 0) }),
         el('td', { class: 'num', text: r.rr === Infinity ? '∞' : r.rr.toFixed(2) }),
@@ -1289,11 +1294,8 @@ export function initStrategies(loadScript, acct) {
     renderLegs(); update();     // the page stays where it is: the builder below updates in place
   }
   $('scRun').addEventListener('click', runScan);
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
-  const setPrice = (p) => { sc.price = p; $('scNat').classList.toggle('on', p === 'nat'); $('scMid').classList.toggle('on', p === 'mid'); };
-  $('scNat').addEventListener('click', () => setPrice('nat'));
-  $('scMid').addEventListener('click', () => setPrice('mid'));
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
       sc.dir = sc.key === th.dataset.k ? -sc.dir : (['name', 'exp', 'strikes'].includes(th.dataset.k) ? 1 : -1);

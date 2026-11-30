@@ -205,6 +205,7 @@ fn close_basis_counts_the_whole_fill_group() {
     let a = alpaca_engine::analysis::run(alpaca_engine::bundle_from_json(&b), &[], 120.0, None, 0.0);
     let basis = a.close_basis(&[("ANT261204P00083000".into(), 1.0)]);
     assert!(approx(basis, 70.0), "{}", basis);
+    assert!(approx(a.held_cost("ANT261204P00083000"), 70.0), "{}", a.held_cost("ANT261204P00083000"));
 
     // a butterfly, closing one wing: group cash in, less today's value of the legs that stay open
     let pos = |s: &str, q: f64, avg: f64, px: f64| json!({"symbol": s, "asset_class": "us_option", "qty": q.to_string(), "avg_entry_price": avg.to_string(),
@@ -221,4 +222,6 @@ fn close_basis_counts_the_whole_fill_group() {
     assert!(approx(wing, 200.0), "{}", wing); // $100 in, the rest of the fly worth −$100 now
     let all = a.close_basis(&[("ANT261218C00080000".into(), 1.0), ("ANT261218C00085000".into(), -2.0), ("ANT261218C00090000".into(), 1.0)]);
     assert!(approx(all, 100.0), "{}", all);
+    let held: f64 = ["ANT261218C00080000", "ANT261218C00085000", "ANT261218C00090000"].iter().map(|s| a.held_cost(s)).sum();
+    assert!(approx(held, 100.0), "{}", held);
 }

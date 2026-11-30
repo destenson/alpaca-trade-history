@@ -786,17 +786,19 @@ impl<'a> Report<'a> {
             return;
         }
         let mut parts = Vec::new();
-        let mut p: Vec<_> = op.iter().filter(|x| !x.unrealized_pl.is_nan()).collect();
-        p.sort_by(|x, y| x.unrealized_pl.partial_cmp(&y.unrealized_pl).unwrap());
+        // unrealized against what closing each position is measured by (its cost group's cash in), as in the tables
+        let upl_of = |x: &crate::analysis::OpenPos| x.market_value - a.close_basis(&[(x.symbol.clone(), x.qty)]);
+        let mut p: Vec<_> = op.iter().filter(|x| !x.unrealized_pl.is_nan() && !upl_of(x).is_nan()).collect();
+        p.sort_by(|x, y| upl_of(x).partial_cmp(&upl_of(y)).unwrap());
         let data = vec![json!({"type": "bar", "orientation": "h", "y": p.iter().map(|x| leg(&x.symbol)).collect::<Vec<_>>(),
-            "x": jvec(&p.iter().map(|x| x.unrealized_pl).collect::<Vec<_>>(), 2),
-            "marker": {"color": p.iter().map(|x| pn(x.unrealized_pl)).collect::<Vec<_>>()}, "showlegend": false,
-            "customdata": p.iter().map(|x| json!([jr(x.market_value, 4), jr(if x.unrealized_pct.is_nan() { 0.0 } else { x.unrealized_pct }, 4)])).collect::<Vec<_>>(),
+            "x": jvec(&p.iter().map(|x| upl_of(x)).collect::<Vec<_>>(), 2),
+            "marker": {"color": p.iter().map(|x| pn(upl_of(x))).collect::<Vec<_>>()}, "showlegend": false,
+            "customdata": p.iter().map(|x| { let b = x.market_value - upl_of(x); json!([jr(x.market_value, 4), jr(if b != 0.0 { upl_of(x) / b.abs() } else { 0.0 }, 4)]) }).collect::<Vec<_>>(),
             "hovertemplate": "%{y}<br>%{x:$,.2f} (%{customdata[1]:+.1%})<br>value %{customdata[0]:$,.2f}<extra></extra>"})];
         let sub = format!(
             "Total {} on cost basis {}; cost basis is fee-inclusive.",
-            money(p.iter().map(|x| x.unrealized_pl).sum(), true, 2),
-            money(p.iter().map(|x| x.cost_basis).sum(), false, 2)
+            money(p.iter().map(|x| x.market_value).sum::<f64>() - a.close_basis(&p.iter().map(|x| (x.symbol.clone(), x.qty)).collect::<Vec<_>>()), true, 2),
+            money(a.close_basis(&p.iter().map(|x| (x.symbol.clone(), x.qty)).collect::<Vec<_>>()), false, 2)
         );
         parts.push(self.fig("f_unreal", data, json!({"xaxis": {"tickprefix": "$"}, "margin": {"l": 150}}), (22 * p.len() as i64 + 60).max(300), "", "Unrealized P&L by position", &sub, false));
         let mut stocks: Vec<_> = op.iter().filter(|x| !x.is_option && !x.market_value.is_nan()).collect();

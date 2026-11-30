@@ -443,7 +443,7 @@ impl<'a> Report<'a> {
         let a = self.a;
         let rows: Vec<OptRow> = g
             .iter()
-            .map(|r| OptRow { symbol: r.symbol.clone(), qty: r.qty, cost_basis: r.cost_basis, market_value: if r.market_value.is_nan() { 0.0 } else { r.market_value } })
+            .map(|r| OptRow { symbol: r.symbol.clone(), qty: r.qty, cost_basis: a.held_cost(&r.symbol), market_value: if r.market_value.is_nan() { 0.0 } else { r.market_value } })
             .collect();
         let (units, odd, split) = build_units(&rows, shares, share_cost, share_value, &a.bundle.option_snapshots);
         let mut by_combo: IndexMap<String, Vec<String>> = IndexMap::new();
@@ -506,7 +506,7 @@ impl<'a> Report<'a> {
             let mid: f64 = g.iter().map(|p| p.market_value).sum();
             let brk: f64 = g.iter().map(|p| p.broker_value).sum();
             if mid.is_finite() && brk.is_finite() && (mid - brk).abs() >= 1.0 {
-                let cost: f64 = g.iter().map(|p| p.cost_basis).sum();
+                let cost: f64 = g.iter().map(|p| a.held_cost(&p.symbol)).sum();
                 head.push_str(&format!(
                     "<br><span class=\"muted\">Values use quote mids. Alpaca's position marks say value {} · unrealized {}: they can sit at the closing side of wide quotes (shorts at the ask, longs at the bid).</span>",
                     money(brk, true, 2),
@@ -537,8 +537,7 @@ impl<'a> Report<'a> {
             (!v.is_empty()).then_some(v)
         };
         // what closing a group is measured against: its cost group's cash in (Analysis::close_basis)
-        let share = self.share;
-        let basis_of = |units: &[crate::interpret::Unit], own: f64| legs_of(units).filter(|_| !share).map(|l| a.close_basis(&l)).unwrap_or(own);
+        let basis_of = |units: &[crate::interpret::Unit], own: f64| legs_of(units).map(|l| a.close_basis(&l)).unwrap_or(own);
         let mut opts = Vec::new();
         let mut views = Vec::new();
         for (j, r) in rs.iter().enumerate() {
