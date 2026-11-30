@@ -1280,8 +1280,7 @@ export function initStrategies(loadScript, acct) {
     st.exp = r.exp; st.quotes = q; $('sExp').value = r.exp;
     build(true);
     st.legs.forEach((l, i) => { if (l.t !== 'S') l.strike = r.ks[i]; });
-    renderLegs(); update();
-    $('sName').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    renderLegs(); update();     // the page stays where it is: the builder below updates in place
   }
   $('scRun').addEventListener('click', runScan);
   for (const id of ['scMaxLoss', 'scMinPop', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
@@ -1312,6 +1311,18 @@ export function initStrategies(loadScript, acct) {
   $('sReset').addEventListener('click', () => build(true));
   $('sOrder').addEventListener('click', placeOrder);
   $('sEditStop').addEventListener('click', stopEditing);
+  // editing the limit pins it: it stops following the mid as quotes update, and takes each keystroke
+  $('sLimit').addEventListener('focus', () => {
+    const n = nets();
+    if (st.limit === null && n.mid !== null && st.chain) { st.limit = n.mid; update(); }
+  });
+  $('sLimit').addEventListener('input', () => {
+    const n = nets();
+    const v = Number($('sLimit').value);
+    if (n.mid === null || $('sLimit').value === '' || !(v >= 0)) return;
+    st.limit = fromShown(Math.round(v * 100) / 100, n);
+    update();
+  });
   $('sLimit').addEventListener('change', setLimitFromInput);
   $('sLimit').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('sLimit').blur(); setLimitFromInput(); } });
   $('sLimitMid').addEventListener('click', () => { st.limit = null; update(); });
