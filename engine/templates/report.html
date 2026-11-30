@@ -253,7 +253,6 @@ on(document, 'click', (e) => {
   if (!b || !EMBEDDED) return;
   let ref = {};
   try { ref = JSON.parse(b.dataset.ref || '{}'); } catch (_) {}
-  if (b.dataset.act === 'edit' && host.editInExplorer && host.editInExplorer(b.dataset.oid)) return;
   if (b.dataset.act === 'kill') ref.kill = true;
   host.editOrder({ id: b.dataset.oid, ref });
 });

@@ -650,8 +650,11 @@ export function initStrategies(loadScript, acct) {
     return legs.length === 1 ? Math.abs(legs[0].r) : (legs.reduce((a, l) => gcd(a, Math.abs(l.r)), 0) || 1);
   }
   function dirOf(n) { const v = n.mid ?? n.nat; return v === null || v >= 0 ? 1 : -1; }   // 1 = debit, -1 = credit
-  const shown = (v, n) => (v === null ? null : dirOf(n) * v / unitOf());
-  const fromShown = (v, n) => dirOf(n) * v * unitOf();
+  // the limit box shows a positive price labeled debit or credit: the limit's own side once it has one (an
+  // open credit order being edited stays a credit while the market quotes a debit), else the market's side
+  function limDir(n) { return st.limit !== null && Math.abs(st.limit) > 0.0049 ? Math.sign(st.limit) : dirOf(n); }
+  const shown = (v, n) => (v === null ? null : limDir(n) * v / unitOf());
+  const fromShown = (v, n) => limDir(n) * v * unitOf();
   const limitOf = (n) => (st.limit ?? n.mid);
   const legSig = () => [st.und, st.exp, ...st.legs.map((l) => `${l.t}${l.r}@${l.strike}`)].join('|');
   function sample(n) {
@@ -777,7 +780,7 @@ export function initStrategies(loadScript, acct) {
     const shownLim = st.chain && lim !== null ? shown(lim, n) : null;
     if (document.activeElement !== inp) inp.value = shownLim === null ? '' : shownLim.toFixed(2);
     inp.disabled = shownLim === null;
-    $('sLimitSide').textContent = shownLim === null ? '' : `${dirOf(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? ' (mid)' : ''}`;
+    $('sLimitSide').textContent = shownLim === null ? '' : `${limDir(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? ' (mid)' : ''}`;
     $('sLimitMid').disabled = st.limit === null;
     $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
     const name = nameOf(st.pick, st.side);
@@ -955,7 +958,7 @@ export function initStrategies(loadScript, acct) {
     const n = nets();
     if (n.mid === null) return;
     const v = Math.max(0, Math.round(+y * 100) / 100);
-    st.limit = fromShown(v, n);
+    st.limit = dirOf(n) * v * unitOf();     // the chart's axis is per spread on the market's side
     update();
   }
   function setLimitFromInput() {

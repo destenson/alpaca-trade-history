@@ -1073,8 +1073,6 @@ const host = {
     if (switched) autoRefresh();
   },
   editOrder: (d) => openOrderDialog(d),
-  // an order's Edit button on the Orders tab: open it in the strategy explorer (false: it can't show it there)
-  editInExplorer: (id) => !!strategies.edit?.(id),
   theme: (t) => setTheme(t),
   logIds: logCharts,
   log(id, on) {
