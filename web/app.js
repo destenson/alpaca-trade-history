@@ -845,7 +845,7 @@ function autoRefresh() {
   refresh(false, true);
 }
 
-// Live updates, like the strategy explorer's: every 5 seconds while a report tab is on screen, fetch fresh
+// Live updates, like the strategy explorer's: every 5 seconds, on every tab and at any hour, fetch fresh
 // positions, open orders and quotes (nothing else) and rebuild the report from the saved history when any
 // of them moved. A changed position means a fill or expiration: that takes a full refresh instead.
 // The reader's view (tab, scroll, dropdowns, row checkboxes, sorting, re-pricing edits) is kept by render().
@@ -873,9 +873,7 @@ async function whenStill(ms = 1200) {
 }
 async function liveTick() {
   if (liveBusy || refreshing || !lastCreds || !lastBundle || document.hidden || $('result').hidden || currentView !== 'full'
-      || currentTab === 'explorer' || $('ordDlg').open || rpEdited()) return;
-  const clock = lastBundle.clock;
-  if (clock && !clock.is_open && !stockSessionLive()) return;         // nothing trades: quotes can't move
+      || $('ordDlg').open || rpEdited()) return;
   const a = document.activeElement;
   if (a && $('report').contains(a) && a.matches('input, select, textarea')) return;   // mid-edit: wait
   liveBusy = true;
