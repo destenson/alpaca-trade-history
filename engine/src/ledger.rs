@@ -880,10 +880,12 @@ pub fn classify(c: &Combo) -> String {
     if n == 3 && same_exp && (calls.len() == 3 || puts.len() == 3) {
         let mut srt: Vec<&(Contract, f64)> = legs.iter().collect();
         srt.sort_by(|a, b| a.0.strike.partial_cmp(&b.0.strike).unwrap());
-        if srt[0].1 > 0.0 && srt[2].1 > 0.0 && srt[1].1 < 0.0 && srt[1].1.abs() == 2.0 * srt[0].1.abs() {
+        // a butterfly is 1:2:1 (the wings may be uneven in width, a "broken wing")
+        let one_two_one = srt[0].1 == srt[2].1 && srt[1].1.abs() == 2.0 * srt[0].1.abs();
+        if srt[0].1 > 0.0 && srt[2].1 > 0.0 && srt[1].1 < 0.0 && one_two_one {
             return "Long butterfly".into();
         }
-        if srt[0].1 < 0.0 && srt[2].1 < 0.0 && srt[1].1 > 0.0 {
+        if srt[0].1 < 0.0 && srt[2].1 < 0.0 && srt[1].1 > 0.0 && one_two_one {
             return "Short butterfly".into();
         }
     }

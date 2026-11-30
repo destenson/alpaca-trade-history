@@ -157,3 +157,14 @@ fn fixtures_build() {
     }
     assert!(n >= 10);
 }
+
+/// A butterfly is 1:2:1; one short, one long and one short put at three strikes is not (it's a put spread
+/// with a naked put).
+#[test]
+fn butterfly_needs_one_two_one() {
+    use alpaca_engine::ledger::{classify, Combo};
+    let c = |legs: &[(&str, f64)]| classify(&Combo::bare(legs.iter().map(|(s, q)| (s.to_string(), *q)).collect()));
+    assert_ne!(c(&[("ANT261204P00074000", -1.0), ("ANT261204P00076500", 1.0), ("ANT261204P00082500", -1.0)]), "Short butterfly");
+    assert_eq!(c(&[("SPCX261209P00142000", -1.0), ("SPCX261209P00145000", 2.0), ("SPCX261209P00148000", -1.0)]), "Short butterfly");
+    assert_eq!(c(&[("SPCX261209P00142000", 1.0), ("SPCX261209P00145000", -2.0), ("SPCX261209P00149000", 1.0)]), "Long butterfly");
+}

@@ -218,6 +218,9 @@ function layoutFor(spec) {
 function draw(id) {
   const el = byId(id); let spec = FIGS[id];
   if (!el || !spec || typeof Plotly === 'undefined') return;
+  // a chart drawn while hidden (another tab, or a reading not picked) gets Plotly's 700 px default width and
+  // keeps it: draw it when it is shown instead
+  if (el.offsetParent === null) { drawn.delete(id); return; }
   if (spec.symlog) spec = symlogSpec(spec);
   Plotly.react(el, resolve(spec.data), layoutFor(spec), { displaylogo: false, responsive: true,
     modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'] });
