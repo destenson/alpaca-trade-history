@@ -227,7 +227,7 @@ impl<'a> Report<'a> {
                 Cell::F(r.ror),
             ]);
         }
-        let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit.";
+        let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's row to see it in its underlying's card above, or its P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit.";
         if self.share {
             tb.drop_cols(&["Net premium", "Max risk", "P&L", "P&L if filled"]);
             sub = "Return on risk = P&L ÷ max risk at entry. Per-position dollar amounts are omitted in the shared view.";

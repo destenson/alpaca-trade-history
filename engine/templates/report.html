@@ -109,7 +109,7 @@ td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
   border-radius: 8px; padding: 6px 8px; max-width: 100%; flex: 1 1 auto; }
 .interp-view .tablewrap { max-height: none; margin-bottom: 8px; }
 table[id^="t_read_"] tbody tr { cursor: pointer; }
-#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr { cursor: pointer; }
+#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr, #t_strats tbody tr:has(td[data-v="Open"]) { cursor: pointer; }
 input.rd-on { margin: 0 8px 0 0; vertical-align: -2px; cursor: pointer; }
 .rp-table td, .rp-table th { white-space: nowrap; }
 [data-tip] { text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
@@ -308,15 +308,28 @@ on(root, 'click', (e) => {
   sel.value = opt.value;
   sel.dispatchEvent(new Event('change'));
 });
-// an order's row in the Orders tab tables: pick that order in its underlying's card and scroll to it
+// an order's row in the Orders tab tables: pick that order in its underlying's card and scroll to it; an
+// open strategy's row in the Options tab's strategies table: pick it ("One position") in its underlying's
+// card (when the card lists strategies one by one) and scroll to it
 on(root, 'click', (e) => {
-  const tr = e.target.closest('#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr');
+  const tr = e.target.closest('#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr, #t_strats tbody tr');
   if (!tr || e.target.closest('button, a, input, select')) return;
-  const opt = root.querySelector(`select.interp option[data-o="${tr.cells[0]?.dataset.v}"]`);
-  if (!opt) return;
-  const sel = opt.parentElement;
-  sel.value = opt.value;
-  sel.dispatchEvent(new Event('change'));
+  let sel, opt;
+  if (tr.closest('#t_strats')) {
+    if (tr.cells[7]?.dataset.v !== 'Open') return;
+    const und = tr.cells[1]?.dataset.v;
+    const card = [...tr.closest('section.tab').querySelectorAll('figure.card')].find((c) => c.querySelector('select.interp') && c.querySelector('h3 a.tk')?.textContent === und);
+    if (!card) return;
+    sel = card.querySelector('select.interp');
+    const norm = (t) => String(t).replace(/\u2212/g, '-').split(/,\s*/).sort().join(',');
+    const key = `${tr.cells[2]?.dataset.v}|${norm(tr.cells[3]?.dataset.v)}`;
+    opt = [...sel.options].find((o) => o.dataset.g && o.dataset.g.split('|')[0] + '|' + norm(o.dataset.g.split('|').slice(1).join('|')) === key);
+  } else {
+    opt = root.querySelector(`select.interp option[data-o="${tr.cells[0]?.dataset.v}"]`);
+    if (!opt) return;
+    sel = opt.closest('select');
+  }
+  if (opt && sel.value !== opt.value) { sel.value = opt.value; sel.dispatchEvent(new Event('change')); }
   // Back returns to the row that was clicked: this spot goes on the current history entry, the jump gets its own
   try {
     history.replaceState({ ...(history.state || {}), aaY: Math.round(scrollY), aaTab: tr.closest('section.tab')?.id }, '');
