@@ -658,8 +658,11 @@ export function initStrategies(loadScript, acct) {
     const sig = legSig();
     if (sig !== st.sig) {
       st.sig = sig; st.hist = []; st.limit = null; st.limitName = null;
+      st.limitSet = false;     // set once, at the first mid for these legs; after that only you change it
       if (st.mode === 'pos') { st.posx = null; st.mode = null; st.stockCost = null; editingBanner(); renderPositions(false); }
     }
+    if (!st.limitSet && st.limit === null && n.mid !== null) st.limit = n.mid;
+    if (st.limit !== null) st.limitSet = true;
     if (n.mid === null || n.nat === null || n.far === null) return;
     const now = Date.now(), last = st.hist[st.hist.length - 1];
     if (last && now - last.t < 1000) { Object.assign(last, n); return; }
@@ -1311,11 +1314,7 @@ export function initStrategies(loadScript, acct) {
   $('sReset').addEventListener('click', () => build(true));
   $('sOrder').addEventListener('click', placeOrder);
   $('sEditStop').addEventListener('click', stopEditing);
-  // editing the limit pins it: it stops following the mid as quotes update, and takes each keystroke
-  $('sLimit').addEventListener('focus', () => {
-    const n = nets();
-    if (st.limit === null && n.mid !== null && st.chain) { st.limit = n.mid; update(); }
-  });
+  // the limit takes each keystroke (quote updates never change it: see sample)
   $('sLimit').addEventListener('input', () => {
     const n = nets();
     const v = Number($('sLimit').value);
@@ -1325,7 +1324,7 @@ export function initStrategies(loadScript, acct) {
   });
   $('sLimit').addEventListener('change', setLimitFromInput);
   $('sLimit').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('sLimit').blur(); setLimitFromInput(); } });
-  $('sLimitMid').addEventListener('click', () => { st.limit = null; update(); });
+  $('sLimitMid').addEventListener('click', () => { const n = nets(); if (n.mid !== null) st.limit = n.mid; update(); });
   box.addEventListener('pointerdown', (e) => { if (e.target.closest('.js-plotly-plot')) dragging = true; });
   addEventListener('pointerup', () => { if (dragging) { dragging = false; } }, true);
   const redraw = () => { if (drawn) update(); };
