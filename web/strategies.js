@@ -112,6 +112,8 @@ export function initStrategies(loadScript, acct) {
   const st = {
     pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
     side: null, und: null, spot: null, chain: null, exp: null, quotes: {}, legs: [], qty: 1, showPos: false, loading: 0, view: null,
+    limit: null,      // your limit, per unit (debit positive); null = follow the mid
+    sig: '', hist: [], feed: undefined,   // live price samples of the current legs
   };
   st.side = st.pick.side;
   let plotly = null, drawn = false;
@@ -153,8 +155,8 @@ export function initStrategies(loadScript, acct) {
   async function loadQuotes(und, exp) {
     const url = `${acct.data}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
     let rows;
-    try { rows = await getAll(url, { expiration_date: exp, limit: 1000 }, 'snapshots'); }
-    catch (e) { rows = await getAll(url, { expiration_date: exp, limit: 1000, feed: 'indicative' }, 'snapshots'); }
+    try { rows = await getAll(url, { expiration_date: exp, limit: 1000 }, 'snapshots'); st.feed = undefined; }
+    catch (e) { rows = await getAll(url, { expiration_date: exp, limit: 1000, feed: 'indicative' }, 'snapshots'); st.feed = 'indicative'; }
     const q = {};
     for (const [sym, s] of rows) {
       const bid = +s?.latestQuote?.bp, ask = +s?.latestQuote?.ap;
@@ -162,6 +164,17 @@ export function initStrategies(loadScript, acct) {
         t: s?.latestQuote?.t || null };
     }
     return q;
+  }
+  // latest quotes for the given contracts, merged into st.quotes (same feed as the chain)
+  async function loadLatest(syms) {
+    const api = acct.api();
+    if (!api || !syms.length) return;
+    const r = await api.get(`${acct.data}/v1beta1/options/quotes/latest`, { symbols: syms.join(','), feed: st.feed });
+    for (const [sym, q] of Object.entries(r?.quotes || {})) {
+      const bid = +q?.bp, ask = +q?.ap;
+      const old = st.quotes[sym] || {};
+      st.quotes[sym] = { ...old, bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, t: q?.t || old.t || null };
+    }
   }
   async function loadSpot(und) {
     const p = await acct.api().latestPrices([und]);
@@ -314,16 +327,39 @@ export function initStrategies(loadScript, acct) {
   const midOf = (q) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : null);
   // net premium of the option legs per unit (per share; debit positive): at the mid, and at the natural
   // price (pay the ask, take the bid)
+  // (far: the other side of every leg, the best price the market shows)
   function nets(legs = st.legs) {
-    let mid = 0, nat = 0;
+    let mid = 0, nat = 0, far = 0;
     for (const l of legs) {
       if (l.t === 'S') continue;
       const q = legQuote(l);
-      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid;
+      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask;
       mid = mid === null || m === null ? null : mid + l.r * m;
       nat = nat === null || n == null ? null : nat + l.r * n;
+      far = far === null || f == null ? null : far + l.r * f;
     }
-    return { mid, nat };
+    return { mid, nat, far };
+  }
+  // the strategy's price as an order is written: per spread (or per contract for one leg), as a positive
+  // debit or credit
+  const optLegsOf = () => st.legs.filter((l) => l.t !== 'S');
+  function unitOf() {
+    const legs = optLegsOf();
+    return legs.length === 1 ? Math.abs(legs[0].r) : (legs.reduce((a, l) => gcd(a, Math.abs(l.r)), 0) || 1);
+  }
+  function dirOf(n) { const v = n.mid ?? n.nat; return v === null || v >= 0 ? 1 : -1; }   // 1 = debit, -1 = credit
+  const shown = (v, n) => (v === null ? null : dirOf(n) * v / unitOf());
+  const fromShown = (v, n) => dirOf(n) * v * unitOf();
+  const limitOf = (n) => (st.limit ?? n.mid);
+  const legSig = () => [st.und, st.exp, ...st.legs.map((l) => `${l.t}${l.r}@${l.strike}`)].join('|');
+  function sample(n) {
+    const sig = legSig();
+    if (sig !== st.sig) { st.sig = sig; st.hist = []; st.limit = null; }
+    if (n.mid === null || n.nat === null || n.far === null) return;
+    const now = Date.now(), last = st.hist[st.hist.length - 1];
+    if (last && now - last.t < 1000) { Object.assign(last, n); return; }
+    st.hist.push({ t: now, mid: n.mid, nat: n.nat, far: n.far });
+    while (st.hist.length > 720) st.hist.shift();   // an hour at one every 5 seconds
   }
 
   function renderLegs() {
@@ -333,7 +369,7 @@ export function initStrategies(loadScript, acct) {
       const q = legQuote(l);
       const what = l.t === 'S' ? `${Math.abs(l.r) * 100} shares` : `${Math.abs(l.r)} ${l.t === 'C' ? 'call' : 'put'}${Math.abs(l.r) > 1 ? 's' : ''}`;
       const tr = el('tr', {}, el('td', { class: l.r > 0 ? 'buy' : 'sell', text: l.r > 0 ? 'Buy' : 'Sell' }), el('td', { text: what }), el('td'),
-        el('td', { class: 'num', text: px(q.bid) }), el('td', { class: 'num', text: px(q.ask) }), el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' }));
+        el('td', { class: 'num', text: px(q.bid), 'data-v': q.bid ?? '' }), el('td', { class: 'num', text: px(q.ask), 'data-v': q.ask ?? '' }), el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' }));
       if (l.t === 'S') tr.children[2].textContent = '–';
       else {
         const sel = el('select', { 'aria-label': `Strike, leg ${i + 1}` });
@@ -349,6 +385,24 @@ export function initStrategies(loadScript, acct) {
       return tr;
     });
     $('sLegs').replaceChildren(...rows);
+  }
+  // new quotes for the same legs: change the numbers in place (leaves an open strike dropdown alone),
+  // green or red for a move up or down
+  function refreshLegCells() {
+    const rows = $('sLegs').children;
+    st.legs.forEach((l, i) => {
+      const tr = rows[i];
+      if (!tr || l.t === 'S') return;
+      const q = legQuote(l);
+      [[3, q.bid], [4, q.ask]].forEach(([c, v]) => {
+        const td = tr.children[c], was = Number(td.dataset.v);
+        td.textContent = px(v);
+        td.classList.toggle('up', v != null && Number.isFinite(was) && v > was);
+        td.classList.toggle('down', v != null && Number.isFinite(was) && v < was);
+        td.dataset.v = v ?? '';
+      });
+      tr.classList.toggle('noquote', q.bid == null || q.ask == null);
+    });
   }
 
   // the open position in this underlying, for the overlay: every leg at its intrinsic value, at its cost
@@ -373,9 +427,11 @@ export function initStrategies(loadScript, acct) {
 
   function update() {
     const n = nets();
-    const optLegs = st.legs.filter((l) => l.t !== 'S');
+    if (st.chain) sample(n);
+    const optLegs = optLegsOf();
     const missing = st.chain ? optLegs.filter((l) => { const q = legQuote(l); return q.bid == null || q.ask == null; }) : [];
-    const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat) };
+    const lim = limitOf(n);
+    const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat), lim: st.limit !== null && n.mid !== null && Math.abs(lim - n.mid) > 1e-9 ? tradeAt(lim) : null };
     st.view = { at };
     const sm = at.mid && analyze(at.mid.legs, at.mid.c), sn = at.nat && analyze(at.nat.legs, at.nat.c);
     const fmt = (v) => (v === null ? 'Unlimited' : usd(v, 0));
@@ -394,6 +450,12 @@ export function initStrategies(loadScript, acct) {
       if (cls) d.children[1].className = cls;
       return d;
     }));
+    const inp = $('sLimit');
+    const shownLim = st.chain && lim !== null ? shown(lim, n) : null;
+    if (document.activeElement !== inp) inp.value = shownLim === null ? '' : shownLim.toFixed(2);
+    inp.disabled = shownLim === null;
+    $('sLimitSide').textContent = shownLim === null ? '' : `${dirOf(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? ' (mid)' : ''}`;
+    $('sLimitMid').disabled = st.limit === null;
     $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
     $('sNote').textContent = !st.chain ? '' : missing.length
       ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: pick another strike to price and place this strategy.`
@@ -447,8 +509,9 @@ export function initStrategies(loadScript, acct) {
     if (ym) {
       data.push({ x: xs, y: ym.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false });
       data.push({ x: xs, y: ym.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false });
-      data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', line: { color: c.accent, width: 2.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
+      data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', line: { color: c.accent, width: at.lim ? 1.5 : 2.5, dash: at.lim ? 'dot' : 'solid' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
     }
+    if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: 'Filled at your limit', line: { color: c.accent, width: 2.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>your limit</extra>' });
     if (at.nat) data.push({ x: xs, y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), mode: 'lines', name: 'Filled at natural', line: { color: c.s2, width: 1.8, dash: 'dash' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>natural</extra>' });
     if (st.showPos) {
       const held = heldLegs();
@@ -477,7 +540,7 @@ export function initStrategies(loadScript, acct) {
       xaxis: { title: { text: `${st.und} price at expiration (${expLabel(st.exp)})`, standoff: 8 }, gridcolor: c.grid, linecolor: c.axis, tickprefix: '$', zeroline: false, range: [lo, hi], fixedrange: true },
       yaxis: { title: { text: `Profit / loss ($, quantity ${st.qty})` }, gridcolor: c.grid, linecolor: c.axis, tickformat: '$,.0f', zeroline: true, zerolinecolor: c.ink2, zerolinewidth: 1, fixedrange: true },
       legend: { orientation: 'h', x: 0, y: -0.16, yanchor: 'top' }, shapes,
-      annotations: st.spot ? [{ x: st.spot, y: 0, xref: 'x', yref: 'paper', text: `now ${usd(st.spot)}`, showarrow: false, yanchor: 'top', yshift: -2, font: { size: 11, color: c.ink2 } }] : [],
+      annotations: st.spot ? [{ x: st.spot, y: 0, xref: 'x', yref: 'paper', text: `now ${usd(st.spot)}`, showarrow: false, yanchor: 'bottom', xanchor: 'left', xshift: 3, yshift: 2, font: { size: 11, color: c.ink2 } }] : [],
     };
     await plotly.react(chart, data, layout, { displaylogo: false, responsive: true, edits: { shapePosition: true },
       modeBarButtonsToRemove: ['select2d', 'lasso2d', 'zoom2d', 'pan2d', 'zoomIn2d', 'zoomOut2d', 'autoScale2d', 'resetScale2d'] });
@@ -486,7 +549,103 @@ export function initStrategies(loadScript, acct) {
       chart.on('plotly_relayout', onDrag);
     }
     drawn = true;
+    drawQuotes(c);
   }
+
+  // ------------------------------------------------------------------ live price panel
+  let qchartHooked = false;
+  function liveStats(n) {
+    const h = st.hist;
+    if (!h.length) return 'waiting for quotes';
+    const last = h[h.length - 1];
+    const d = dirOf(n), u = unitOf();
+    const v = (x) => d * x / u;
+    const parts = [`spread ${usd(Math.abs(v(last.nat) - v(last.far)))} wide (natural to far side)`];
+    const win = h.filter((p) => last.t - p.t <= 60000);
+    if (h.length < 2 || last.t - h[0].t < 4000) parts.push('measuring how fast it moves…');
+    else {
+      const first = win[0], mids = win.map((p) => v(p.mid));
+      const span = Math.max(1, (last.t - first.t) / 1000);
+      const ch = v(last.mid) - v(first.mid);
+      parts.push(`mid ${ch >= 0 ? '+' : '−'}${usd(Math.abs(ch))} over the last ${Math.round(span)} s, range ${usd(Math.max(...mids) - Math.min(...mids))}`);
+      const ticks = win.slice(1).filter((p, i) => Math.abs(p.mid - win[i].mid) > 1e-9).length;
+      parts.push(`changed in ${ticks} of ${win.length - 1} updates`);
+    }
+    parts.push(`as of ${new Date(last.t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' })}`);
+    return parts.join(' · ');
+  }
+  async function drawQuotes(c = colors()) {
+    const n = nets();
+    const live = $('sLive');
+    if (!st.chain || n.mid === null || n.nat === null || n.far === null || !plotly) { live.hidden = true; return; }
+    live.hidden = false;
+    $('sLiveStat').textContent = liveStats(n);
+    if (dragging) return;     // don't redraw under the pointer
+    const d = dirOf(n), u = unitOf(), v = (x) => d * x / u;
+    const h = st.hist.length ? st.hist : [{ t: Date.now(), ...n }];
+    const xs = h.map((p) => new Date(p.t));
+    const lim = v(limitOf(n));
+    const ys = h.flatMap((p) => [v(p.nat), v(p.far)]).concat(lim);
+    let lo = Math.min(...ys), hi = Math.max(...ys);
+    const pad = Math.max((hi - lo) * 0.15, 0.02);
+    lo = Math.max(0, lo - pad); hi += pad;
+    const word = d > 0 ? 'debit' : 'credit';
+    const step = { shape: 'hv', width: 1.5 };
+    const data = [
+      { x: xs, y: h.map((p) => v(p.nat)), mode: 'lines', name: `Natural (fills now)`, line: { ...step, color: c.s2, dash: 'dash' }, hovertemplate: '%{y:$.2f}<extra>natural</extra>' },
+      { x: xs, y: h.map((p) => v(p.mid)), mode: 'lines', name: 'Mid', line: { ...step, color: c.accent, width: 2.5 }, hovertemplate: '%{y:$.2f}<extra>mid</extra>' },
+      { x: xs, y: h.map((p) => v(p.far)), mode: 'lines', name: 'Far side', line: { ...step, color: c.muted, dash: 'dot' }, hovertemplate: '%{y:$.2f}<extra>far side</extra>' },
+    ];
+    const layout = {
+      paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
+      margin: { l: 70, r: 20, t: 10, b: 60 }, height: 220, dragmode: false, hovermode: 'x unified',
+      hoverlabel: { bgcolor: c.surface, bordercolor: c.axis, font: { color: c.ink } },
+      xaxis: { type: 'date', gridcolor: c.grid, linecolor: c.axis, fixedrange: true, tickformat: '%H:%M:%S' },
+      yaxis: { title: { text: `${word} per ${optLegsOf().length === 1 ? 'contract' : 'spread'}` }, gridcolor: c.grid, linecolor: c.axis, tickformat: '$.2f', range: [lo, hi], fixedrange: true, zeroline: false },
+      legend: { orientation: 'h', x: 0, y: -0.25, yanchor: 'top' },
+      shapes: [{ type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: lim, y1: lim, editable: true, line: { color: rgba(c.ink, 0.75), width: 4 },
+        label: { text: `your limit ${usd(lim)} ${word} (drag)`, textposition: 'start', yanchor: 'bottom', font: { size: 11, color: c.ink } } }],
+    };
+    const q = $('sQChart');
+    await plotly.react(q, data, layout, { displaylogo: false, responsive: true, edits: { shapePosition: true }, displayModeBar: false });
+    if (!qchartHooked) { qchartHooked = true; q.on('plotly_relayout', onLimitDrag); }
+  }
+  // the limit line was dragged: the new limit, to the cent, per spread
+  function onLimitDrag(ev) {
+    const y = ev?.['shapes[0].y0'] ?? ev?.['shapes[0].y1'];
+    if (y === undefined) return;
+    const n = nets();
+    if (n.mid === null) return;
+    const v = Math.max(0, Math.round(+y * 100) / 100);
+    st.limit = fromShown(v, n);
+    update();
+  }
+  function setLimitFromInput() {
+    const n = nets();
+    const v = Number($('sLimit').value);
+    if (n.mid === null || $('sLimit').value === '' || !(v >= 0)) { update(); return; }
+    st.limit = fromShown(Math.round(v * 100) / 100, n);
+    update();
+  }
+
+  // live quotes for the chosen legs, every 5 seconds while the explorer is on screen
+  let dragging = false, polling = false;
+  async function poll() {
+    if (polling || dragging || !st.chain || document.hidden || box.offsetParent === null || !acct.api()) return;
+    const syms = optLegsOf().map((l) => symOf(l.t, l.strike)).filter(Boolean);
+    if (!syms.length) return;
+    polling = true;
+    const sig = legSig();
+    try {
+      await loadLatest(syms);
+      if (sig !== legSig() || dragging) return;
+      refreshLegCells();
+      update();
+    } catch (e) {
+      $('sLiveStat').textContent = `Live quotes failed: ${e.message || e}`;
+    } finally { polling = false; }
+  }
+  setInterval(poll, 5000);
   // a strike handle was dragged: snap that leg to the nearest listed strike
   function onDrag(ev) {
     let changed = false;
@@ -524,7 +683,7 @@ export function initStrategies(loadScript, acct) {
     acct.place(order, {
       label: `${st.und} ${nameOf(st.pick, st.side)} · ${expLabel(st.exp)} · ${legs.map((l) => `${l.r > 0 ? 'buy' : 'sell'} ${Math.abs(l.r) / g > 1 ? Math.abs(l.r) / g + '× ' : ''}${l.strike}${l.t}`).join(', ')}`,
       mid: single ? Math.abs(mid) : mid, natural: single ? Math.abs(nat) : nat,
-      prefill: Math.round((single ? Math.abs(mid) : mid) * 100) / 100,
+      prefill: Math.round((single ? Math.abs(per(limitOf(n))) : per(limitOf(n))) * 100) / 100,
       maxloss: pay.maxL,
     });
   }
@@ -544,6 +703,11 @@ export function initStrategies(loadScript, acct) {
   $('sShowPos').addEventListener('change', () => { st.showPos = $('sShowPos').checked; update(); });
   $('sReset').addEventListener('click', () => build(true));
   $('sOrder').addEventListener('click', placeOrder);
+  $('sLimit').addEventListener('change', setLimitFromInput);
+  $('sLimit').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('sLimit').blur(); setLimitFromInput(); } });
+  $('sLimitMid').addEventListener('click', () => { st.limit = null; update(); });
+  box.addEventListener('pointerdown', (e) => { if (e.target.closest('.js-plotly-plot')) dragging = true; });
+  addEventListener('pointerup', () => { if (dragging) { dragging = false; } }, true);
   const redraw = () => { if (drawn) update(); };
   new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);

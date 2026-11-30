@@ -29,13 +29,21 @@ butterflies, iron condors/butterflies, reverse condors, double verticals, ratio 
 
 ## Options strategy explorer
 
-In the web app, the report has a **Strategy explorer** tab: a chooser of common strategies (long/short
-calls and puts, verticals, covered call, protective put, collar, straddles, strangles, iron condor and
-butterfly, call butterfly, ratio spread, risk reversal) with a full-width P/L-at-expiration chart: profit
-and loss zones, breakevens, max profit/loss, reward/risk, and a dotted estimate of today's value. Strikes
-come from the underlying price and a strike spacing, premiums from Black-Scholes at the IV and days to
-expiry you enter; any strike or premium can be typed over. It calls no API, and it isn't part of the
-downloaded report files.
+The full report has a **Strategy explorer** tab that builds option strategies on the real chain in your
+account and places them. Pick a symbol (the names you hold are one click away, or type any ticker) and a
+strategy (single calls and puts, verticals, straddles, strangles, iron condor and butterfly, call and put
+butterflies, ratio spreads, risk reversal, and the share-based covered call, protective put and collar),
+and choose **Buy** or **Sell** for the whole strategy. Expirations and strikes are dropdowns of the
+contracts Alpaca lists as tradable, priced from Alpaca's live option quotes; the strike handles on the
+P/L-at-expiration chart can be dragged and snap to listed strikes. Max profit and loss, breakevens and
+reward/risk are shown both at the mid and at the natural price (pay the ask, take the bid). A checkbox adds
+your open position in that name to the chart, kept separate from the new trade.
+
+Under the chart, the live price panel downloads the chosen contracts' quotes every 5 seconds while the tab
+is open and plots the strategy's natural, mid and far-side price over time, with the bid/ask spread and how
+much the mid has moved in the last minute. Your limit price follows the mid until you type one or drag the
+limit line; **Place order…** opens the same review-and-confirm popup as the order editor, with that limit
+filled in, and sends one multi-leg order for the option legs (shares are not part of the order).
 
 ## Using it
 

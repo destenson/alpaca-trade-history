@@ -49,13 +49,20 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         <h3 id="sName"></h3>
         <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">IV</th></tr></thead><tbody id="sLegs"></tbody></table>
         <div id="sStats" class="sstats"></div>
-        <div class="sorder"><button type="button" id="sOrder" class="primary" disabled>Place order…</button><span id="sNote" class="muted"></span></div>
+        <div class="sorder">
+          <label class="slimit" title="Your limit price for the whole strategy, per spread. Follows the mid until you change it">Your limit<span class="sinline"><input id="sLimit" type="number" step="0.01" min="0" inputmode="decimal" autocomplete="off"><span id="sLimitSide" class="muted"></span></span></label>
+          <button type="button" id="sLimitMid" title="Set the limit back to the mid, and follow it">Mid</button>
+          <button type="button" id="sOrder" class="primary" disabled>Place order…</button>
+          <span id="sNote" class="muted"></span>
+        </div>
       </div>
-      <div class="schartbox"><div id="sChart" class="schart"></div><p id="sChartMsg" class="muted schartmsg" hidden></p></div>
+      <div class="schartbox"><div id="sChart" class="schart"></div><p id="sChartMsg" class="muted schartmsg" hidden></p>
+        <div id="sLive" class="slive" hidden><div class="sliveh"><b>Live price of this strategy</b> <span id="sLiveStat" class="muted"></span></div><div id="sQChart" class="sqchart"></div></div></div>
     </div>
     <p class="fine">P/L at expiration: every option at its intrinsic value, fees and early assignment left out. Mid = halfway between
       bid and ask; natural = buying at the ask and selling at the bid. Drag a strike handle on the chart to move that leg to another
-      listed strike. Not investment advice.</p>
+      listed strike. The live price panel downloads these contracts' quotes every 5 seconds while this tab is open; drag its limit line to
+      set your limit price. Not investment advice.</p>
   </div>
 
   <section class="card" id="login">

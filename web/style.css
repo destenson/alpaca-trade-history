@@ -180,5 +180,16 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .schartbox { min-width: 0; }
 #strat .schart { min-height: 480px; min-width: 0; }
 #strat .schartmsg { padding: 40px 0; text-align: center; }
+#strat .sorder { align-items: flex-end; }
+#strat .slimit { flex: 0 0 auto; }
+#strat .slimit input { width: 100px; text-transform: none; }
+#strat .slimit .sinline { align-items: center; }
+#strat .sorder > button:not(.primary) { padding: 8px 12px; }
+#strat .sorder #sNote { flex: 1 1 100%; }
+#strat .slive { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 10px; }
+#strat .sliveh { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+#strat .sqchart { min-height: 220px; min-width: 0; }
+#strat .slegs td.up { color: var(--ok); }
+#strat .slegs td.down { color: var(--err); }
 @media (max-width: 900px) { #strat .sbody { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) { #strat { padding: 14px; } }
