@@ -654,6 +654,23 @@ impl<'a> Report<'a> {
                 }
             }
         }
+        // the same legs filled at the quoted mid and at the natural instead of your limit, like the Strategy
+        // explorer's "Filled at mid" / "Filled at natural" (a fill at a different price shifts the curve)
+        for (name, get, line) in [
+            ("Filled at mid", (|o: &PendingOrder| o.mid_now) as fn(&PendingOrder) -> Option<f64>, json!({"color": S[0], "width": 1.5, "dash": "dot"})),
+            ("Filled at natural", (|o: &PendingOrder| o.natural) as fn(&PendingOrder) -> Option<f64>, json!({"color": "var:series-2", "width": 1.8, "dash": "dash"})),
+        ] {
+            let shift: Option<f64> = os.iter().map(|&i| {
+                let o = &opening[i];
+                match (o.net, get(o)) {
+                    (Some(n), Some(p)) if !o.net_is_estimate => Some((n - p) * o.units * o.mult()),
+                    _ => None,
+                }
+            }).sum();
+            let Some(d) = shift else { continue };
+            data.push(json!({"type": "scatter", "mode": "lines", "name": name, "x": super::jraw(&cur.x),
+                "y": cur.expiry.iter().map(|v| jr(v + d, 2)).collect::<Vec<_>>(), "line": line}));
+        }
         let shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
                             {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
         let mu = market.underlyings.get(und);
