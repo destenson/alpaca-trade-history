@@ -25,6 +25,15 @@ puts, bull/bear call and put verticals, calendars, diagonals, straddles, strangl
 butterflies, iron condors/butterflies, reverse condors, double verticals, ratio spreads, and a
 "custom N-leg" fallback.
 
+## Options strategy explorer
+
+The **Strategy explorer** button at the top of the web app opens a chooser of common strategies (long/short
+calls and puts, verticals, covered call, protective put, collar, straddles, strangles, iron condor and
+butterfly, call butterfly, ratio spread, risk reversal) with a full-width P/L-at-expiration chart: profit
+and loss zones, breakevens, max profit/loss, reward/risk, and a dotted estimate of today's value. Strikes
+come from the underlying price and a strike spacing, premiums from Black-Scholes at the IV and days to
+expiry you enter; any strike or premium can be typed over. It needs no account and calls no API.
+
 ## Using it
 
 Open the [web app](https://destenson.github.io/alpaca-trade-history/), paste an Alpaca API key and secret
