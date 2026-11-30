@@ -997,7 +997,12 @@ function styleEl(id) {
   if (!el) { el = document.createElement('style'); el.id = id; document.head.append(el); }
   return el;
 }
-const strategies = initStrategies(loadScript);
+const strategies = initStrategies(loadScript, {
+  api: () => (lastCreds ? new Alpaca(lastCreds) : null),
+  data: DATA,
+  positions: () => lastPositions,
+  place: (order, ref) => openOrderDialog({ id: 'strat', order, ref }, true),
+});
 let renderSeq = 0;
 async function render(html) {
   const seq = ++renderSeq;
@@ -1018,7 +1023,7 @@ async function render(html) {
   if (styleEl('report-css').textContent !== css) styleEl('report-css').textContent = css;
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
-  strategies.mount(box);                            // the strategy explorer tab (app only)
+  if (currentView === 'full') strategies.mount(box);   // the strategy explorer tab (app only, uses the account)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;
   document.head.append(s);
@@ -1150,6 +1155,29 @@ function closingOrderFrom(n) {
   return legs.length > 1 ? { ...base, order_class: 'mleg', legs }
     : { ...base, order_class: 'simple', symbol: legs[0].symbol, side: legs[0].side, position_intent: legs[0].position_intent, qty: String(qty * +legs[0].ratio_qty) };
 }
+// A new opening order from the strategy explorer: 1-4 option legs, each a listed contract it picked from
+// Alpaca's contract list, opened (buy_to_open / sell_to_open) at a ratio; the quantity is fixed.
+function openingOrderFrom(n) {
+  if (!n || typeof n !== 'object') return null;
+  const qty = Number(n.qty);
+  if (!Number.isInteger(qty) || qty < 1 || qty > 10000) return null;
+  const leg = (l) => l && OCC.test(l.symbol || '') && (l.side === 'buy' || l.side === 'sell') &&
+    l.position_intent === (l.side === 'buy' ? 'buy_to_open' : 'sell_to_open');
+  const base = { id: null, synthetic: true, opening: true, type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty) };
+  if (n.order_class === 'simple') {
+    if (!leg(n)) return null;
+    return { ...base, order_class: 'simple', symbol: n.symbol, side: n.side, position_intent: n.position_intent };
+  }
+  if (n.order_class !== 'mleg' || !Array.isArray(n.legs) || n.legs.length < 2 || n.legs.length > 4) return null;
+  const legs = [];
+  for (const l of n.legs) {
+    const r = Number(l?.ratio_qty);
+    if (!leg(l) || !Number.isInteger(r) || r < 1 || r > 100) return null;
+    legs.push({ symbol: l.symbol, side: l.side, position_intent: l.position_intent, ratio_qty: String(r) });
+  }
+  if (new Set(legs.map((l) => l.symbol)).size !== legs.length) return null;
+  return { ...base, order_class: 'mleg', legs };
+}
 // A new limit buy of a stock (from the reinvestment plan); the quantity stays editable in the popup.
 function buyOrderFrom(d) {
   const b = d.ref?.buy;
@@ -1165,6 +1193,9 @@ function openOrderDialog(d, place = false) {
   let o;
   if (/^buy:[A-Z][A-Z0-9.]{0,9}$/.test(d.id)) {
     o = buyOrderFrom(d);
+    place = true;
+  } else if (d.id === 'strat') {
+    o = openingOrderFrom(d.order);
     place = true;
   } else if (/^new:\d{1,9}$/.test(d.id)) {
     o = closingOrderFrom(d.ref?.new);
@@ -1194,7 +1225,8 @@ function openOrderDialog(d, place = false) {
   const isOpt = (o.legs?.length ? o.legs : [o]).every((l) => OCC.test(l.symbol || ''));
   ordCur = { id: o.id, mleg, qty, lim, und, order: o, recreate: !place && o.status === 'accepted', place, maxloss: num(ref.maxloss), mult: isOpt ? 100 : 1 };
   const label = typeof ref.label === 'string' ? ref.label.slice(0, 160) : `${und} · ${legText(o)}`;
-  if (o.synthetic && !o.buyNew) ordCur.closing = true;
+  if (o.synthetic && !o.buyNew && !o.opening) ordCur.closing = true;
+  ordCur.opening = !!o.opening;
   ordCur.buyNew = !!o.buyNew;
   $('ordTif').value = o.time_in_force === 'day' ? 'day' : 'gtc';
   // shares are editable for a new buy and for an existing stock order (a plan click can prefill N)
@@ -1291,7 +1323,7 @@ function setOrdMode() {
   $('ordGo').disabled = false;
   $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate ? 'Review cancel & re-place' : 'Review change';
   $('ordMode').hidden = !ordCur?.recreate;
-  $('ordTitle').textContent = ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
+  $('ordTitle').textContent = ordCur?.opening ? 'Place new order' : ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
 }
 // the same order (legs, quantity, sides, time in force) at a new limit
 function orderBody(o, nl, tif) {
@@ -1469,6 +1501,8 @@ $('ordGo').addEventListener('click', async () => {
       ? `Place a new ${T} OCO closing order for ${c.qty} sh: take-profit ${money2(nl)}${slTxt}.` + tifNote
       : c.isOco && !c.recreate
       ? `Change the OCO: take-profit ${dc(c.lim, false)} → ${money2(nl)}` + (c.slChanged ? `; stop-loss → ${money2(c.sl.stop)}${c.sl.limit ? ` (limit ${money2(c.sl.limit)})` : ''}` : '') + tifChg + '.'
+      : c.opening
+      ? `Place a new ${T} order to open: ${legText(c.order)}, quantity ${c.qty}, at ${dc(nl, c.mleg)}${c.mleg ? ' per spread' : ` per contract (${c.order.side})`} (${units}: ${sideTot} if it fills, before fees).` + tifNote
       : c.closing
       ? `Place a new ${T} closing order for these legs at ${dc(nl, c.mleg)} (${units}: ${sideTot} if it fills, before fees).` + tifNote
       : c.place
@@ -1486,7 +1520,7 @@ $('ordGo').addEventListener('click', async () => {
   if (c.place) {
     try {
       const res = await api.placeOrder(c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif));
-      await afterOrderChange(`· ${c.und} ${c.buyNew ? `limit buy of ${c.qty} placed` : c.closing ? (c.sl ? 'OCO closing order placed' : 'closing order placed') : 'order placed again'} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
+      await afterOrderChange(`· ${c.und} ${c.buyNew ? `limit buy of ${c.qty} placed` : c.opening ? 'new order placed' : c.closing ? (c.sl ? 'OCO closing order placed' : 'closing order placed') : 'order placed again'} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
     } catch (e) {
       showOrdErr(`Alpaca rejected the order (${e.message}). Nothing was placed.`);
       $('ordGo').disabled = false; $('ordGo').textContent = 'Confirm: place order';

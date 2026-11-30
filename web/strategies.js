@@ -1,60 +1,35 @@
-// Strategy explorer, a tab of the report in the web app: pick a common options strategy and see its P/L
-// at expiration. Strikes come from the underlying price and a spacing, premiums from Black-Scholes at the
-// IV and days to expiry given (each strike and premium can be typed over). Nothing here talks to Alpaca.
+// Strategy explorer: a tab of the report in the web app. Pick a strategy on a real underlying: only listed
+// expirations and strikes (Alpaca's contract list), priced at the live bid/ask of each contract (Alpaca's
+// option chain). Buy or sell the whole strategy, see its P/L at expiration at the mid and at the natural
+// price, drag the strike handles on the chart, optionally overlay the open position in that name, and place
+// it as an order through the app's review-and-confirm popup. Nothing is sent without that confirmation.
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
 const PLOTLY_SRI = 'sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7';
 const PICK_KEY = 'alpaca-analyzer.strategies.pick';
+const OCC = /^([A-Z0-9.]{1,6}?)(\d{6})([CP])(\d{8})$/;
 
-// legs: k = strike offset in spacings from the at-the-money strike; q = contracts (or 100-share lots
-// for 'S'), negative = sold. Stock legs have no strike.
+// Legs in the "Buy" orientation: k = strike offset in widths from the at-the-money strike, q = ratio
+// (negative = sold). "Sell" flips every leg. Stock legs ('S') are 100 shares per unit.
 const C = (k, q = 1) => ({ t: 'C', k, q }), P = (k, q = 1) => ({ t: 'P', k, q }), S = (q = 1) => ({ t: 'S', k: 0, q });
 export const STRATEGIES = [
-  { id: 'long-call', name: 'Long call', group: 'Bullish', legs: [C(0)],
-    about: 'Buy a call. Profit grows without limit above the strike plus the premium; the most you can lose is the premium.' },
-  { id: 'bull-call', name: 'Bull call spread', group: 'Bullish', legs: [C(0), C(1, -1)],
-    about: 'Buy a call, sell a higher-strike call. A cheaper bullish bet with capped profit and capped loss (a debit).' },
-  { id: 'bull-put', name: 'Bull put spread', group: 'Bullish', legs: [P(0, -1), P(-1)],
-    about: 'Sell a put, buy a lower-strike put. Collects a credit that you keep if the stock stays above the short strike.' },
-  { id: 'short-put', name: 'Cash-secured put', group: 'Bullish', legs: [P(-1, -1)],
-    about: 'Sell a put below the market. Keep the premium if the stock stays above the strike; otherwise you buy shares at the strike.' },
-  { id: 'risk-reversal', name: 'Risk reversal', group: 'Bullish', legs: [P(-1, -1), C(1)],
-    about: 'Sell an out-of-the-money put to pay for an out-of-the-money call. Behaves like stock outside the two strikes.' },
-
-  { id: 'long-put', name: 'Long put', group: 'Bearish', legs: [P(0)],
-    about: 'Buy a put. Profit grows as the stock falls below the strike minus the premium; the most you can lose is the premium.' },
-  { id: 'bear-put', name: 'Bear put spread', group: 'Bearish', legs: [P(0), P(-1, -1)],
-    about: 'Buy a put, sell a lower-strike put. A cheaper bearish bet with capped profit and capped loss (a debit).' },
-  { id: 'bear-call', name: 'Bear call spread', group: 'Bearish', legs: [C(0, -1), C(1)],
-    about: 'Sell a call, buy a higher-strike call. Collects a credit that you keep if the stock stays below the short strike.' },
-  { id: 'short-call', name: 'Naked call', group: 'Bearish', legs: [C(1, -1)],
-    about: 'Sell a call without owning shares. Keep the premium if the stock stays below the strike; the risk above it is unlimited.' },
-
-  { id: 'iron-condor', name: 'Iron condor', group: 'Neutral', legs: [P(-2), P(-1, -1), C(1, -1), C(2)],
-    about: 'A bull put spread plus a bear call spread. Collects a credit that you keep if the stock ends between the short strikes.' },
-  { id: 'iron-fly', name: 'Iron butterfly', group: 'Neutral', legs: [P(-1), P(0, -1), C(0, -1), C(1)],
-    about: 'Sell an at-the-money straddle and buy wings to cap the risk. The most profit is right at the middle strike.' },
-  { id: 'call-fly', name: 'Long call butterfly', group: 'Neutral', legs: [C(-1), C(0, -2), C(1)],
-    about: 'Buy one low and one high call, sell two in the middle. A small debit that pays most if the stock ends at the middle strike.' },
-  { id: 'short-straddle', name: 'Short straddle', group: 'Neutral', legs: [C(0, -1), P(0, -1)],
-    about: 'Sell a call and a put at the same strike. Most profit if the stock ends at the strike; unlimited risk on a big move.' },
-  { id: 'short-strangle', name: 'Short strangle', group: 'Neutral', legs: [P(-1, -1), C(1, -1)],
-    about: 'Sell an out-of-the-money put and call. Keep the credit if the stock stays between the strikes; unlimited risk outside.' },
-
-  { id: 'long-straddle', name: 'Long straddle', group: 'Big move', legs: [C(0), P(0)],
-    about: 'Buy a call and a put at the same strike. Profits from a large move either way; loses the premium if the stock sits still.' },
-  { id: 'long-strangle', name: 'Long strangle', group: 'Big move', legs: [P(-1), C(1)],
-    about: 'Buy an out-of-the-money put and call. Cheaper than a straddle, but the stock has to move further to profit.' },
-  { id: 'call-ratio', name: 'Call ratio spread (1×2)', group: 'Big move', legs: [C(0), C(1, -2)],
-    about: 'Buy one call, sell two higher calls. Little or no cost; profits on a modest rise, unlimited risk on a large one.' },
-
-  { id: 'covered-call', name: 'Covered call', group: 'With shares', legs: [S(), C(1, -1)],
-    about: 'Own 100 shares and sell a call against them. The premium is extra income; gains above the strike are given up.' },
-  { id: 'protective-put', name: 'Protective put', group: 'With shares', legs: [S(), P(-1)],
-    about: 'Own 100 shares and buy a put as insurance. Losses stop below the strike; the premium is the cost.' },
-  { id: 'collar', name: 'Collar', group: 'With shares', legs: [S(), P(-1), C(1, -1)],
-    about: 'Own 100 shares, buy a put and sell a call to pay for it. Both the loss and the gain are capped.' },
+  { id: 'call', group: 'Single', names: ['Long call', 'Short call'], side: 'buy', legs: [C(0)] },
+  { id: 'put', group: 'Single', names: ['Long put', 'Short put'], side: 'buy', legs: [P(0)] },
+  { id: 'call-vert', group: 'Verticals', names: ['Bull call spread', 'Bear call spread'], side: 'buy', legs: [C(0), C(1, -1)] },
+  { id: 'put-vert', group: 'Verticals', names: ['Bear put spread', 'Bull put spread'], side: 'buy', legs: [P(0), P(-1, -1)] },
+  { id: 'straddle', group: 'Volatility', names: ['Long straddle', 'Short straddle'], side: 'buy', legs: [C(0), P(0)] },
+  { id: 'strangle', group: 'Volatility', names: ['Long strangle', 'Short strangle'], side: 'buy', legs: [P(-1), C(1)] },
+  { id: 'iron-condor', group: 'Wings', names: ['Reverse iron condor', 'Iron condor'], side: 'sell', legs: [P(-2, -1), P(-1), C(1), C(2, -1)] },
+  { id: 'iron-fly', group: 'Wings', names: ['Reverse iron butterfly', 'Iron butterfly'], side: 'sell', legs: [P(-1, -1), P(0), C(0), C(1, -1)] },
+  { id: 'call-fly', group: 'Wings', names: ['Long call butterfly', 'Short call butterfly'], side: 'buy', legs: [C(-1), C(0, -2), C(1)] },
+  { id: 'put-fly', group: 'Wings', names: ['Long put butterfly', 'Short put butterfly'], side: 'buy', legs: [P(1), P(0, -2), P(-1)] },
+  { id: 'call-ratio', group: 'Ratios', names: ['Call ratio spread (1×2)', 'Call backspread (1×2)'], side: 'buy', legs: [C(0), C(1, -2)] },
+  { id: 'put-ratio', group: 'Ratios', names: ['Put ratio spread (1×2)', 'Put backspread (1×2)'], side: 'buy', legs: [P(0), P(-1, -2)] },
+  { id: 'risk-reversal', group: 'Ratios', names: ['Risk reversal (bullish)', 'Risk reversal (bearish)'], side: 'buy', legs: [P(-1, -1), C(1)] },
+  { id: 'covered-call', group: 'With shares', names: ['Covered call', 'Short stock + long call'], side: 'buy', legs: [S(), C(1, -1)] },
+  { id: 'protective-put', group: 'With shares', names: ['Protective put', 'Short stock + short put'], side: 'buy', legs: [S(), P(-1)] },
+  { id: 'collar', group: 'With shares', names: ['Collar', 'Short stock + reverse collar'], side: 'buy', legs: [S(), P(-1), C(1, -1)] },
 ];
 
 // ------------------------------------------------------------------------------- pricing
@@ -66,45 +41,31 @@ function erf(x) {      // Abramowitz-Stegun 7.1.26, |error| < 1.5e-7
 }
 const ncdf = (x) => 0.5 * (1 + erf(x / Math.SQRT2));
 export function bs(s, k, t, sigma, right, r) {
-  if (t <= 0 || sigma <= 0) return right === 'C' ? Math.max(s - k, 0) : Math.max(k - s, 0);
+  if (t <= 0 || !(sigma > 0)) return right === 'C' ? Math.max(s - k, 0) : Math.max(k - s, 0);
   const v = sigma * Math.sqrt(t);
   const d1 = (Math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / v, d2 = d1 - v;
   return right === 'C' ? s * ncdf(d1) - k * Math.exp(-r * t) * ncdf(d2) : k * Math.exp(-r * t) * ncdf(-d2) - s * ncdf(-d1);
 }
-// strike grid like listed options: finer for cheap stocks
-const strikeStep = (s) => (s < 25 ? 0.5 : s < 200 ? 1 : s < 500 ? 5 : 10);
-const roundTo = (x, step) => Math.round(x / step) * step;
-const autoSpacing = (s) => Math.max(strikeStep(s), roundTo(s * 0.05, strikeStep(s)));
+const intrinsic = (t, k, x) => (t === 'C' ? Math.max(x - k, 0) : Math.max(k - x, 0));
+const gcd = (a, b) => (b ? gcd(b, a % b) : Math.abs(a));
 
-// P/L at expiration (dollars) of the position at underlying price x
-function pnlAt(legs, x) {
-  let v = 0;
-  for (const l of legs) {
-    const n = l.q * 100;
-    if (l.t === 'S') v += n * (x - l.cost);
-    else v += n * ((l.t === 'C' ? Math.max(x - l.strike, 0) : Math.max(l.strike - x, 0)) - l.prem);
-  }
-  return v;
-}
-// estimated P/L today (Black-Scholes at the same IV), for the dashed curve
-function pnlNow(legs, x, t, iv, r) {
-  let v = 0;
-  for (const l of legs) {
-    const n = l.q * 100;
-    v += l.t === 'S' ? n * (x - l.cost) : n * (bs(x, l.strike, t, iv, l.t, r) - l.prem);
-  }
+/** P/L at expiration (dollars) of `legs` ({t, q, strike, cost}: q signed contracts or 100-share lots, cost
+ *  per share paid) at underlying price x, plus a constant `c`. */
+export function pnlAt(legs, x, c = 0) {
+  let v = c;
+  for (const l of legs) v += l.q * 100 * ((l.t === 'S' ? x : intrinsic(l.t, l.strike, x)) - l.cost);
   return v;
 }
 
-/** Max profit / loss (null = unlimited), breakevens and net premium of a position at expiration. The
- *  payoff is piecewise linear between strikes, so its extremes and zero crossings sit on the knots. */
-export function analyze(legs) {
+/** Max profit / loss (null = unlimited) and breakevens at expiration of `legs` plus a constant `c`. The payoff
+ *  is piecewise linear between strikes, so its extremes and zero crossings sit on the knots. */
+export function analyze(legs, c = 0) {
   const ks = [...new Set(legs.filter((l) => l.t !== 'S').map((l) => l.strike))].sort((a, b) => a - b);
-  const knots = [0, ...ks.filter((k) => k > 0)];
-  const top = (ks.length ? ks[ks.length - 1] : legs.find((l) => l.t === 'S')?.cost || 100) * 2 + 1;
-  knots.push(top);
-  const vals = knots.map((x) => pnlAt(legs, x));
-  const slopeHi = pnlAt(legs, top + 1) - vals[vals.length - 1];
+  const ref = ks.length ? ks[ks.length - 1] : (legs.find((l) => l.t === 'S')?.cost || 100);
+  const top = ref * 2 + 1;
+  const knots = [0, ...ks.filter((k) => k > 0), top];
+  const vals = knots.map((x) => pnlAt(legs, x, c));
+  const slopeHi = pnlAt(legs, top + 1, c) - vals[vals.length - 1];
   const eps = 1e-6;
   let maxP = Math.max(...vals), maxL = Math.min(...vals);
   if (slopeHi > eps) maxP = null;
@@ -112,186 +73,477 @@ export function analyze(legs) {
   const be = [];
   for (let i = 0; i + 1 < knots.length; i++) {
     const [a, b, va, vb] = [knots[i], knots[i + 1], vals[i], vals[i + 1]];
-    if (Math.abs(va) < eps && i > 0 && !be.includes(a)) { if (Math.sign(vals[i - 1]) !== Math.sign(vb)) be.push(a); continue; }
+    if (Math.abs(va) < eps && i > 0) { if (Math.sign(vals[i - 1]) !== Math.sign(vb) && !be.includes(a)) be.push(a); continue; }
     if ((va < -eps && vb > eps) || (va > eps && vb < -eps)) be.push(a + (b - a) * (-va) / (vb - va));
   }
   const last = vals[vals.length - 1];
-  if (Math.abs(slopeHi) > eps && Math.sign(last) !== Math.sign(slopeHi) && Math.abs(last) > eps) be.push(top - last / slopeHi);
-  const net = legs.reduce((s, l) => s + l.q * 100 * (l.t === 'S' ? l.cost : l.prem), 0);   // >0 paid, <0 received
-  return { maxP, maxL, be: be.sort((a, b) => a - b), net, ks };
+  if (Math.abs(slopeHi) > eps && Math.abs(last) > eps && Math.sign(last) !== Math.sign(slopeHi)) be.push(top - last / slopeHi);
+  return { maxP, maxL, be: be.sort((a, b) => a - b), ks };
 }
 
 // ----------------------------------------------------------------------------------- UI
 const $ = (id) => document.getElementById(id);
 const usd = (v, d = 2) => (v < 0 ? '−$' : '$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const px = (v) => (v == null ? '–' : v.toFixed(2));
+const dcTxt = (v) => (v == null ? '–' : `${usd(Math.abs(v))} ${v > 0.0049 ? 'debit' : v < -0.0049 ? 'credit' : 'even'}`);
 const store = { get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* storage unavailable */ } } };
+const todayISO = () => new Date().toISOString().slice(0, 10);
+const addDays = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const dteOf = (exp) => Math.max(0, Math.round((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5));
+const expLabel = (exp) => {
+  const d = new Date(exp + 'T12:00:00Z');
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: d.getUTCFullYear() !== new Date().getUTCFullYear() ? 'numeric' : undefined, timeZone: 'UTC' }) + ` (${dteOf(exp)} d)`;
+};
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) { if (k === 'class') e.className = v; else if (k === 'text') e.textContent = v; else e.setAttribute(k, v); }
+  e.append(...kids);
+  return e;
+};
 
-export function initStrategies(loadScript) {
+/**
+ * acct: { api() -> Alpaca | null, data: market-data base URL, positions() -> Alpaca positions,
+ *         place(order, ref) -> opens the order popup for a new opening order }
+ */
+export function initStrategies(loadScript, acct) {
   const box = $('strat');
   if (!box) return { mount() {}, shown() {} };
-  const st = { pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
-    legs: [] };
+  const st = {
+    pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
+    side: null, und: null, spot: null, chain: null, exp: null, quotes: {}, legs: [], qty: 1, showPos: false, loading: 0, view: null,
+  };
+  st.side = st.pick.side;
   let plotly = null, drawn = false;
 
-  // chooser chips, grouped by outlook
+  // ------------------------------------------------------------------ Alpaca data
+  async function getAll(url, params, key) {
+    const api = acct.api();
+    if (!api) throw new Error('no account keys in this tab: refresh the report first');
+    const out = [];
+    let token = null;
+    for (let i = 0; i < 20; i++) {
+      const r = await api.get(url, { ...params, page_token: token || undefined });
+      const items = r?.[key];
+      if (Array.isArray(items)) out.push(...items); else if (items && typeof items === 'object') out.push(...Object.entries(items));
+      token = r?.next_page_token;
+      if (!token) break;
+    }
+    return out;
+  }
+  // every listed, tradable standard contract (100 shares) for the underlying, by expiration
+  async function loadContracts(und) {
+    const api = acct.api();
+    if (!api) throw new Error('no account keys in this tab: refresh the report first');
+    const rows = await getAll(`${api.base}/v2/options/contracts`, { underlying_symbols: und, status: 'active',
+      expiration_date_gte: todayISO(), expiration_date_lte: addDays(todayISO(), 760), limit: 10000 }, 'option_contracts');
+    const byExp = {};
+    for (const c of rows) {
+      if (!c || c.tradable === false || String(c.size) !== '100' || Number(c.multiplier) !== 100 || !OCC.test(c.symbol || '')) continue;
+      if (c.underlying_symbol !== und) continue;
+      const t = c.type === 'put' ? 'P' : 'C';
+      const k = Number(c.strike_price);
+      if (!(k > 0)) continue;
+      const e = (byExp[c.expiration_date] ||= { C: new Map(), P: new Map() });
+      e[t].set(k, c.symbol);
+    }
+    return byExp;
+  }
+  // live quotes for one expiration (OPRA when the account has it, else the indicative feed)
+  async function loadQuotes(und, exp) {
+    const url = `${acct.data}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
+    let rows;
+    try { rows = await getAll(url, { expiration_date: exp, limit: 1000 }, 'snapshots'); }
+    catch (e) { rows = await getAll(url, { expiration_date: exp, limit: 1000, feed: 'indicative' }, 'snapshots'); }
+    const q = {};
+    for (const [sym, s] of rows) {
+      const bid = +s?.latestQuote?.bp, ask = +s?.latestQuote?.ap;
+      q[sym] = { bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, iv: +s?.impliedVolatility > 0 ? +s.impliedVolatility : null,
+        t: s?.latestQuote?.t || null };
+    }
+    return q;
+  }
+  async function loadSpot(und) {
+    const p = await acct.api().latestPrices([und]);
+    return p[und] || null;
+  }
+
+  // ------------------------------------------------------------------ chooser
+  const nameOf = (s, side) => s.names[side === 'buy' ? 0 : 1];
   const groups = [...new Set(STRATEGIES.map((s) => s.group))];
   $('stratPick').replaceChildren(...groups.map((g) => {
-    const f = document.createElement('div'); f.className = 'sgroup';
-    const h = document.createElement('span'); h.className = 'sgname'; h.textContent = g; f.append(h);
+    const f = el('div', { class: 'sgroup' }, el('span', { class: 'sgname', text: g }));
     for (const s of STRATEGIES.filter((x) => x.group === g)) {
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = 'chip'; b.dataset.id = s.id; b.textContent = s.name;
-      b.setAttribute('aria-pressed', 'false');
-      b.addEventListener('click', () => { st.pick = s; store.set(PICK_KEY, s.id); build(); });
+      const b = el('button', { type: 'button', class: 'chip', 'data-id': s.id, 'aria-pressed': 'false', text: nameOf(s, s.side) });
+      b.addEventListener('click', () => { st.pick = s; st.side = s.side; store.set(PICK_KEY, s.id); build(); });
       f.append(b);
     }
     return f;
   }));
+  function chipNames() {
+    for (const b of $('stratPick').querySelectorAll('.chip')) {
+      const s = STRATEGIES.find((x) => x.id === b.dataset.id);
+      const on = s === st.pick;
+      b.setAttribute('aria-pressed', String(on));
+      b.textContent = nameOf(s, on ? st.side : s.side);
+    }
+  }
 
-  const num = (id, dflt) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? v : dflt; };
-  const inputs = () => {
-    const spot = Math.max(0.01, num('sSpot', 100));
-    const sp = $('sWidth').value.trim() === '' ? autoSpacing(spot) : Math.max(0.01, num('sWidth', autoSpacing(spot)));
-    return { spot, sp, iv: Math.max(0.0001, num('sIv', 30) / 100), days: Math.max(0, num('sDays', 30)),
-      qty: Math.max(1, Math.round(num('sQty', 1))), r: 0.04 };
-  };
-  const tYears = (days) => days / 365;
+  // symbols: everything with an open position (shares or options), plus anything typed
+  function heldUnderlyings() {
+    const out = new Set();
+    for (const p of acct.positions() || []) {
+      const m = OCC.exec(p.symbol || '');
+      out.add(m ? m[1] : p.symbol);
+    }
+    return [...out].filter(Boolean).sort();
+  }
+  function fillSymbols() {
+    const held = heldUnderlyings();
+    $('sSymList').replaceChildren(...held.map((s) => el('option', { value: s })));
+    $('sHeld').replaceChildren(...held.map((s) => {
+      const b = el('button', { type: 'button', class: 'chip small', text: s });
+      b.setAttribute('aria-pressed', String(s === st.und));
+      b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
+      return b;
+    }));
+    $('sHeldL').hidden = !held.length;
+  }
 
-  // new strikes and premiums from the inputs (typed-over values are kept unless `reset`)
+  function status(t, err) { $('sStatus').textContent = t || ''; $('sStatus').classList.toggle('err', !!err); }
+
+  async function loadUnderlying(sym) {
+    const und = String(sym || '').trim().toUpperCase();
+    if (!/^[A-Z][A-Z0-9.]{0,9}$/.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
+    const seq = ++st.loading;
+    status(`Loading ${und} option contracts…`);
+    try {
+      const [chain, spot] = await Promise.all([loadContracts(und), loadSpot(und)]);
+      if (seq !== st.loading) return;
+      const exps = Object.keys(chain).sort();
+      if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
+      st.und = und; st.chain = chain; st.spot = spot; st.quotes = {};
+      // first expiration at least a week out (the nearest one when there is none)
+      st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
+      $('sExp').replaceChildren(...exps.map((e) => el('option', { value: e, text: expLabel(e) })));
+      $('sExp').value = st.exp;
+      $('sExp').disabled = false;
+      fillSymbols();
+      await loadExp(true);
+    } catch (e) {
+      if (seq === st.loading) status(`Could not load ${und}: ${e.message || e}`, true);
+    }
+  }
+  async function loadExp(reset) {
+    const seq = ++st.loading;
+    status(`Loading ${st.und} quotes for ${expLabel(st.exp)}…`);
+    try {
+      const q = await loadQuotes(st.und, st.exp);
+      if (seq !== st.loading) return;
+      st.quotes = q;
+      const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}`);
+      build(reset);
+    } catch (e) {
+      if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true);
+    }
+  }
+  function quoteTime() {
+    const ts = Object.values(st.quotes).map((x) => Date.parse(x.t || '')).filter(Number.isFinite);
+    if (!ts.length) return 'unknown';
+    return new Date(Math.max(...ts)).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  }
+
+  // ------------------------------------------------------------------ strategy on real contracts
+  const strikesOf = (t) => [...(st.chain?.[st.exp]?.[t]?.keys() || [])].sort((a, b) => a - b);
+  const symOf = (t, k) => st.chain?.[st.exp]?.[t]?.get(k) || null;
+  const nearest = (arr, x) => arr.reduce((b, k) => (Math.abs(k - x) < Math.abs(b - x) ? k : b), arr[0]);
+  function atmIv() {
+    const ks = strikesOf('C');
+    if (!ks.length || !st.spot) return null;
+    const k = nearest(ks, st.spot);
+    return st.quotes[symOf('C', k)]?.iv || st.quotes[symOf('P', k)]?.iv || null;
+  }
+  // default strikes: at the money, wings half an expected move apart (3% of the price without an IV);
+  // legs with different offsets never share a strike
+  function defaultStrikes() {
+    const spot = st.spot || 0;
+    const iv = atmIv();
+    const width = iv ? 0.5 * spot * iv * Math.sqrt(Math.max(dteOf(st.exp), 1) / 365) : 0.03 * spot;
+    const placed = [];     // [offset, strike] per option type
+    return st.pick.legs.map((l) => {
+      if (l.t === 'S') return null;
+      const ks = strikesOf(l.t);
+      if (!ks.length) return null;
+      let i = ks.indexOf(nearest(ks, spot + l.k * width));
+      const mine = placed.filter((p) => p.t === l.t);
+      const same = mine.find((p) => p.k === l.k);
+      if (same) return same.strike;
+      // step away from a strike already used by a leg with another offset, in that offset's direction
+      for (let guard = 0; guard < ks.length && mine.some((p) => p.strike === ks[i]); guard++) {
+        const p = mine.find((pp) => pp.strike === ks[i]);
+        const ni = i + (l.k > p.k ? 1 : -1);
+        if (ni < 0 || ni >= ks.length) break;
+        i = ni;
+      }
+      placed.push({ t: l.t, k: l.k, strike: ks[i] });
+      return ks[i];
+    });
+  }
   function build(reset = true) {
-    const p = inputs();
-    $('sWidth').placeholder = `auto (${autoSpacing(p.spot)})`;
-    const atm = roundTo(p.spot, strikeStep(p.spot));
+    chipNames();
+    $('sSideBuy').classList.toggle('on', st.side === 'buy');
+    $('sSideSell').classList.toggle('on', st.side === 'sell');
+    if (!st.chain) { renderLegs(); update(); return; }
+    const sign = st.side === 'buy' ? 1 : -1;
+    const ks = defaultStrikes();
+    const old = st.legs;
     st.legs = st.pick.legs.map((l, i) => {
-      const old = !reset && st.legs[i];
-      const strike = old && old.kEdited ? old.strike : Math.max(strikeStep(p.spot), +(atm + l.k * p.sp).toFixed(2));
-      const leg = { t: l.t, q: l.q * p.qty, strike, kEdited: !!(old && old.kEdited), pEdited: !!(old && old.pEdited) };
-      if (l.t === 'S') leg.cost = old && old.pEdited ? old.cost : p.spot;
-      else leg.prem = old && old.pEdited ? old.prem : +bs(p.spot, strike, tYears(p.days), p.iv, l.t, p.r).toFixed(2);
-      return leg;
+      const keep = !reset && old.length === st.pick.legs.length && old[i] && old[i].t === l.t ? old[i].strike : null;
+      const strike = l.t === 'S' ? null : (keep != null && symOf(l.t, keep) ? keep : ks[i]);
+      return { t: l.t, r: l.q * sign, strike };
     });
     renderLegs(); update();
   }
+  function legQuote(l) {
+    if (l.t === 'S') return { bid: st.spot, ask: st.spot, iv: null, sym: st.und };
+    const sym = symOf(l.t, l.strike);
+    const q = (sym && st.quotes[sym]) || {};
+    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, sym };
+  }
+  const midOf = (q) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : null);
+  // net premium of the option legs per unit (per share; debit positive): at the mid, and at the natural
+  // price (pay the ask, take the bid)
+  function nets(legs = st.legs) {
+    let mid = 0, nat = 0;
+    for (const l of legs) {
+      if (l.t === 'S') continue;
+      const q = legQuote(l);
+      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid;
+      mid = mid === null || m === null ? null : mid + l.r * m;
+      nat = nat === null || n == null ? null : nat + l.r * n;
+    }
+    return { mid, nat };
+  }
 
   function renderLegs() {
-    for (const b of $('stratPick').querySelectorAll('.chip')) b.setAttribute('aria-pressed', String(b.dataset.id === st.pick.id));
-    $('sName').textContent = st.pick.name;
-    $('sAbout').textContent = st.pick.about;
+    $('sName').textContent = (st.und ? `${st.und} · ` : '') + nameOf(st.pick, st.side);
+    if (!st.chain) { $('sLegs').replaceChildren(); return; }
     const rows = st.legs.map((l, i) => {
-      const tr = document.createElement('tr');
-      const side = l.q > 0 ? 'Buy' : 'Sell';
-      const what = l.t === 'S' ? `${Math.abs(l.q) * 100} shares` : `${Math.abs(l.q)} ${l.t === 'C' ? 'call' : 'put'}${Math.abs(l.q) > 1 ? 's' : ''}`;
-      tr.innerHTML = `<td class="${l.q > 0 ? 'buy' : 'sell'}">${side}</td><td>${what}</td><td></td><td></td>`;
-      if (l.t !== 'S') tr.children[2].append(field(i, 'strike', l.strike, 'Strike'));
-      else tr.children[2].textContent = '–';
-      tr.children[3].append(field(i, l.t === 'S' ? 'cost' : 'prem', l.t === 'S' ? l.cost : l.prem, l.t === 'S' ? 'Share price paid' : 'Premium per share'));
+      const q = legQuote(l);
+      const what = l.t === 'S' ? `${Math.abs(l.r) * 100} shares` : `${Math.abs(l.r)} ${l.t === 'C' ? 'call' : 'put'}${Math.abs(l.r) > 1 ? 's' : ''}`;
+      const tr = el('tr', {}, el('td', { class: l.r > 0 ? 'buy' : 'sell', text: l.r > 0 ? 'Buy' : 'Sell' }), el('td', { text: what }), el('td'),
+        el('td', { class: 'num', text: px(q.bid) }), el('td', { class: 'num', text: px(q.ask) }), el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' }));
+      if (l.t === 'S') tr.children[2].textContent = '–';
+      else {
+        const sel = el('select', { 'aria-label': `Strike, leg ${i + 1}` });
+        for (const k of strikesOf(l.t)) {
+          const qq = st.quotes[symOf(l.t, k)];
+          sel.append(el('option', { value: String(k), text: `${k}${qq && (qq.bid != null || qq.ask != null) ? '' : ' (no quote)'}` }));
+        }
+        sel.value = String(l.strike);
+        sel.addEventListener('change', () => { l.strike = Number(sel.value); renderLegs(); update(); });
+        tr.children[2].append(sel);
+        if (q.bid == null || q.ask == null) tr.classList.add('noquote');
+      }
       return tr;
     });
     $('sLegs').replaceChildren(...rows);
   }
-  function field(i, key, value, label) {
-    const inp = document.createElement('input');
-    inp.type = 'number'; inp.step = '0.01'; inp.min = '0'; inp.value = value; inp.setAttribute('aria-label', label);
-    inp.addEventListener('input', () => {
-      const v = parseFloat(inp.value);
-      if (!Number.isFinite(v) || v < 0) return;
-      const l = st.legs[i];
-      l[key] = v;
-      if (key === 'strike') {
-        l.kEdited = true;
-        if (!l.pEdited) {     // a new strike gets a fresh model premium unless that was typed too
-          const p = inputs();
-          l.prem = +bs(p.spot, v, tYears(p.days), p.iv, l.t, p.r).toFixed(2);
-          const pi = inp.closest('tr').children[3].querySelector('input'); if (pi) pi.value = l.prem;
-        }
-      } else l.pEdited = true;
-      update();
-    });
-    return inp;
+
+  // the open position in this underlying, for the overlay: every leg at its intrinsic value, at its cost
+  function heldLegs() {
+    const out = [];
+    for (const p of acct.positions() || []) {
+      const m = OCC.exec(p.symbol || '');
+      const qty = +p.qty, cost = +p.avg_entry_price;
+      if (!Number.isFinite(qty) || !qty || !Number.isFinite(cost)) continue;
+      if (m && m[1] === st.und) out.push({ t: m[3], q: qty, strike: +m[4] / 1000, cost });
+      else if (!m && p.symbol === st.und) out.push({ t: 'S', q: qty / 100, cost });
+    }
+    return out;
+  }
+
+  // the trade as P/L legs (shares at the current price) plus the option premium as a constant
+  function tradeAt(net) {
+    if (net === null) return null;
+    const legs = st.legs.map((l) => ({ t: l.t, q: l.r * st.qty, strike: l.strike, cost: l.t === 'S' ? (st.spot || 0) : 0 }));
+    return { legs, c: -net * st.qty * 100 };
   }
 
   function update() {
-    const p = inputs(), a = analyze(st.legs);
+    const n = nets();
+    const optLegs = st.legs.filter((l) => l.t !== 'S');
+    const missing = st.chain ? optLegs.filter((l) => { const q = legQuote(l); return q.bid == null || q.ask == null; }) : [];
+    const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat) };
+    st.view = { at };
+    const sm = at.mid && analyze(at.mid.legs, at.mid.c), sn = at.nat && analyze(at.nat.legs, at.nat.c);
     const fmt = (v) => (v === null ? 'Unlimited' : usd(v, 0));
-    const ror = a.maxP !== null && a.maxL !== null && a.maxL < 0 ? (a.maxP / -a.maxL) : null;
-    const tiles = [
-      [a.net >= 0 ? 'Net debit' : 'Net credit', usd(Math.abs(a.net), 0), a.net >= 0 ? 'paid to open' : 'received to open'],
-      ['Max profit', fmt(a.maxP), a.maxP === null ? 'above the top strike' : 'at expiration', a.maxP === null || a.maxP > 0 ? 'gain' : ''],
-      ['Max loss', fmt(a.maxL), a.maxL === null ? 'as the stock rises' : 'at expiration', 'loss'],
-      ['Breakeven' + (a.be.length > 1 ? 's' : ''), a.be.length ? a.be.map((x) => usd(x)).join(' · ') : '–', 'underlying at expiration'],
-      ['Reward / risk', ror === null ? '–' : ror.toFixed(2), 'max profit ÷ max loss'],
+    const two = (a, b, f) => `${a ? f(a) : '–'} / ${b ? f(b) : '–'}`;
+    const ror = (s) => (s && s.maxP !== null && s.maxL !== null && s.maxL < 0 ? (s.maxP / -s.maxL).toFixed(2) : '–');
+    const tot = (v) => (v === null ? '–' : usd(Math.abs(v * st.qty * 100), 0));
+    const tiles = !st.chain ? [] : [
+      ['Net premium (mid / natural)', `${dcTxt(n.mid)} / ${dcTxt(n.nat)}`, `per unit; ${st.qty}× = ${tot(n.mid)} / ${tot(n.nat)}`],
+      ['Max profit (mid / natural)', two(sm, sn, (s) => fmt(s.maxP)), 'at expiration', 'gain'],
+      ['Max loss (mid / natural)', two(sm, sn, (s) => fmt(s.maxL)), sm && sm.maxL === null ? 'unlimited as the stock rises' : 'at expiration', 'loss'],
+      ['Breakevens (mid / natural)', two(sm, sn, (s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none')), `${st.und || 'underlying'} at expiration`],
+      ['Reward / risk (mid / natural)', `${ror(sm)} / ${ror(sn)}`, 'max profit ÷ max loss'],
     ];
     $('sStats').replaceChildren(...tiles.map(([k, v, sub, cls]) => {
-      const d = document.createElement('div'); d.className = 'stile';
-      d.innerHTML = '<span class="k"></span><b></b><span class="sub"></span>';
-      d.children[0].textContent = k; d.children[1].textContent = v; d.children[2].textContent = sub;
+      const d = el('div', { class: 'stile' }, el('span', { class: 'k', text: k }), el('b', { text: v }), el('span', { class: 'sub', text: sub }));
       if (cls) d.children[1].className = cls;
       return d;
     }));
-    draw(p, a);
+    $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
+    $('sNote').textContent = !st.chain ? '' : missing.length
+      ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: pick another strike to price and place this strategy.`
+      : st.legs.some((l) => l.t === 'S') ? 'The order covers the option legs only: the shares are bought or held separately.' : '';
+    draw();
   }
 
   function colors() {
     const cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
     return { ink: v('--ink'), ink2: v('--ink-2'), muted: v('--muted'), grid: v('--grid'), axis: v('--axis'),
-      accent: v('--accent'), gain: v('--ok'), loss: v('--err'), surface: v('--surface') };
+      accent: v('--accent'), gain: v('--ok'), loss: v('--err'), surface: v('--surface'), s2: v('--series-2') || '#d95926' };
   }
+  const rgba = (col, a) => {
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(col);
+    return m ? `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})` : col;
+  };
 
-  async function draw(p, a) {
+  let legShapes = [];   // shape index -> leg index (the draggable strike handles)
+  let drawing = Promise.resolve();
+  function draw() {
+    const run = () => drawNow().catch((e) => { console.error(e); $('sChart').textContent = 'The chart could not be drawn: ' + (e.message || e); });
+    drawing = drawing.then(run, run);
+    return drawing;
+  }
+  async function drawNow() {
+    const chart = $('sChart');
     if (box.offsetParent === null) return;     // its tab isn't showing; drawn when it is
+    // a message instead of the chart (the chart's own element is left to Plotly)
+    const say = (t) => { if (plotly) plotly.purge(chart); chart.hidden = true; $('sChartMsg').textContent = t; $('sChartMsg').hidden = false; };
+    if (!st.chain || !st.view) { say(st.chain ? '' : 'Pick a symbol above to load its option chain.'); return; }
     if (!plotly) {
-      try { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; } catch (e) {
-        $('sChart').textContent = 'The chart library could not be loaded.'; return;
+      try { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; } catch (e) { say('The chart library could not be loaded.'); return; }
+    }
+    const { at } = st.view;
+    const w = at.mid || at.nat;
+    if (!w) { say('No bid and ask for these contracts: pick other strikes or another expiration.'); return; }
+    chart.hidden = false; $('sChartMsg').hidden = true;
+    const ks = st.legs.filter((l) => l.t !== 'S').map((l) => l.strike);
+    const s0 = analyze(w.legs, w.c);
+    const pts = [st.spot || ks[0], ...ks, ...s0.be].filter((v) => v > 0);
+    let lo = Math.min(...pts), hi = Math.max(...pts);
+    const pad = Math.max((hi - lo) * 0.6, (st.spot || hi) * 0.08);
+    lo = Math.max(0, lo - pad); hi += pad;
+    const xs = [];
+    for (let i = 0; i <= 400; i++) xs.push(lo + (hi - lo) * i / 400);
+    for (const k of ks) if (k > lo && k < hi) xs.push(k);
+    xs.sort((a, b) => a - b);
+    const c = colors();
+    const data = [];
+    const ym = at.mid ? xs.map((x) => pnlAt(at.mid.legs, x, at.mid.c)) : null;
+    if (ym) {
+      data.push({ x: xs, y: ym.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false });
+      data.push({ x: xs, y: ym.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false });
+      data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', line: { color: c.accent, width: 2.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
+    }
+    if (at.nat) data.push({ x: xs, y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), mode: 'lines', name: 'Filled at natural', line: { color: c.s2, width: 1.8, dash: 'dash' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>natural</extra>' });
+    if (st.showPos) {
+      const held = heldLegs();
+      if (held.length) {
+        const hp = xs.map((x) => pnlAt(held, x));
+        data.push({ x: xs, y: hp, mode: 'lines', name: 'Open position', line: { color: c.muted, width: 1.5, dash: 'dot' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>open position</extra>' });
+        if (ym) data.push({ x: xs, y: hp.map((v, i) => v + ym[i]), mode: 'lines', name: 'Open position + this trade (mid)', line: { color: c.ink2, width: 1.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>combined</extra>' });
       }
     }
-    // price range: the strikes and breakevens with room on both sides
-    const pts = [p.spot, ...a.ks, ...a.be];
-    let lo = Math.min(...pts), hi = Math.max(...pts);
-    const pad = Math.max((hi - lo) * 0.6, p.spot * 0.15);
-    lo = Math.max(0, lo - pad); hi += pad;
-    const n = 400, xs = [];
-    for (let i = 0; i <= n; i++) xs.push(lo + (hi - lo) * i / n);
-    for (const k of a.ks) if (k > lo && k < hi) xs.push(k);
-    for (const b of a.be) if (b > lo && b < hi) xs.push(b);
-    xs.sort((x, y) => x - y);
-    const ys = xs.map((x) => pnlAt(st.legs, x));
-    const now = p.days > 0 ? xs.map((x) => pnlNow(st.legs, x, tYears(p.days), p.iv, p.r)) : null;
-    const c = colors();
-    const tint = (col) => {        // Plotly can't parse color-mix(); the tokens are #rrggbb
-      const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(col);
-      return m ? `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},0.18)` : col;
-    };
-    const pos = ys.map((y) => Math.max(y, 0)), neg = ys.map((y) => Math.min(y, 0));
-    const data = [
-      { x: xs, y: pos, mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: tint(c.gain), hoverinfo: 'skip', showlegend: false },
-      { x: xs, y: neg, mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: tint(c.loss), hoverinfo: 'skip', showlegend: false },
-      { x: xs, y: ys, mode: 'lines', name: 'P/L at expiration', line: { color: c.accent, width: 2.5 },
-        hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra></extra>' },
-    ];
-    if (now) data.push({ x: xs, y: now, mode: 'lines', name: `Estimated today (${p.days} d left)`, line: { color: c.muted, width: 1.5, dash: 'dot' },
-      hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>today (est.)</extra>' });
-    if (a.be.length) data.push({ x: a.be, y: a.be.map(() => 0), mode: 'markers', name: 'Breakeven',
-      marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' },
-      hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
-    const shapes = [{ type: 'line', xref: 'x', yref: 'paper', x0: p.spot, x1: p.spot, y0: 0, y1: 1, line: { color: c.ink2, width: 1, dash: 'dash' } }];
-    for (const k of a.ks) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: k, x1: k, y0: 0, y1: 1, line: { color: c.axis, width: 1, dash: 'dot' } });
+    if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
+    const shapes = [];
+    if (st.spot) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: st.spot, x1: st.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
+    legShapes = [];
+    st.legs.forEach((l, i) => {
+      if (l.t === 'S') return;
+      legShapes[shapes.length] = i;
+      const col = l.r > 0 ? c.accent : c.loss;
+      shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: l.strike, x1: l.strike, y0: 0, y1: 1, editable: true,
+        line: { color: rgba(col, 0.7), width: 4 },
+        label: { text: `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`, textposition: 'end', yanchor: 'bottom', font: { size: 11, color: col } } });
+    });
     const layout = {
       paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
-      margin: { l: 70, r: 20, t: 24, b: 90 }, hovermode: 'x unified', height: 470,
-      xaxis: { title: { text: 'Underlying price at expiration', standoff: 8 }, gridcolor: c.grid, linecolor: c.axis, tickprefix: '$', zeroline: false, range: [lo, hi] },
-      yaxis: { title: { text: 'Profit / loss ($)' }, gridcolor: c.grid, linecolor: c.axis, tickformat: '$,.0f', zeroline: true, zerolinecolor: c.ink2, zerolinewidth: 1 },
+      margin: { l: 70, r: 20, t: 34, b: 90 }, hovermode: 'x unified', height: 480, dragmode: false,
+      hoverlabel: { bgcolor: c.surface, bordercolor: c.axis, font: { color: c.ink } },
+      xaxis: { title: { text: `${st.und} price at expiration (${expLabel(st.exp)})`, standoff: 8 }, gridcolor: c.grid, linecolor: c.axis, tickprefix: '$', zeroline: false, range: [lo, hi], fixedrange: true },
+      yaxis: { title: { text: `Profit / loss ($, quantity ${st.qty})` }, gridcolor: c.grid, linecolor: c.axis, tickformat: '$,.0f', zeroline: true, zerolinecolor: c.ink2, zerolinewidth: 1, fixedrange: true },
       legend: { orientation: 'h', x: 0, y: -0.16, yanchor: 'top' }, shapes,
-      annotations: [{ x: p.spot, y: 1, xref: 'x', yref: 'paper', text: `now $${p.spot}`, showarrow: false, yanchor: 'bottom', font: { size: 11, color: c.ink2 } }],
+      annotations: st.spot ? [{ x: st.spot, y: 0, xref: 'x', yref: 'paper', text: `now ${usd(st.spot)}`, showarrow: false, yanchor: 'top', yshift: -2, font: { size: 11, color: c.ink2 } }] : [],
     };
-    plotly.react($('sChart'), data, layout, { displaylogo: false, responsive: true, modeBarButtonsToRemove: ['select2d', 'lasso2d'] });
+    await plotly.react(chart, data, layout, { displaylogo: false, responsive: true, edits: { shapePosition: true },
+      modeBarButtonsToRemove: ['select2d', 'lasso2d', 'zoom2d', 'pan2d', 'zoomIn2d', 'zoomOut2d', 'autoScale2d', 'resetScale2d'] });
+    if (!chart.__stratHooked) {
+      chart.__stratHooked = true;
+      chart.on('plotly_relayout', onDrag);
+    }
     drawn = true;
   }
+  // a strike handle was dragged: snap that leg to the nearest listed strike
+  function onDrag(ev) {
+    let changed = false;
+    for (const [key, v] of Object.entries(ev || {})) {
+      const m = /^shapes\[(\d+)\]\.x0$/.exec(key);
+      if (!m) continue;
+      changed = true;
+      const li = legShapes[+m[1]];
+      if (li === undefined) continue;          // not a strike handle: redrawn where it belongs
+      const l = st.legs[li];
+      const ks = strikesOf(l.t);
+      if (ks.length) l.strike = nearest(ks, +v);
+    }
+    if (changed) { renderLegs(); update(); }
+  }
 
-  for (const id of ['sSpot', 'sWidth', 'sQty']) $(id).addEventListener('input', () => build(false));
-  for (const id of ['sIv', 'sDays']) $(id).addEventListener('input', () => build(false));
+  // ------------------------------------------------------------------ order
+  function placeOrder() {
+    const legs = st.legs.filter((l) => l.t !== 'S');
+    const n = nets(legs);
+    if (!legs.length || n.mid === null || n.nat === null) return;
+    const g = legs.reduce((a, l) => gcd(a, Math.abs(l.r)), 0) || 1;
+    const sell = (l) => l.r < 0;
+    const ol = legs.map((l) => ({ symbol: symOf(l.t, l.strike), side: sell(l) ? 'sell' : 'buy', position_intent: sell(l) ? 'sell_to_open' : 'buy_to_open', ratio_qty: String(Math.abs(l.r) / g) }));
+    if (ol.some((l) => !l.symbol)) return;
+    const single = legs.length === 1;
+    const qty = single ? st.qty * Math.abs(legs[0].r) : st.qty * g;
+    const per = (v) => v / (single ? Math.abs(legs[0].r) : g);   // per spread (or per contract) as the order is priced
+    // the option legs' own worst case at a zero premium, for the buying-power check (null = unlimited)
+    const pay = analyze(legs.map((l) => ({ t: l.t, q: l.r * st.qty, strike: l.strike, cost: 0 })));
+    const order = single
+      ? { order_class: 'simple', symbol: ol[0].symbol, side: ol[0].side, position_intent: ol[0].position_intent, qty: String(qty) }
+      : { order_class: 'mleg', qty: String(qty), legs: ol };
+    const mid = per(n.mid), nat = per(n.nat);
+    acct.place(order, {
+      label: `${st.und} ${nameOf(st.pick, st.side)} · ${expLabel(st.exp)} · ${legs.map((l) => `${l.r > 0 ? 'buy' : 'sell'} ${Math.abs(l.r) / g > 1 ? Math.abs(l.r) / g + '× ' : ''}${l.strike}${l.t}`).join(', ')}`,
+      mid: single ? Math.abs(mid) : mid, natural: single ? Math.abs(nat) : nat,
+      prefill: Math.round((single ? Math.abs(mid) : mid) * 100) / 100,
+      maxloss: pay.maxL,
+    });
+  }
+
+  // ------------------------------------------------------------------ wiring
+  $('sLoad').addEventListener('click', () => loadUnderlying($('sSym').value));
+  $('sSym').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); loadUnderlying($('sSym').value); } });
+  $('sExp').addEventListener('change', () => { st.exp = $('sExp').value; loadExp(false); });
+  $('sRequote').addEventListener('click', async () => {
+    if (!st.und) return;
+    try { st.spot = (await loadSpot(st.und)) || st.spot; } catch (_) { /* keep the old price */ }
+    loadExp(false);
+  });
+  $('sSideBuy').addEventListener('click', () => { if (st.side !== 'buy') { st.side = 'buy'; build(false); } });
+  $('sSideSell').addEventListener('click', () => { if (st.side !== 'sell') { st.side = 'sell'; build(false); } });
+  $('sQty').addEventListener('change', () => { const q = Math.round(Number($('sQty').value)); st.qty = q >= 1 && q <= 1000 ? q : 1; $('sQty').value = st.qty; update(); });
+  $('sShowPos').addEventListener('change', () => { st.showPos = $('sShowPos').checked; update(); });
   $('sReset').addEventListener('click', () => build(true));
-  // follow the page theme
+  $('sOrder').addEventListener('click', placeOrder);
   const redraw = () => { if (drawn) update(); };
   new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
@@ -305,23 +557,27 @@ export function initStrategies(loadScript) {
       const nav = root.querySelector('nav');
       const first = root.querySelector('section.tab');
       if (!nav || !first) return;
-      const a = document.createElement('a');
-      a.href = '#' + TAB; a.dataset.tab = TAB; a.textContent = 'Strategy explorer';
+      const a = el('a', { href: '#' + TAB, 'data-tab': TAB, text: 'Strategy explorer' });
       const notesA = nav.querySelector('a[data-tab="notes"]');
       const links = nav.querySelectorAll('a[data-tab]');
       if (notesA) notesA.before(a); else if (links.length) links[links.length - 1].after(a); else return;
-      const sec = document.createElement('section');
-      sec.id = TAB; sec.className = 'tab';
-      const h = document.createElement('h2'); h.textContent = 'Strategy explorer';
-      sec.append(h, box);
+      const sec = el('section', { id: TAB, class: 'tab' }, el('h2', { text: 'Strategy explorer' }), box);
       box.hidden = false;
       const notes = root.querySelector('section.tab#notes');
       if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);
+      fillSymbols();
     },
     /** The report switched to tab `id`. */
     shown(id) {
       if (id !== TAB) return;
-      if (!st.legs.length) build(); else requestAnimationFrame(update);
+      fillSymbols();
+      if (!st.und) {
+        build();
+        const held = heldUnderlyings();
+        if (held.length) { $('sSym').value = held[0]; loadUnderlying(held[0]); }
+        return;
+      }
+      requestAnimationFrame(update);
     },
   };
 }
