@@ -297,7 +297,7 @@ impl<'a> Report<'a> {
                 return Cell::F(v);
             }
             if let Some(o) = open_buy(&r.underlying).filter(|_| from_plan) {
-                let mut refs = json!({"label": format!("{} limit buy", r.underlying), "prefill": jr(r.price_now, 4), "open": o.units});
+                let mut refs = json!({"label": format!("{} limit buy", r.underlying), "prefill": jr(r.price_now, 4), "open": on_order(&r.underlying)});
                 if n >= 1.0 {
                     refs["qty"] = json!(n);
                 }
