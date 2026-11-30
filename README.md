@@ -45,6 +45,13 @@ much the mid has moved in the last minute. Your limit price follows the mid unti
 limit line; **Place order…** opens the same review-and-confirm popup as the order editor, with that limit
 filled in, and sends one multi-leg order for the option legs (shares are not part of the order).
 
+**Include my open positions** (off by default) brings your positions into the whole tab: badges on the
+symbols, a list of your option positions in the loaded name (one per expiration, with the shares when they
+make it a covered call, protective put or collar), your position and the combined P/L on the chart, and a
+"+ your position" column in the figures. Each position can be loaded into the builder at its cost, closed
+through the usual closing-order popup, or rolled: set up the new strategy in the builder and **Roll…**
+sends one order that closes the old legs and opens the new ones (two orders when it needs more than 4 legs).
+
 Your open orders that open option positions are badged on the symbol chips and listed under the symbol.
 **Load** copies one into the builder (as the named strategy it matches, or as a custom strategy) with its
 limit and quantity, to place as a new order; **Edit** does the same and changes that order itself. **Update order…** changes its limit in place when only the price

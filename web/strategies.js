@@ -232,12 +232,14 @@ export function initStrategies(loadScript, acct) {
     const counts = {};
     for (const o of openingOrders()) counts[o.und] = (counts[o.und] || 0) + 1;
     const held = [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort();
+    const posN = {};
+    if (st.showPos) for (const u of held) { const n = positionGroups(u).length; if (n) posN[u] = n; }
     $('sHeld').replaceChildren(...held.map((s) => {
       const b = el('button', { type: 'button', class: 'chip small', text: s });
-      if (counts[s]) {
-        b.append(el('span', { class: 'sbadge', text: String(counts[s]) }));
-        b.title = `${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`;
-      }
+      const tip = [];
+      if (posN[s]) { b.append(el('span', { class: 'sbadge pos', text: String(posN[s]) })); tip.push(`${posN[s]} open option position${posN[s] > 1 ? 's' : ''}`); }
+      if (counts[s]) { b.append(el('span', { class: 'sbadge', text: String(counts[s]) })); tip.push(`${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`); }
+      if (tip.length) b.title = tip.join(', ');
       b.setAttribute('aria-pressed', String(s === st.und));
       b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
       return b;
@@ -245,7 +247,8 @@ export function initStrategies(loadScript, acct) {
     $('sHeldL').hidden = !held.length;
     // the order being edited is gone (filled, cancelled or replaced): stop editing it
     if (st.order && !openingOrders().some((o) => o.id === st.order.id)) stopEditing();
-    renderOrders();
+    if (st.posx && !positionGroups(st.posx.und).some((x) => x.key === st.posx.key)) stopEditing();
+    renderOrders(); renderPositions();
     return held;
   }
 
@@ -310,6 +313,94 @@ export function initStrategies(loadScript, acct) {
       loadLatest(syms).then(() => { if (seq === ordQuoteSeq) renderOrders(false); }, () => {});
     }
   }
+  // ------------------------------------------------------------------ open positions
+  // Option positions in `und`, one group per expiration (ratios reduced, quantity = their common factor),
+  // plus the shares when they back the group as a covered call, protective put or collar.
+  function positionGroups(und) {
+    const byExp = new Map();
+    let shares = null;
+    for (const p of acct.positions() || []) {
+      const m = OCC.exec(p.symbol || ''), qty = +p.qty;
+      if (!Number.isFinite(qty) || !qty) continue;
+      if (!m) { if (p.symbol === und) shares = p; continue; }
+      if (m[1] !== und) continue;
+      const d = m[2], exp = `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`;
+      if (!byExp.has(exp)) byExp.set(exp, []);
+      byExp.get(exp).push({ symbol: p.symbol, exp, t: m[3], strike: +m[4] / 1000, n: qty, cost: +p.avg_entry_price,
+        basis: +p.cost_basis, value: +p.market_value, upl: +p.unrealized_pl });
+    }
+    const out = [];
+    for (const [exp, raw] of [...byExp].sort()) {
+      const g = raw.reduce((a, l) => gcd(a, Math.round(Math.abs(l.n))), 0) || 1;
+      const legs = raw.map((l) => ({ ...l, r: Math.round(l.n / g) })).sort((a, b) => a.strike - b.strike || a.t.localeCompare(b.t));
+      const x = { key: `${und}:${exp}`, und, exp, exps: [exp], legs, qty: g,
+        basis: legs.reduce((a, l) => a + l.basis, 0), value: legs.reduce((a, l) => a + l.value, 0), upl: legs.reduce((a, l) => a + l.upl, 0) };
+      // shares backing it: short calls only, long puts only, or one of each with equal size
+      const sc = legs.filter((l) => l.t === 'C' && l.r < 0), lp = legs.filter((l) => l.t === 'P' && l.r > 0);
+      const backed = legs.length === 1 ? Math.abs(legs[0].r) === 1 && (sc.length || lp.length)
+        : legs.length === 2 && sc.length === 1 && lp.length === 1 && sc[0].r === -1 && lp[0].r === 1;
+      if (shares && backed && +shares.qty >= g * 100) {
+        x.stock = { qty: g * 100, cost: +shares.avg_entry_price };
+        x.legs = [{ t: 'S', r: 1, symbol: und, strike: null }, ...legs];
+        x.basis += x.stock.qty * x.stock.cost;
+        x.value += x.stock.qty * (+shares.current_price || 0);
+        x.upl += x.stock.qty * ((+shares.current_price || 0) - x.stock.cost);
+      }
+      x.net = legs.reduce((a, l) => a + l.r * l.cost, 0);      // options' cost per unit, debit positive
+      out.push(x);
+    }
+    return out;
+  }
+  const legTxtP = (legs) => legs.map((l) => (l.t === 'S' ? `${100 * l.r}× shares` : `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`)).join(' ');
+  let posQuoteSeq = 0;
+  function renderPositions(fetchQuotes = true) {
+    const groups = st.showPos && st.und ? positionGroups(st.und) : [];
+    $('sPos').hidden = !groups.length;
+    $('sPosList').replaceChildren(...groups.map((x) => {
+      // closing it now: sell what's long at the bid, buy back what's short at the ask (natural), or the mid
+      const opt = x.legs.filter((l) => l.t !== 'S');
+      let mid = 0, nat = 0;
+      for (const l of opt) {
+        const q = st.quotes[l.symbol];
+        if (!q || q.bid == null || q.ask == null || mid === null) { mid = nat = null; continue; }
+        mid -= l.r * (q.bid + q.ask) / 2; nat -= l.r * (l.r > 0 ? q.bid : q.ask);
+      }
+      x.close = { mid, nat };
+      const m = matchStrategy(x.legs);
+      const name = m ? (m.pick.id === 'custom' ? 'Custom' : nameOf(m.pick, m.side)) : 'Custom';
+      const upl = Number.isFinite(x.upl) ? x.upl : null;
+      const li = el('li', {}, el('div', { class: 'soline' },
+        el('b', { text: `${name} · ${legTxtP(x.legs)} · ${expLabel(x.exp)} · ×${x.qty}` }),
+        el('span', { class: 'muted' }, `cost ${usd(x.basis, 0)} · value ${usd(x.value, 0)} · `,
+          el('span', { class: upl === null ? '' : upl >= 0 ? 'gain' : 'loss', text: `P/L ${upl === null ? '–' : (upl >= 0 ? '+' : '') + usd(upl, 0)}` }),
+          ` · close now: mid ${dcTxt(mid)}, natural ${dcTxt(nat)}${x.stock ? ' (options only)' : ''}`)));
+      const can = opt.length >= 1 && opt.length <= 4;
+      const b = (text, title, fn) => { const e = el('button', { type: 'button', text, title }); e.disabled = !can; e.addEventListener('click', fn); return e; };
+      li.append(b('Load', 'Show this position in the builder, at its cost', () => loadPosition(x, 'pos')),
+        b('Close…', 'Close the option legs (the existing closing-order popup)', () => closePosition(x)),
+        b('Roll…', 'Close it and open the strategy you set up in the builder, in one order', () => loadPosition(x, 'roll')));
+      li.classList.toggle('on', st.posx?.key === x.key);
+      if (!can) li.append(el('span', { class: 'muted', text: '(more than 4 option legs: use the Options tab)' }));
+      return li;
+    }));
+    if (fetchQuotes && groups.length) {
+      const seq = ++posQuoteSeq;
+      const syms = [...new Set(groups.flatMap((x) => x.legs.filter((l) => l.t !== 'S').map((l) => l.symbol)))];
+      loadLatest(syms).then(() => { if (seq === posQuoteSeq) renderPositions(false); }, () => {});
+    }
+  }
+  function closePosition(x) {
+    const opt = x.legs.filter((l) => l.t !== 'S');
+    const single = opt.length === 1;
+    const per = (v) => (v === null ? null : v / (single ? Math.abs(opt[0].r) : 1));
+    const mid = per(x.close?.mid ?? null), nat = per(x.close?.nat ?? null);
+    const basis = opt.reduce((a, l) => a + l.basis, 0), value = opt.reduce((a, l) => a + l.value, 0);
+    const extra = {};
+    if (mid !== null) { extra.mid = single ? Math.abs(mid) : mid; extra.natural = single ? Math.abs(nat) : nat; extra.prefill = Math.round((single ? Math.abs(mid) : mid) * 100) / 100; }
+    acct.close(opt.map((l) => ({ symbol: l.symbol, qty: l.n })), basis, value,
+      `${x.und} close · ${legTxtP(opt)} · ${expLabel(x.exp)}${x.stock ? ' (the shares stay)' : ''}`, extra);
+  }
+
   // which named strategy (and side) an order's legs are, if any: a leg-for-leg match of type and ratio whose
   // strikes keep that strategy's shape
   function perms(n) {
@@ -320,7 +411,7 @@ export function initStrategies(loadScript, acct) {
   }
   function matchStrategy(legs) {
     for (const s0 of STRATEGIES) {
-      if (s0.legs.length !== legs.length || s0.legs.some((l) => l.t === 'S')) continue;
+      if (s0.legs.length !== legs.length) continue;
       for (const side of [s0.side, s0.side === 'buy' ? 'sell' : 'buy']) {
         const sign = side === 'buy' ? 1 : -1;
         for (const p of perms(legs.length)) {
@@ -329,12 +420,14 @@ export function initStrategies(loadScript, acct) {
           let ok = true;
           for (let i = 0; i < at.length && ok; i++) for (let j = 0; j < at.length; j++) {
             const a = s0.legs[i], b = s0.legs[j];
+            if (a.t === 'S' || b.t === 'S') continue;
             if ((a.k < b.k && !(at[i].strike < at[j].strike)) || (a.k === b.k && at[i].strike !== at[j].strike)) { ok = false; break; }
           }
           if (ok) return { pick: s0, side, strikes: at.map((l) => l.strike) };
         }
       }
     }
+    if (legs.some((l) => l.t === 'S')) return null;
     // custom: the order's own legs (offsets = strike rank), loaded as they are
     const ks = [...new Set(legs.map((l) => l.strike))].sort((a, b) => a - b);
     const mid = (ks.length - 1) / 2;
@@ -342,9 +435,11 @@ export function initStrategies(loadScript, acct) {
       legs: legs.map((l) => ({ t: l.t, k: ks.indexOf(l.strike) - mid, q: l.r })), fixed: legs.map((l) => l.strike) };
     return { pick, side: 'buy', strikes: pick.fixed };
   }
-  async function loadOrder(x, edit) {
+  const loadPosition = (x, mode) => loadOrder(x, mode);
+  async function loadOrder(x, mode) {
+    const edit = mode === true || mode === 'edit';
     const exp = x.exps[0];
-    if (!st.chain?.[exp]) { status(`Alpaca no longer lists the contracts of this order (${expLabel(exp)}).`, true); return; }
+    if (!st.chain?.[exp]) { status(`Alpaca no longer lists these contracts (${expLabel(exp)}).`, true); return; }
     if (exp !== st.exp) {
       const seq = ++st.loading;
       status(`Loading ${st.und} quotes for ${expLabel(exp)}…`);
@@ -354,6 +449,7 @@ export function initStrategies(loadScript, acct) {
       status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}`);
     }
     const m = matchStrategy(x.legs);
+    if (!m) { status('This position mixes shares with options in a way the builder can\'t show.', true); return; }
     st.pick = m.pick; st.side = m.side;
     if (m.pick.id !== 'custom') store.set(PICK_KEY, m.pick.id);
     // order ratios are per spread; the builder's legs carry the strategy's own ratios
@@ -362,21 +458,30 @@ export function initStrategies(loadScript, acct) {
     st.qty = x.legs.length === 1 ? x.qty : x.qty;
     $('sQty').value = st.qty;
     st.order = edit ? { id: x.id, x } : null;
+    st.posx = mode === 'pos' || mode === 'roll' ? x : null;
+    st.mode = edit ? 'edit' : mode === 'pos' || mode === 'roll' ? mode : null;
+    st.stockCost = x.stock ? x.stock.cost : null;
     renderLegs();
     st.sig = legSig(); st.hist = [];
-    st.limit = x.net * unitOf();
+    // an order at its limit; a position at its cost (a roll starts from the mid of the new strategy)
+    st.limit = mode === 'roll' ? null : mode === 'pos' ? x.net : x.net * unitOf();
+    st.limitName = mode === 'pos' ? 'your cost' : null;
     editingBanner();
-    renderOrders(false);
+    renderOrders(false); renderPositions(false);
     update();
     $('sName').scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
   function editingBanner() {
-    const x = st.order?.x;
-    $('sEditing').hidden = !x;
-    $('sOrder').textContent = x ? 'Update order…' : 'Place order…';
-    if (x) $('sEditing').firstChild.textContent = `Editing your open order: ${legTxt(x.legs)} · ×${x.qty} at ${dcTxt(x.net)} ${x.tif}.`;
+    const x = st.order?.x, p = st.posx;
+    $('sEditing').hidden = !st.mode;
+    $('sOrder').textContent = st.mode === 'edit' ? 'Update order…' : st.mode === 'roll' ? 'Roll…' : 'Place order…';
+    $('sEditStop').textContent = st.mode === 'roll' ? 'Cancel roll' : st.mode === 'pos' ? 'Close this view' : 'Stop editing';
+    $('sEditing').firstChild.textContent = st.mode === 'edit' ? `Editing your open order: ${legTxt(x.legs)} · ×${x.qty} at ${dcTxt(x.net)} ${x.tif}.`
+      : st.mode === 'roll' ? `Rolling your position ${legTxtP(p.legs)} · ${expLabel(p.exp)} · ×${p.qty}: set up the new strategy below (expiration, strikes, strategy), then Roll… closes the old one and opens it in one order.`
+      : st.mode === 'pos' ? `Your position ${legTxtP(p.legs)} · ${expLabel(p.exp)} · ×${p.qty}, shown at its cost. Place order… would add a new one like it.`
+      : '';
   }
-  function stopEditing() { st.order = null; editingBanner(); renderOrders(false); }
+  function stopEditing() { st.order = null; st.posx = null; st.mode = null; st.stockCost = null; st.limitName = null; editingBanner(); renderOrders(false); renderPositions(false); }
 
   function status(t, err) { $('sStatus').textContent = t || ''; $('sStatus').classList.toggle('err', !!err); }
 
@@ -415,7 +520,7 @@ export function initStrategies(loadScript, acct) {
       const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
       status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}`);
       build(reset);
-      renderOrders();
+      renderOrders(); renderPositions();
     } catch (e) {
       if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true);
     }
@@ -551,7 +656,10 @@ export function initStrategies(loadScript, acct) {
   const legSig = () => [st.und, st.exp, ...st.legs.map((l) => `${l.t}${l.r}@${l.strike}`)].join('|');
   function sample(n) {
     const sig = legSig();
-    if (sig !== st.sig) { st.sig = sig; st.hist = []; st.limit = null; }
+    if (sig !== st.sig) {
+      st.sig = sig; st.hist = []; st.limit = null; st.limitName = null;
+      if (st.mode === 'pos') { st.posx = null; st.mode = null; st.stockCost = null; editingBanner(); renderPositions(false); }
+    }
     if (n.mid === null || n.nat === null || n.far === null) return;
     const now = Date.now(), last = st.hist[st.hist.length - 1];
     if (last && now - last.t < 1000) { Object.assign(last, n); return; }
@@ -618,7 +726,7 @@ export function initStrategies(loadScript, acct) {
   // the trade as P/L legs (shares at the current price) plus the option premium as a constant
   function tradeAt(net) {
     if (net === null) return null;
-    const legs = st.legs.map((l) => ({ t: l.t, q: l.r * st.qty, strike: l.strike, cost: l.t === 'S' ? (st.spot || 0) : 0 }));
+    const legs = st.legs.map((l) => ({ t: l.t, q: l.r * st.qty, strike: l.strike, cost: l.t === 'S' ? (st.stockCost ?? st.spot ?? 0) : 0 }));
     return { legs, c: -net * st.qty * 100 };
   }
 
@@ -631,8 +739,14 @@ export function initStrategies(loadScript, acct) {
     const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat), lim: st.limit !== null && n.mid !== null && Math.abs(lim - n.mid) > 1e-9 ? tradeAt(lim) : null };
     st.view = { at };
     // every figure at your limit (when it isn't the mid), at the mid, and at the natural price
-    const cols = [...(at.lim ? [['your limit', lim, at.lim]] : []), ['mid', n.mid, at.mid], ['natural', n.nat, at.nat]]
+    const limName = st.limitName || 'your limit';
+    const cols = [...(at.lim ? [[limName, lim, at.lim]] : []), ['mid', n.mid, at.mid], ['natural', n.nat, at.nat]]
       .map(([name, net, t]) => ({ name, net, s: t && analyze(t.legs, t.c) }));
+    // with your open position in this name (not when the builder already shows that position)
+    const held = st.showPos && st.mode !== 'pos' ? heldLegs() : [];
+    const prim = at.lim || at.mid;
+    if (held.length && prim) cols.push({ name: `+ your position`, net: null, pos: true, s: analyze([...held, ...prim.legs], prim.c) });
+    st.view.held = held;
     const all = (f) => cols.map((x) => (x.s ? f(x.s, x.net) : '–'));
     const prof = (s) => (s.maxP === null ? 'Unlimited' : s.maxP <= 0.5 ? 'none' : usd(s.maxP, 0));
     const loss = (s) => (s.maxL === null ? 'Unlimited' : s.maxL >= -0.5 ? 'none' : usd(s.maxL, 0));
@@ -641,8 +755,8 @@ export function initStrategies(loadScript, acct) {
     const sm = cols.find((x) => x.name === 'mid')?.s;
     // one row per figure, one column per price (filled at your limit, at the mid, at the natural price)
     const rows = !st.chain ? [] : [
-      ['Net premium, per unit', cols.map((x) => dcTxt(x.net))],
-      [`Total for ${st.qty}`, cols.map((x) => tot(x.net))],
+      ['Net premium, per unit', cols.map((x) => (x.pos ? '' : dcTxt(x.net)))],
+      [`Total for ${st.qty}`, cols.map((x) => (x.pos ? '' : tot(x.net)))],
       ['Max profit', all(prof), 'gain'],
       ['Max loss', all(loss), 'loss'],
       [`Breakeven${sm && sm.be.length > 1 ? 's' : ''} (${st.und || 'price'} at expiration)`, all((s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none'))],
@@ -650,11 +764,11 @@ export function initStrategies(loadScript, acct) {
     ];
     // a price at which the trade can't make money (a debit above what it can ever be worth, or a credit below
     // what it can cost): usually a very wide or stale quote
-    const hopeless = cols.filter((x) => x.s && x.s.maxP !== null && x.s.maxP <= 0.5);
+    const hopeless = cols.filter((x) => !x.pos && x.s && x.s.maxP !== null && x.s.maxP <= 0.5);
     $('sStats').replaceChildren(...(!rows.length ? [] : [el('table', { class: 'sstat' },
-      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.name === 'your limit' ? ' lim' : ''), text: x.name })))),
+      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.name === limName ? ' lim' : ''), text: x.name })))),
       el('tbody', {}, ...rows.map(([k, vs, cls]) => el('tr', {}, el('th', { text: k }),
-        ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].name === 'your limit' ? ' lim' : ''), text: v })))))),
+        ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].name === limName ? ' lim' : ''), text: v })))))),
     ]));
     const inp = $('sLimit');
     const shownLim = st.chain && lim !== null ? shown(lim, n) : null;
@@ -729,15 +843,13 @@ export function initStrategies(loadScript, acct) {
       data.push({ x: xs, y: yf.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false });
       data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', line: { color: c.accent, width: at.lim ? 1.5 : 2.5, dash: at.lim ? 'dot' : 'solid' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
     }
-    if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: 'Filled at your limit', line: { color: c.accent, width: 2.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>your limit</extra>' });
+    if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: st.limitName ? `At ${st.limitName}` : 'Filled at your limit', line: { color: c.accent, width: 2.5 }, hovertemplate: `$%{x:.2f} → %{y:$,.0f}<extra>${st.limitName || 'your limit'}</extra>` });
     if (at.nat) data.push({ x: xs, y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), mode: 'lines', name: 'Filled at natural', line: { color: c.s2, width: 1.8, dash: 'dash' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>natural</extra>' });
-    if (st.showPos) {
-      const held = heldLegs();
-      if (held.length) {
-        const hp = xs.map((x) => pnlAt(held, x));
-        data.push({ x: xs, y: hp, mode: 'lines', name: 'Open position', line: { color: c.muted, width: 1.5, dash: 'dot' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>open position</extra>' });
-        if (ym) data.push({ x: xs, y: hp.map((v, i) => v + ym[i]), mode: 'lines', name: 'Open position + this trade (mid)', line: { color: c.ink2, width: 1.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>combined</extra>' });
-      }
+    const held = st.view.held || [];
+    if (held.length) {
+      const hp = xs.map((x) => pnlAt(held, x));
+      data.push({ x: xs, y: hp, mode: 'lines', name: 'Your open position', line: { color: c.muted, width: 1.5, dash: 'dot' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>open position</extra>' });
+      if (yf) data.push({ x: xs, y: hp.map((v, i) => v + yf[i]), mode: 'lines', name: `Position + this trade (${at.lim ? (st.limitName || 'your limit') : 'mid'})`, line: { color: c.ink2, width: 1.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>combined</extra>' });
     }
     if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
     const shapes = [];
@@ -886,7 +998,62 @@ export function initStrategies(loadScript, acct) {
   }
 
   // ------------------------------------------------------------------ order
+  // Roll: one order that closes the position's option legs and opens the builder's (a contract in both at
+  // the same size drops out); more than 4 legs -> close first, then place the new one
+  async function rollOrder() {
+    const x = st.posx;
+    const old = x.legs.filter((l) => l.t !== 'S');
+    const neu = st.legs.filter((l) => l.t !== 'S');
+    try { await loadLatest(old.map((l) => l.symbol)); } catch (_) { /* priced from what is loaded */ }
+    const n = nets(neu);
+    if (n.mid === null || n.nat === null) return;
+    const by = new Map();      // symbol -> signed contracts, closing or opening
+    for (const l of old) by.set(l.symbol, { symbol: l.symbol, close: -l.n, open: 0 });
+    for (const l of neu) {
+      const sym = symOf(l.t, l.strike);
+      const e = by.get(sym) || { symbol: sym, close: 0, open: 0 };
+      e.open += l.r * st.qty; by.set(sym, e);
+    }
+    const legs = [];
+    let mixed = false;
+    for (const e of by.values()) {
+      if (e.close && e.open) { if (Math.abs(e.close + e.open) < 1e-9) continue; mixed = true; }
+      if (e.close) legs.push({ symbol: e.symbol, n: e.close, intent: 'close' });
+      else if (e.open) legs.push({ symbol: e.symbol, n: e.open, intent: 'open' });
+    }
+    if (!legs.length) { status('The new strategy is the same as the position: nothing to roll.', true); return; }
+    if (mixed || legs.length > 4 || legs.length < 2 || !legs.some((l) => l.intent === 'close')) {
+      $('sNote').textContent = `This roll needs ${legs.length} legs${mixed ? ' and changes the size of a contract it keeps' : ''}, more than one Alpaca order can hold (up to 4), so it is two orders: close the position first (opening now), then press Place order… for the new strategy.`;
+      closePosition(x);
+      st.mode = null; st.posx = null; editingBanner();
+      return;
+    }
+    const q = legs.reduce((a, l) => gcd(a, Math.round(Math.abs(l.n))), 0) || 1;
+    const order = { order_class: 'mleg', qty: String(q), legs: legs.map((l) => {
+      const side = l.n > 0 ? 'buy' : 'sell';
+      return { symbol: l.symbol, side, position_intent: `${side}_to_${l.intent}`, ratio_qty: String(Math.round(Math.abs(l.n) / q)) };
+    }) };
+    // price per order unit (debit positive): closing at the quotes plus opening at your limit / mid / natural
+    const qt = (sym) => st.quotes[sym] || {};
+    const closeAt = (how) => old.reduce((a, l) => {
+      const b = qt(l.symbol);
+      if (a === null || b.bid == null || b.ask == null) return null;
+      const p = how === 'mid' ? (b.bid + b.ask) / 2 : (l.n > 0 ? b.bid : b.ask);
+      return a - l.n * p;
+    }, 0);
+    const cm = closeAt('mid'), cn = closeAt('nat');
+    if (cm === null) { status('No live bid and ask for the position\'s contracts: refresh quotes and try again.', true); return; }
+    const per = (closeAmt, openNet) => (closeAmt + openNet * st.qty) / q;
+    const pay = analyze(neu.map((l) => ({ t: l.t, q: l.r * st.qty, strike: l.strike, cost: 0 })));
+    acct.roll(order, {
+      label: `${st.und} roll · close ${legTxtP(old)} ${expLabel(x.exp)} → ${nameOf(st.pick, st.side)} ${neu.map((l) => `${l.r > 0 ? '+' : '−'}${l.strike}${l.t}`).join(' ')} ${expLabel(st.exp)}`,
+      mid: per(cm, n.mid), natural: per(cn, n.nat),
+      prefill: Math.round(per(cm, limitOf(n)) * 100) / 100,
+      maxloss: pay.maxL,
+    });
+  }
   function placeOrder() {
+    if (st.mode === 'roll' && st.posx) { rollOrder(); return; }
     const legs = st.legs.filter((l) => l.t !== 'S');
     const n = nets(legs);
     if (!legs.length || n.mid === null || n.nat === null) return;
@@ -1141,7 +1308,7 @@ export function initStrategies(loadScript, acct) {
   $('sSideBuy').addEventListener('click', () => { if (st.side !== 'buy') { st.side = 'buy'; build(false); } });
   $('sSideSell').addEventListener('click', () => { if (st.side !== 'sell') { st.side = 'sell'; build(false); } });
   $('sQty').addEventListener('change', () => { const q = Math.round(Number($('sQty').value)); st.qty = q >= 1 && q <= 1000 ? q : 1; $('sQty').value = st.qty; update(); });
-  $('sShowPos').addEventListener('change', () => { st.showPos = $('sShowPos').checked; update(); });
+  $('sShowPos').addEventListener('change', () => { st.showPos = $('sShowPos').checked; fillSymbols(); update(); });
   $('sReset').addEventListener('click', () => build(true));
   $('sOrder').addEventListener('click', placeOrder);
   $('sEditStop').addEventListener('click', stopEditing);

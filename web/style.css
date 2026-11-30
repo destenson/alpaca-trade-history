@@ -197,6 +197,10 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .sorder #sNote { flex: 1 1 100%; }
 #strat .sbadge { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 5px; border-radius: 999px; background: var(--accent);
   color: var(--accent-ink, #fff); font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center; vertical-align: 1px; }
+#strat .sbadge.pos { background: none; color: var(--ink); border: 1px solid var(--ink-2); line-height: 14px; }
+#strat .sinclpos { margin-left: auto; }
+#strat .sorders li .gain { color: var(--ok); }
+#strat .sorders li .loss { color: var(--err); }
 #strat .sorders { margin: -4px 0 14px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
 #strat .sorders ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; flex: 1 1 400px; }
 #strat .sorders li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; font-variant-numeric: tabular-nums; }

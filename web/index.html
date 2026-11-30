@@ -32,8 +32,10 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <div class="srow">
       <label class="ssym">Symbol<span class="sinline"><input id="sSym" spellcheck="false" autocapitalize="characters" placeholder="e.g. SPY"><button type="button" id="sLoad">Load</button></span></label>
       <div id="sHeldL" class="sheld" hidden><span class="sgname">Held</span><span id="sHeld"></span></div>
+      <label class="check sinclpos" title="Your open positions: badges on the symbols, the list below, on the chart and in the figures"><input type="checkbox" id="sShowPos"> Include my open positions</label>
     </div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>
+    <div id="sPos" class="sorders" hidden><span class="sgname">Your open positions</span><ul id="sPosList"></ul></div>
     <div id="sOrders" class="sorders" hidden><span class="sgname">Your open orders</span><ul id="sOrdList"></ul></div>
     <details id="sScan" class="sscan">
       <summary>Scan the chain for strategies</summary>
@@ -65,7 +67,6 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div class="sfield"><span class="slabel">Side</span><div class="sseg" role="group" aria-label="Buy or sell the strategy"><button type="button" id="sSideBuy">Buy</button><button type="button" id="sSideSell">Sell</button></div></div>
       <label class="sexp">Expiration<select id="sExp" disabled><option>Load a symbol first</option></select></label>
       <label class="sqty" title="How many of the strategy to trade">Quantity<input id="sQty" type="number" step="1" min="1" max="1000" value="1" inputmode="numeric"></label>
-      <label class="check"><input type="checkbox" id="sShowPos"> Show my open position in this name</label>
       <button type="button" id="sReset" title="Strikes back to the defaults around the current price">Reset strikes</button>
       <button type="button" id="sRequote" title="Download the latest price and quotes again">Refresh quotes</button>
     </div>
