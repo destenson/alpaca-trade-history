@@ -99,6 +99,9 @@ tr.grp-row td:first-child { padding-left: 2em; }
 .grp-all { display: block; margin: 0 0 6px auto; border: 0; background: none; padding: 0; cursor: pointer;
   font: inherit; font-size: 12px; color: var(--series-1); }
 .grp-all:hover { text-decoration: underline; }
+/* "Show only open positions" above All option strategies: the app's label.check, at the top right like "Expand all" */
+label.check.openonly { display: flex; flex-direction: row; align-items: center; justify-content: flex-end; gap: 8px;
+  margin: 0 0 6px; font-size: 13.5px; font-weight: 500; color: var(--ink); }
 /* "$" in tables: lighter and spaced so it is not misread as a 5 */
 td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
 .prose ul { margin: 4px 0; padding-left: 20px; } .prose li { margin: 6px 0; color: var(--ink-2); }
@@ -787,6 +790,27 @@ root.querySelectorAll('table.sortable').forEach(t => {
     setGroup(t, sum, b.getAttribute('aria-expanded') !== 'true');
   });
 });
+// All option strategies: "Show only open positions" hides every row whose Outcome isn't Open; on at first, then this browser remembers the setting
+(function () {
+  const t = byId('t_strats');
+  if (!t) return;
+  const col = [...t.tHead.rows[0].cells].findIndex((h) => h.textContent === 'Outcome');
+  if (col < 0) return;
+  const lab = document.createElement('label');
+  lab.className = 'check openonly';
+  lab.title = 'Hide expired, exercised and closed positions';
+  const cb = document.createElement('input');
+  cb.type = 'checkbox'; cb.checked = true;
+  try { cb.checked = localStorage.getItem('aa-strats-open') !== '0'; } catch (e) {}
+  lab.append(cb, ' Show only open positions');
+  const apply = () => { for (const r of t.tBodies[0].rows) r.hidden = cb.checked && r.cells[col]?.dataset.v !== 'Open'; };
+  cb.addEventListener('change', () => {
+    try { localStorage.setItem('aa-strats-open', cb.checked ? '1' : '0'); } catch (e) {}
+    apply();
+  });
+  t.closest('.tablewrap').before(lab);
+  apply();
+})();
 function captureState() {
   const s = { y: Math.round(scrollY), interp: {}, groups: {}, sort: {}, rp: {} };
   root.querySelectorAll('select.interp').forEach((sel) => { if (sel.dataset.box) s.interp[sel.dataset.box] = sel.value; });
