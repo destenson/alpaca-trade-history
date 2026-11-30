@@ -651,22 +651,6 @@ impl<'a> Report<'a> {
         self.sym_badge(&held)
     }
 
-    /// The badge for an underlying: its soonest-expiring open option position or open option order leg.
-    pub fn und_badge(&self, und: &str) -> String {
-        let mut syms: Vec<&str> = self.a.open_positions.iter().filter(|p| p.underlying == und && p.is_option && p.qty != 0.0).map(|p| p.symbol.as_str()).collect();
-        for o in &self.a.bundle.orders {
-            let legs: Vec<&Value> = match o.get("legs").and_then(|l| l.as_array()).filter(|l| !l.is_empty()) { Some(l) => l.iter().collect(), None => vec![o] };
-            for l in legs {
-                if let Some(sym) = l.get("symbol").and_then(|v| v.as_str()) {
-                    if crate::occ::parse_occ(sym).map(|c| c.underlying == und).unwrap_or(false) {
-                        syms.push(sym);
-                    }
-                }
-            }
-        }
-        self.sym_badge(&syms)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn fig(&mut self, fid: &str, data: Vec<Value>, layout: Value, height: i64, note: &str, title: &str, subtitle: &str, wide: bool) -> String {
         let shown = data.iter().filter(|d| d.get("showlegend") != Some(&Value::Bool(false))).count();

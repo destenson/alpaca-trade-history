@@ -563,11 +563,10 @@ impl<'a> Report<'a> {
         }
         let n = os.len();
         format!(
-            "<figure class=\"card wide\"><h3>{}: {} open order{}{}</h3><label class=\"pick\">Order <select class=\"interp\" data-box=\"oub_{}\">{}</select></label><div id=\"oub_{}\">{}</div><p class=\"note\">P&amp;L at your limit price, fees excluded. Expiration curves value every leg at intrinsic (later-dated legs of calendars/diagonals are approximated). The dotted curve is the estimated value at {} from the re-pricing inputs. Where you already hold the underlying or options on it, click “Current position” or “Position + order” in the legend to add your position and the combined result after the fill.</p></figure>",
+            "<figure class=\"card wide\"><h3>{}: {} open order{}</h3><label class=\"pick\">Order <select class=\"interp\" data-box=\"oub_{}\">{}</select></label><div id=\"oub_{}\">{}</div><p class=\"note\">P&amp;L at your limit price, fees excluded. Expiration curves value every leg at intrinsic (later-dated legs of calendars/diagonals are approximated). The dotted curve is the estimated value at {} from the re-pricing inputs. Where you already hold the underlying or options on it, click “Current position” or “Position + order” in the legend to add your position and the combined result after the fill.</p></figure>",
             super::ticker(und),
             n,
             if n != 1 { "s" } else { "" },
-            { let b = self.und_badge(und); if b.is_empty() { b } else { format!(" {}", b) } },
             gi,
             opts.concat(),
             gi,
@@ -800,9 +799,8 @@ impl<'a> Report<'a> {
             return;
         }
         let mut parts = Vec::new();
-        // each open option position's DTE badge (trading sessions to expiration), and each underlying's soonest
+        // each open option position's DTE badge (trading sessions to expiration)
         let xb: std::collections::HashMap<String, String> = op.iter().map(|x| (x.symbol.clone(), self.exp_badge(&[x.symbol.as_str()]))).collect();
-        let ub: std::collections::HashMap<String, String> = op.iter().map(|x| (x.underlying.clone(), self.und_badge(&x.underlying))).collect();
         let dte: std::collections::HashMap<String, i64> = op.iter().filter_map(|x| crate::occ::parse_occ(&x.symbol).map(|c| (x.symbol.clone(), self.dte_sessions(c.expiry)))).collect();
         let xb_txt = |sym: &str| dte.get(sym).map(|n| format!(" · DTE{}", n)).unwrap_or_default();
         // unrealized against what closing each position is measured by (its cost group's cash in), as in the tables
@@ -924,7 +922,6 @@ impl<'a> Report<'a> {
                     und,
                     true,
                 );
-                ot.badge("Symbol", ub.get(*und).cloned().unwrap_or_default());
                 for x in xs {
                     ot.push_grouped(row(x), und, false);
                     ot.badge("Symbol", xb[&x.symbol].clone());
@@ -1017,7 +1014,6 @@ impl<'a> Report<'a> {
                     und,
                     true,
                 );
-                nt.badge("Symbol", ub.get(*und).cloned().unwrap_or_default());
                 for x in xs {
                     nt.push_grouped(row(x), und, false);
                     nt.badge("Symbol", xb.get(&x.symbol).cloned().unwrap_or_default());
