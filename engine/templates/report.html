@@ -130,6 +130,11 @@ button.ord-edit { font: inherit; color: inherit; background: none; border: 0; pa
   background: color-mix(in srgb, var(--series-1) 14%, transparent); border-bottom-style: solid; }
 /* Edit / Cancel at the right of one order's stats, as on the Strategy explorer's open-order rows (the
    web app styles the buttons with the explorer's own rules); hidden outside the app, where they can't work */
+/* DTE<n> badges on open option positions and orders: trading sessions to expiration; red at 0, brown at 1 */
+.xbadge { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 18px; white-space: nowrap; vertical-align: middle; }
+.xbadge.d0 { background: #d32f2f; color: #fff; }
+.xbadge.d1 { background: #a0522d; color: #fff; }
+.xbadge.dn { border: 1px solid var(--axis); color: var(--ink-2); line-height: 16px; }
 .ord-acts { display: none; }
 .ord-row { display: flex; gap: 10px; align-items: center; }
 .ord-row > p { flex: 1 1 auto; }

@@ -226,6 +226,10 @@ impl<'a> Report<'a> {
                 },
                 Cell::F(r.ror),
             ]);
+            if r.is_open {
+                let held: Vec<&str> = a_ledger_syms(self.a, r.combo_id);
+                tb.badge("Legs", self.exp_badge(&held));
+            }
         }
         let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's row to see it in its underlying's card above, or its P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit.";
         if self.share {
@@ -360,6 +364,7 @@ impl<'a> Report<'a> {
         }
         let mut out = Vec::new();
         struct GRow {
+            sym: String,
             und: String,
             contract: String,
             qty: f64,
@@ -378,7 +383,7 @@ impl<'a> Report<'a> {
                 let iv = crate::jv::f(snap, "impliedVolatility");
                 if let Some(gk) = crate::jv::obj(snap.get("greeks")).filter(|o| !o.is_empty()) {
                     let gv = |k: &str| gk.get(k).and_then(crate::jv::float_of).unwrap_or(0.0) * 100.0 * r.qty;
-                    greek_rows.push(GRow { und: und.to_string(), contract: super::leg(&r.symbol), qty: r.qty, iv, d: gv("delta"), g: gv("gamma"), t: gv("theta"), v: gv("vega") });
+                    greek_rows.push(GRow { sym: r.symbol.clone(), und: und.to_string(), contract: super::leg(&r.symbol), qty: r.qty, iv, d: gv("delta"), g: gv("gamma"), t: gv("theta"), v: gv("vega") });
                 }
             }
             let sh: Vec<&OpenPos> = op.iter().filter(|p| !p.is_option && p.symbol == *und).collect();
@@ -386,7 +391,7 @@ impl<'a> Report<'a> {
             let share_cost: f64 = sh.iter().map(|p| p.cost_basis).sum();
             let share_value: f64 = sh.iter().map(|p| if p.market_value.is_nan() { 0.0 } else { p.market_value }).sum();
             if shares != 0.0 {
-                greek_rows.push(GRow { und: und.to_string(), contract: "shares".into(), qty: shares, iv: None, d: shares, g: 0.0, t: 0.0, v: 0.0 });
+                greek_rows.push(GRow { sym: String::new(), und: und.to_string(), contract: "shares".into(), qty: shares, iv: None, d: shares, g: 0.0, t: 0.0, v: 0.0 });
             }
             let Some(spot) = spot else { continue };
             out.push(self.readings_card(i, und, g, spot, today, shares, share_cost, share_value));
@@ -402,7 +407,7 @@ impl<'a> Report<'a> {
                 e[3] += r.v;
             }
             for (und, v) in tot {
-                greek_rows.push(GRow { und, contract: "TOTAL".into(), qty: f64::NAN, iv: None, d: v[0], g: v[1], t: v[2], v: v[3] });
+                greek_rows.push(GRow { sym: String::new(), und, contract: "TOTAL".into(), qty: f64::NAN, iv: None, d: v[0], g: v[1], t: v[2], v: v[3] });
             }
             greek_rows.sort_by(|x, y| (x.und.clone(), x.contract != "TOTAL", x.contract.clone()).cmp(&(y.und.clone(), y.contract != "TOTAL", y.contract.clone())));
             let mut tb = Tbl::new(&["Underlying", "Contract", "Qty", "IV", "Δ shares", "Γ", "Θ $/day", "Vega $/vol-pt"])
@@ -423,6 +428,7 @@ impl<'a> Report<'a> {
                     r.contract.clone()
                 };
                 tb.push_grouped(vec![Cell::s(&r.und), Cell::s(contract), Cell::F(r.qty), Cell::of(r.iv), Cell::F(r.d), Cell::F(r.g), Cell::F(r.t), Cell::F(r.v)], &r.und, total);
+                tb.badge("Contract", if total { self.und_badge(&r.und) } else { self.exp_badge(&[r.sym.as_str()]) });
             }
             html_g = format!(
                 "<figure class=\"card wide\"><h3>Open option Greeks</h3><p class=\"sub\">Position Greeks from Alpaca snapshots, totalled per underlying: ▸ shows the contracts and shares behind a total. Δ in share-equivalents; Θ is dollars per day; vega is dollars per 1 vol point.</p>{}</figure>",
@@ -704,6 +710,7 @@ impl<'a> Report<'a> {
                     Cell::F(grp.greeks.delta.unwrap_or(f64::NAN)),
                     Cell::F(grp.greeks.theta.unwrap_or(f64::NAN)),
                 ]);
+                tb.badge("Legs", self.exp_badge(&grp.units.iter().map(|u| u.symbol.as_str()).collect::<Vec<_>>()));
             }
             let sum_loss = r.sum_max_loss();
             let n_strat = r.groups.iter().filter(|g| g.strategy != "Odd-lot shares").count();
@@ -859,6 +866,7 @@ impl<'a> Report<'a> {
                     Cell::F(grp.greeks.delta.unwrap_or(f64::NAN)),
                     Cell::F(grp.greeks.theta.unwrap_or(f64::NAN)),
                 ]);
+                tb.badge("Legs", self.exp_badge(&grp.units.iter().map(|u| u.symbol.as_str()).collect::<Vec<_>>()));
                 views.push(format!(
                     "<div class=\"interp-view\" id=\"{}\" hidden><p class=\"sub\">{}</p>{}{}</div>",
                     vid,
@@ -873,13 +881,14 @@ impl<'a> Report<'a> {
         }
         let more = if split { "" } else { " Legs with several contracts are kept whole here (too many contracts to split every way)." };
         format!(
-            "<figure class=\"card wide\"><h3>{}: {} way{} to read {} open leg{}{}</h3><p class=\"sub\">{}</p><label class=\"pick\">Interpretation <select class=\"interp\" data-box=\"ib_{}\">{}</select></label><div id=\"ib_{}\">{}</div><p class=\"note\">Every reading is the same legs, so total P&L is identical. What changes is how risk is grouped: per-group max loss and breakevens, and what you'd be left holding if you closed one group. Expiration curves value all legs at intrinsic, ignoring time value left on later-dated legs of calendars/diagonals.{}{}</p></figure>",
+            "<figure class=\"card wide\"><h3>{}: {} way{} to read {} open leg{}{}{}</h3><p class=\"sub\">{}</p><label class=\"pick\">Interpretation <select class=\"interp\" data-box=\"ib_{}\">{}</select></label><div id=\"ib_{}\">{}</div><p class=\"note\">Every reading is the same legs, so total P&L is identical. What changes is how risk is grouped: per-group max loss and breakevens, and what you'd be left holding if you closed one group. Expiration curves value all legs at intrinsic, ignoring time value left on later-dated legs of calendars/diagonals.{}{}</p></figure>",
             super::ticker(und),
             rs.len(),
             if rs.len() != 1 { "s" } else { "" },
             n_legs,
             if n_legs != 1 { "s" } else { "" },
             stock_note,
+            { let b = self.und_badge(und); if b.is_empty() { b } else { format!(" {}", b) } },
             head,
             i,
             opts.concat(),
@@ -978,4 +987,9 @@ pub fn closer(legs: &[(String, f64)], basis: f64, value: f64, orders: &[O::Pendi
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// The option symbols a strategy (cost group) still holds.
+fn a_ledger_syms(a: &crate::analysis::Analysis, cid: usize) -> Vec<&str> {
+    a.ledger.open_lots.iter().filter(|(_, l)| l.iter().any(|x| x.combo_id == Some(cid))).map(|(s, _)| s.as_str()).collect()
 }

@@ -52,7 +52,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       </div>
       <p id="scStatus" class="muted" role="status" aria-live="polite"></p>
       <div class="sscanwrap"><table class="sscant" hidden><thead><tr>
-        <th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th><th data-k="nat" class="num">Natural</th><th data-k="spr" class="num">Spread</th><th data-k="sprPct" class="num" title="Each leg's bid/ask width as a share of its mid, averaged over the legs">Spread %</th>
+        <th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="dte" class="num" title="Trading sessions to expiration: 0 on expiration day, 1 when it expires at the next session's close">DTE</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th><th data-k="nat" class="num">Natural</th><th data-k="spr" class="num">Spread</th><th data-k="sprPct" class="num" title="Each leg's bid/ask width as a share of its mid, averaged over the legs">Spread %</th>
         <th data-k="maxP" class="num">Max profit</th><th data-k="maxL" class="num">Max loss</th><th data-k="rr" class="num">Reward / risk</th>
         <th data-k="pop" class="num">Chance of profit</th><th data-k="ev" class="num">Expected P/L</th><th data-k="conf">Conflicts</th></tr></thead><tbody id="scRows"></tbody></table></div>
       <p class="fine">Defined-risk strategies only (the most you can lose is known), every listed expiration, quantity 1, every leg with a
@@ -181,6 +181,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
   <h3 id="ordTitle">Change limit price</h3>
   <p id="ordWhat" class="ordwhat"></p>
   <p id="ordRefs" class="muted"></p>
+  <p id="ordXwarn" class="xwarn" role="alert" hidden></p>
   <div class="ordrow">
     <label id="ordQtyRow" hidden>Shares<input id="ordQty" type="number" step="1" min="1" inputmode="numeric" autocomplete="off"></label>
     <label>Time in force<select id="ordTif"><option value="gtc">GTC: until filled or cancelled (90 days max)</option><option value="day">DAY: this session only</option></select></label>

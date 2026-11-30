@@ -242,3 +242,14 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .slegs td.down { color: var(--err); }
 @media (max-width: 900px) { #strat .sbody { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 640px) { #strat { padding: 14px; } }
+
+/* DTE<n> badges (as in the report: red at 0, brown at 1) and the order popup's warning for those */
+.xbadge { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 18px; white-space: nowrap; vertical-align: middle; }
+.xbadge.d0 { background: #d32f2f; color: #fff; }
+.xbadge.d1 { background: #a0522d; color: #fff; }
+.xbadge.dn { border: 1px solid var(--axis, #c3c2b7); color: var(--ink-2, #52514e); line-height: 16px; }
+.xwarn { margin: 10px 0; padding: 8px 12px; border-radius: 8px; color: #fff; font-weight: 600; }
+.xwarn.today { background: #d32f2f; }
+.xwarn.next { background: #a0522d; }
+.chip .xbadge.chipx { margin-left: 5px; font-size: 10.5px; line-height: 15px; padding: 0 5px; }
+.chip .xbadge.dn.chipx { line-height: 13px; }

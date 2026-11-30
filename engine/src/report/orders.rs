@@ -373,6 +373,8 @@ impl<'a> Report<'a> {
                 placed,
             ]);
             entry.push(r);
+            let ob = self.order_badge(o);
+            entry.badge("Legs", ob.clone());
             let mut r = head(exp_cell(o));
             r.extend([
                 price_cell(o, o.natural),
@@ -385,6 +387,7 @@ impl<'a> Report<'a> {
                 Cell::F(exp_profit(o)),
             ]);
             payoff.push(r);
+            payoff.badge("Legs", ob);
         }
         let legs_note = "<b>Legs</b>: blue = buy, red = sell, a quantity only when it isn't 1, each expiry written once.";
         parts.push(format!(
@@ -451,6 +454,7 @@ impl<'a> Report<'a> {
                 row.push(Cell::F(exp_profit(o)));
                 row.push(Cell::s(good_until));
                 ft.push(row);
+                ft.badge("Legs", self.order_badge(o));
                 continue;
             }
             let Some(f) = &o.fill else { continue };
@@ -471,6 +475,7 @@ impl<'a> Report<'a> {
             row.push(Cell::F(exp_profit(o)));
             row.push(Cell::s(if f.gtc { super::isod(f.last_day) } else { "end of session".into() }));
             ft.push(row);
+            ft.badge("Legs", self.order_badge(o));
         }
         if !ft.rows.is_empty() {
             parts.push(format!(
@@ -558,10 +563,11 @@ impl<'a> Report<'a> {
         }
         let n = os.len();
         format!(
-            "<figure class=\"card wide\"><h3>{}: {} open order{}</h3><label class=\"pick\">Order <select class=\"interp\" data-box=\"oub_{}\">{}</select></label><div id=\"oub_{}\">{}</div><p class=\"note\">P&amp;L at your limit price, fees excluded. Expiration curves value every leg at intrinsic (later-dated legs of calendars/diagonals are approximated). The dotted curve is the estimated value at {} from the re-pricing inputs. Where you already hold the underlying or options on it, click “Current position” or “Position + order” in the legend to add your position and the combined result after the fill.</p></figure>",
+            "<figure class=\"card wide\"><h3>{}: {} open order{}{}</h3><label class=\"pick\">Order <select class=\"interp\" data-box=\"oub_{}\">{}</select></label><div id=\"oub_{}\">{}</div><p class=\"note\">P&amp;L at your limit price, fees excluded. Expiration curves value every leg at intrinsic (later-dated legs of calendars/diagonals are approximated). The dotted curve is the estimated value at {} from the re-pricing inputs. Where you already hold the underlying or options on it, click “Current position” or “Position + order” in the legend to add your position and the combined result after the fill.</p></figure>",
             super::ticker(und),
             n,
             if n != 1 { "s" } else { "" },
+            { let b = self.und_badge(und); if b.is_empty() { b } else { format!(" {}", b) } },
             gi,
             opts.concat(),
             gi,
@@ -794,11 +800,16 @@ impl<'a> Report<'a> {
             return;
         }
         let mut parts = Vec::new();
+        // each open option position's DTE badge (trading sessions to expiration), and each underlying's soonest
+        let xb: std::collections::HashMap<String, String> = op.iter().map(|x| (x.symbol.clone(), self.exp_badge(&[x.symbol.as_str()]))).collect();
+        let ub: std::collections::HashMap<String, String> = op.iter().map(|x| (x.underlying.clone(), self.und_badge(&x.underlying))).collect();
+        let dte: std::collections::HashMap<String, i64> = op.iter().filter_map(|x| crate::occ::parse_occ(&x.symbol).map(|c| (x.symbol.clone(), self.dte_sessions(c.expiry)))).collect();
+        let xb_txt = |sym: &str| dte.get(sym).map(|n| format!(" · DTE{}", n)).unwrap_or_default();
         // unrealized against what closing each position is measured by (its cost group's cash in), as in the tables
         let upl_of = |x: &crate::analysis::OpenPos| x.market_value - a.close_basis(&[(x.symbol.clone(), x.qty)]);
         let mut p: Vec<_> = op.iter().filter(|x| !x.unrealized_pl.is_nan() && !upl_of(x).is_nan()).collect();
         p.sort_by(|x, y| upl_of(x).partial_cmp(&upl_of(y)).unwrap());
-        let data = vec![json!({"type": "bar", "orientation": "h", "y": p.iter().map(|x| leg(&x.symbol)).collect::<Vec<_>>(),
+        let data = vec![json!({"type": "bar", "orientation": "h", "y": p.iter().map(|x| format!("{}{}", leg(&x.symbol), xb_txt(&x.symbol))).collect::<Vec<_>>(),
             "x": jvec(&p.iter().map(|x| upl_of(x)).collect::<Vec<_>>(), 2),
             "marker": {"color": p.iter().map(|x| pn(upl_of(x))).collect::<Vec<_>>()}, "showlegend": false,
             "customdata": p.iter().map(|x| { let b = x.market_value - upl_of(x); json!([jr(x.market_value, 4), jr(if b != 0.0 { upl_of(x) / b.abs() } else { 0.0 }, 4)]) }).collect::<Vec<_>>(),
@@ -869,6 +880,7 @@ impl<'a> Report<'a> {
         let mut st = mk();
         for x in op.iter().filter(|x| !x.is_option) {
             st.push(row(x));
+            st.badge("Symbol", xb[&x.symbol].clone());
         }
         if !st.rows.is_empty() {
             parts.push(format!(
@@ -912,8 +924,10 @@ impl<'a> Report<'a> {
                     und,
                     true,
                 );
+                ot.badge("Symbol", ub.get(*und).cloned().unwrap_or_default());
                 for x in xs {
                     ot.push_grouped(row(x), und, false);
+                    ot.badge("Symbol", xb[&x.symbol].clone());
                 }
             }
             parts.push(format!(
@@ -987,6 +1001,7 @@ impl<'a> Report<'a> {
                         r[0] = Cell::s(format!("{} {}", und, short(&xs[0].symbol)));
                     }
                     nt.push(r);
+                    nt.badge("Symbol", xb.get(&xs[0].symbol).cloned().unwrap_or_default());
                     continue;
                 }
                 let opts: Vec<(String, f64)> = xs.iter().filter(|x| x.is_option && x.qty.fract() == 0.0).map(|x| (x.symbol.clone(), x.qty)).collect();
@@ -1002,8 +1017,10 @@ impl<'a> Report<'a> {
                     und,
                     true,
                 );
+                nt.badge("Symbol", ub.get(*und).cloned().unwrap_or_default());
                 for x in xs {
                     nt.push_grouped(row(x), und, false);
+                    nt.badge("Symbol", xb.get(&x.symbol).cloned().unwrap_or_default());
                 }
             }
             parts.push(format!(
@@ -1097,6 +1114,7 @@ impl<'a> Report<'a> {
                     _ => Cell::F(pnl),
                 },
             ]);
+            tb.badge("Legs", self.exp_badge(&closed_legs.iter().map(|x| x.0.as_str()).collect::<Vec<_>>()));
         }
         if tb.rows.is_empty() {
             return None;

@@ -103,6 +103,34 @@ const el = (tag, attrs = {}, ...kids) => {
   return e;
 };
 
+// DTE in trading sessions, from the report's today and market holidays (#exp-days): 0 on expiration day,
+// 1 when it expires at the next session's close (weekends and NYSE holidays skipped). null before a report.
+export function expDays() {
+  try { return JSON.parse(document.getElementById('exp-days')?.textContent || 'null'); } catch (_) { return null; }
+}
+export function sessionsTo(exp) {
+  const d = expDays();
+  if (!d || !exp) return null;
+  const hol = new Set(d.holidays || []);
+  const end = Date.parse(exp + 'T12:00:00Z');
+  let t = Date.parse(d.today + 'T12:00:00Z'), n = 0;
+  while (t < end) {
+    t += 864e5;
+    const day = new Date(t), wd = day.getUTCDay();
+    if (wd !== 0 && wd !== 6 && !hol.has(day.toISOString().slice(0, 10))) n++;
+  }
+  return n;
+}
+// the DTE<n> badge of an open option position or order (red at 0, brown at 1), as the report shows it
+export function dteBadge(exp) {
+  const n = sessionsTo(exp);
+  if (n === null) return null;
+  const when = n === 0 ? "expires at today's close" : n === 1 ? "expires at the next trading session's close" : `${n} trading sessions to expiration`;
+  return el('span', { class: `xbadge ${n === 0 ? 'd0' : n === 1 ? 'd1' : 'dn'}`, title: `${when} (${exp})`, text: `DTE${n}` });
+}
+const expOfSym = (sym) => { const m = OCC.exec(sym || ''); return m ? `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}` : null; };
+const soonest = (exps) => exps.filter(Boolean).sort()[0] || null;
+
 /**
  * acct: { api() -> Alpaca | null, data: market-data base URL, positions() -> Alpaca positions,
  *         place(order, ref) -> opens the order popup for a new opening order }
@@ -249,6 +277,11 @@ export function initStrategies(loadScript, acct) {
       const tip = [];
       if (posN[s]) { b.append(el('span', { class: 'sbadge pos', text: String(posN[s]) })); tip.push(`${posN[s]} open option position${posN[s] > 1 ? 's' : ''}`); }
       if (counts[s]) { b.append(el('span', { class: 'sbadge', text: String(counts[s]) })); tip.push(`${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`); }
+      // the soonest expiration among its open option positions and open option orders
+      const exps = [...(acct.positions() || []).map((p) => p.symbol), ...(acct.orders?.() || []).flatMap((o) => (o.legs?.length ? o.legs : [o]).map((l) => l.symbol))]
+        .filter((x) => OCC.exec(x || '')?.[1] === s).map(expOfSym);
+      const xb = dteBadge(soonest(exps));
+      if (xb) { xb.classList.add('chipx'); b.append(xb); }
       if (tip.length) b.title = tip.join(', ');
       b.setAttribute('aria-pressed', String(s === st.und));
       b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
@@ -303,7 +336,7 @@ export function initStrategies(loadScript, acct) {
       }
       const exp = x.exps.length === 1 ? expLabel(x.exps[0]) : x.exps.map(expLabel).join(' / ');
       const mkt = mid === null ? 'no quote now' : `now mid ${dcTxt(mid)} · natural ${dcTxt(nat)}`;
-      const li = el('li', {}, el('div', { class: 'soline' }, el('b', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty}` }),
+      const li = el('li', {}, el('div', { class: 'soline' }, el('b', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty}` }, ...[dteBadge(soonest(x.exps))].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
         el('span', { class: 'muted', text: `limit ${dcTxt(x.net)} ${x.tif} · ${mkt}` })));
       const editing = st.order?.id === x.id;
       li.classList.toggle('on', editing);
@@ -386,7 +419,7 @@ export function initStrategies(loadScript, acct) {
       const name = m ? (m.pick.id === 'custom' ? 'Custom' : nameOf(m.pick, m.side)) : 'Custom';
       const upl = Number.isFinite(x.upl) ? x.upl : null;
       const li = el('li', {}, el('div', { class: 'soline' },
-        el('b', { text: `${name} · ${legTxtP(x.legs)} · ${expLabel(x.exp)} · ×${x.qty}` }),
+        el('b', { text: `${name} · ${legTxtP(x.legs)} · ${expLabel(x.exp)} · ×${x.qty}` }, ...[dteBadge(x.exp)].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
         el('span', { class: 'muted' }, `cost ${usd(x.basis, 0)} · value ${usd(x.value, 0)} · `,
           el('span', { class: upl === null ? '' : upl >= 0 ? 'gain' : 'loss', text: `P/L ${upl === null ? '–' : (upl >= 0 ? '+' : '') + usd(upl, 0)}` }),
           ` · close now: mid ${dcTxt(mid)}, natural ${dcTxt(nat)}${x.stock ? ' (options only)' : ''}`)));
@@ -1199,7 +1232,7 @@ export function initStrategies(loadScript, acct) {
             const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
             if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
           }
-          out.push({ id: s0.id, side, exp, ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
+          out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
             rr: a.maxP === null ? Infinity : a.maxP / -a.maxL, pop, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
@@ -1289,7 +1322,7 @@ export function initStrategies(loadScript, acct) {
     }
     $('scRows').replaceChildren(...rows.map((r) => {
       const tr = el('tr', { tabindex: '0', title: 'Load into the builder' },
-        el('td', { text: r.name }), el('td', { text: expLabel(r.exp) }), el('td', { text: r.strikes }),
+        el('td', { text: r.name }), el('td', { text: expLabel(r.exp) }), el('td', { class: 'num', text: r.dte === null ? '–' : String(r.dte) }), el('td', { text: r.strikes }),
         el('td', { class: 'num', text: dcTxt(r.net) }),
         el('td', { class: 'num', text: dcTxt(r.nat) }),
         el('td', { class: 'num', text: usd(r.spr, 0) }),
@@ -1323,7 +1356,7 @@ export function initStrategies(loadScript, acct) {
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
-      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['name', 'exp', 'strikes'].includes(th.dataset.k) ? 1 : -1);
+      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['name', 'exp', 'dte', 'strikes'].includes(th.dataset.k) ? 1 : -1);
       sc.key = th.dataset.k; renderScan();
     });
   }

@@ -6,7 +6,7 @@ mod orders;
 mod overview;
 mod trades;
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Map, Value};
 
 use crate::analysis::Analysis;
@@ -107,14 +107,22 @@ pub struct Tbl<'a> {
     /// Collapsible groups, parallel to ``rows`` (empty = none): (group key, is the group's summary row).
     /// The summary row shows with an expand button; the group's other rows stay hidden until expanded.
     pub groups: Vec<Option<(String, bool)>>,
+    /// HTML shown after a cell's content: (row, column) -> badge (see `Tbl::badge`)
+    pub badges: std::collections::HashMap<(usize, String), String>,
 }
 
 impl<'a> Tbl<'a> {
     pub fn new(cols: &[&str]) -> Tbl<'a> {
-        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![] }
+        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default() }
+    }
+    /// A badge (HTML, e.g. `exp_badge`) after column `col` of the last row pushed; empty = none.
+    pub fn badge(&mut self, col: &str, html: String) {
+        if !html.is_empty() && !self.rows.is_empty() {
+            self.badges.insert((self.rows.len() - 1, col.to_string()), html);
+        }
     }
     pub fn with_cols(cols: Vec<String>) -> Tbl<'a> {
-        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![] }
+        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default() }
     }
     pub fn f(mut self, col: &str, f: impl Fn(&Cell) -> String + 'a) -> Self {
         self.fmt.push((col.to_string(), Box::new(f)));
@@ -431,6 +439,10 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
                     esc(id), esc(refs), html),
                 _ => html,
             };
+            let html = match t.badges.get(&(ri, c.clone())) {
+                Some(b) => format!("{} {}", html, b),
+                None => html,
+            };
             let html = if ci == 0 { format!("{}{}", std::mem::take(&mut toggle), html) } else { html };
             body.push_str(&format!("<td data-v=\"{}\"{}>{}</td>", esc(&raw), cls, html));
         }
@@ -589,6 +601,72 @@ impl<'a> Report<'a> {
         util::ny_date(&self.now)
     }
 
+    /// The trading day after today (weekends and NYSE holidays skipped).
+    pub fn next_session(&self) -> NaiveDate {
+        let mut d = self.today() + chrono::Duration::days(1);
+        while !crate::reprice::is_trading_day(d) {
+            d += chrono::Duration::days(1);
+        }
+        d
+    }
+
+    /// Trading sessions left to expiration `exp`: 0 on expiration day (or after), 1 when it expires at the
+    /// next session's close (weekends and NYSE holidays skipped), and so on.
+    pub fn dte_sessions(&self, exp: NaiveDate) -> i64 {
+        let mut d = self.today();
+        let mut n = 0;
+        while d < exp {
+            d += chrono::Duration::days(1);
+            if crate::reprice::is_trading_day(d) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// A "DTE<n>" badge for an open option position or order expiring `exp`: red at DTE0, brown at DTE1,
+    /// neutral after. "" without an expiration.
+    pub fn exp_badge_on(&self, exp: Option<NaiveDate>) -> String {
+        let Some(e) = exp else { return String::new() };
+        let n = self.dte_sessions(e);
+        let cls = match n { 0 => "d0", 1 => "d1", _ => "dn" };
+        let when = match n { 0 => "expires at today's close".to_string(), 1 => "expires at the next trading session's close".to_string(), _ => format!("{} trading sessions to expiration", n) };
+        format!("<span class=\"xbadge {}\" title=\"{} ({})\">DTE{}</span>", cls, when, e.format("%a %m/%d"), n)
+    }
+
+    /// The badge for the soonest expiration among option symbols (any, e.g. an order's legs).
+    pub fn sym_badge(&self, syms: &[&str]) -> String {
+        self.exp_badge_on(syms.iter().filter_map(|s| crate::occ::parse_occ(s).map(|c| c.expiry)).min())
+    }
+
+    /// An open order's badge: its soonest-expiring option leg.
+    pub fn order_badge(&self, o: &crate::orders::PendingOrder) -> String {
+        self.sym_badge(&o.legs.iter().map(|l| l.symbol.as_str()).collect::<Vec<_>>())
+    }
+
+    /// The badge for the soonest-expiring of these held option symbols (only those still open).
+    pub fn exp_badge(&self, syms: &[&str]) -> String {
+        let held: std::collections::HashSet<&str> = self.a.open_positions.iter().filter(|p| p.qty != 0.0).map(|p| p.symbol.as_str()).collect();
+        let held: Vec<&str> = syms.iter().copied().filter(|s| held.contains(*s)).collect();
+        self.sym_badge(&held)
+    }
+
+    /// The badge for an underlying: its soonest-expiring open option position or open option order leg.
+    pub fn und_badge(&self, und: &str) -> String {
+        let mut syms: Vec<&str> = self.a.open_positions.iter().filter(|p| p.underlying == und && p.is_option && p.qty != 0.0).map(|p| p.symbol.as_str()).collect();
+        for o in &self.a.bundle.orders {
+            let legs: Vec<&Value> = match o.get("legs").and_then(|l| l.as_array()).filter(|l| !l.is_empty()) { Some(l) => l.iter().collect(), None => vec![o] };
+            for l in legs {
+                if let Some(sym) = l.get("symbol").and_then(|v| v.as_str()) {
+                    if crate::occ::parse_occ(sym).map(|c| c.underlying == und).unwrap_or(false) {
+                        syms.push(sym);
+                    }
+                }
+            }
+        }
+        self.sym_badge(&syms)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fig(&mut self, fid: &str, data: Vec<Value>, layout: Value, height: i64, note: &str, title: &str, subtitle: &str, wide: bool) -> String {
         let shown = data.iter().filter(|d| d.get("showlegend") != Some(&Value::Bool(false))).count();
@@ -685,6 +763,16 @@ impl<'a> Report<'a> {
             if let Some(last) = self.sections.last_mut() {
                 last.2.push_str(&format!("<script type=\"application/json\" id=\"rp-data\">{}</script>", js));
             }
+        }
+        // today, the next trading day and market holidays (NY), for the web app's DTE badges and order warnings
+        let hol: Vec<String> = (0..800)
+            .map(|k| self.today() + chrono::Duration::days(k))
+            .filter(|d| d.weekday().number_from_monday() <= 5 && !crate::reprice::is_trading_day(*d))
+            .map(|d| format!("\"{}\"", d))
+            .collect();
+        let days = format!("<script type=\"application/json\" id=\"exp-days\">{{\"today\":\"{}\",\"next\":\"{}\",\"holidays\":[{}]}}</script>", self.today(), self.next_session(), hol.join(","));
+        if let Some(last) = self.sections.last_mut() {
+            last.2.push_str(&days);
         }
         let nav: String = self.sections.iter().map(|(sid, t, _)| format!("<a href=\"#{}\" data-tab=\"{}\">{}</a>", sid, sid, esc(t))).collect();
         let body: String = self.sections.iter().map(|(sid, t, b)| format!("<section id=\"{}\" class=\"tab\"><h2>{}</h2>{}</section>", sid, esc(t), b)).collect();

@@ -2,7 +2,7 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
-import { initStrategies } from './strategies.js';
+import { initStrategies, sessionsTo, expDays } from './strategies.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -1342,6 +1342,27 @@ function buyOrderFrom(d) {
   return { id: null, synthetic: true, buyNew: true, order_class: 'simple', symbol: sym, side: 'buy', position_intent: 'buy_to_open',
     type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty) };
 }
+// An order's opening option legs at DTE0 (expiring at today's close: red) or DTE1 (the next trading
+// session's: brown), counted as the DTE badges are: the warning the order popup shows, or null.
+function expWarning(o) {
+  let worst = null;
+  for (const l of (o.legs?.length ? o.legs : [o])) {
+    if (!(/_to_open$/.test(l.position_intent || '') || (!l.position_intent && o.opening))) continue;
+    const m = OCC.exec(l.symbol || '');
+    if (!m) continue;
+    const exp = `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`;
+    const n = sessionsTo(exp);
+    if (n === null || n > 1 || (worst && worst.n < n)) continue;
+    const what = `${m[2].slice(2, 4)}/${m[2].slice(4, 6)} ${+m[4] / 1000}${m[3]}`;
+    worst = worst && worst.n === n ? { ...worst, what: [...worst.what, what] } : { n, exp, what: [what] };
+  }
+  if (!worst) return null;
+  const today = expDays()?.today;
+  const tomorrow = today && new Date(Date.parse(today + 'T12:00:00Z') + 864e5).toISOString().slice(0, 10) === worst.exp;
+  const when = worst.n === 0 ? 'today' : tomorrow ? 'tomorrow' : new Date(worst.exp + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
+  const many = worst.what.length > 1;
+  return { cls: worst.n === 0 ? 'today' : 'next', text: `⚠ DTE${worst.n}: this order opens ${worst.what.join(', ')}, which expire${many ? '' : 's'} ${when} at ${worst.n === 0 ? "today's" : 'the next trading session\u2019s'} close.` };
+}
 function openOrderDialog(d, place = false) {
   if (typeof d.id !== 'string') return;
   let o, swapOf = null;
@@ -1406,6 +1427,12 @@ function openOrderDialog(d, place = false) {
   const refs = [[o.synthetic ? null : place ? 'was' : 'now', mleg ? lim : (o.side === 'sell' ? -lim : lim)], ['mid', num(ref.mid)], ['natural', num(ref.natural)], ['est.', num(ref.est)]]
     .filter(([k, v]) => k !== null && v !== null).map(([k, v]) => `${k} ${dc(v, true)}`);
   $('ordRefs').textContent = refs.join(' · ');
+  // an order that opens contracts expiring today or on the next trading day: say so, loudly
+  {
+    const x = expWarning(o);
+    $('ordXwarn').hidden = !x;
+    if (x) { $('ordXwarn').className = 'xwarn ' + x.cls; $('ordXwarn').textContent = x.text; }
+  }
   // a clicked natural / estimate price prefills the input (debit positive, like the report shows it)
   let pre = num(ref.prefill);
   if (pre !== null && !mleg) pre = Math.abs(pre);
