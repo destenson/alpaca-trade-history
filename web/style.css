@@ -82,6 +82,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 .linkbtn { font: inherit; font-size: 12px; color: var(--accent, var(--ink-2)); background: none; border: 0; padding: 0 0 0 6px;
   cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 .linkbtn:hover { color: var(--ink); }
+.updnote { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
 
 /* change an order's limit price */
 #ordDlg { width: min(460px, calc(100vw - 32px)); border: 1px solid var(--ring); border-radius: 12px; padding: 18px 20px;

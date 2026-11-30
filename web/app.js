@@ -739,8 +739,10 @@ async function checkForUpdate() {
   }
   return true;
 }
-// Opened or reloaded into an old copy of the page: go to the live one right away, unless keys are being
+// Opened or reloaded into an old copy of the page: go to the live one right away, unless keys have been
 // typed (they'd be lost) or a report is loading from keys held only in this tab. One try per build.
+let keysTyped = false;
+for (const id of ['form', 'unlockForm']) $(id).addEventListener('input', () => { keysTyped = true; });
 (async () => {
   const here = new URL(location.href);
   const tried = here.searchParams.get('b');
@@ -750,11 +752,22 @@ async function checkForUpdate() {
     return;
   }
   if (tried === nb) return;                         // the new page didn't come: don't loop; the usual checks offer it later
-  const typing = ['key', 'secret', 'pass', 'unlockPass'].some((id) => $(id) && $(id).value && $(id) === document.activeElement);
-  const busy = !$('progress').hidden && $('lock').hidden;
-  if (typing || busy || !$('result').hidden) { checkForUpdate(); return; }
   pendingBuild = nb;
-  reloadForUpdate();
+  const busy = !$('progress').hidden && $('lock').hidden;
+  if (!keysTyped && !busy && $('result').hidden) { reloadForUpdate(); return; }
+  if (!$('result').hidden) { checkForUpdate(); return; }
+  // still on the form or loading: offer the update where it can be seen (the report's status line isn't yet)
+  const note = document.createElement('p');
+  note.className = 'updnote';
+  note.textContent = 'A new version of this page is live. ';
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'linkbtn'; b.textContent = 'Reload to update';
+  b.title = 'Reload the page; keys typed here but not saved will need to be entered again';
+  b.onclick = reloadForUpdate;
+  note.append(b);
+  document.querySelector('main').prepend(note);
+  new MutationObserver((_, mo) => { if (!$('result').hidden) { note.remove(); mo.disconnect(); checkForUpdate(); } })
+    .observe($('result'), { attributes: true, attributeFilter: ['hidden'] });
 })();
 // backup for a tab left open: look for a new version every few minutes (reloads by itself when it can)
 setInterval(() => { if (!$('result').hidden) checkForUpdate(); }, 5 * 60e3);
