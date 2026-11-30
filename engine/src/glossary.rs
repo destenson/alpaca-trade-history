@@ -44,6 +44,7 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Cost" => "What you paid (red) or received (blue) to open these legs, fees included.",
         "Strategy" => "How legs opened together on one underlying are grouped and named (verticals, condors, …).",
         "DTE" => "Days to expiration (at entry for closed strategies; until expiry for orders).",
+        "DTE (open)" => "Days to expiration when the strategy was opened.",
         "Net premium" => "Cash at entry: blue = credit received, red = debit paid, fees included.",
         "Max risk" => "Most the strategy could lose at entry (debit paid, or spread width minus credit).",
         "Outcome" => "How the strategy ended: closed, expired, assigned, exercised, rolled, or still open.",

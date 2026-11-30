@@ -189,7 +189,7 @@ impl<'a> Report<'a> {
 
         parts.push(self.open_options());
 
-        let mut tb = Tbl::new(&["Opened", "Underlying", "Strategy", "Legs", "DTE", "Net premium", "Max risk", "Outcome", "Days", "P&L", "P&L if filled", "Return on risk"])
+        let mut tb = Tbl::new(&["Opened", "Underlying", "Strategy", "Legs", "DTE (open)", "Net premium", "Max risk", "Outcome", "Days", "P&L", "P&L if filled", "Return on risk"])
             .f("Net premium", super::fm(true, 2))
             .f("Max risk", super::fm(false, 2))
             .f("Days", super::fnum(1))
