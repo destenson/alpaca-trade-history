@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::jv;
-use crate::ledger::{allocate_fees, build_ledger, max_risk, normalize, Kind, Ledger, Trade};
+use crate::ledger::{allocate_fees, build_ledger, classify, max_risk, normalize, Combo, Kind, Ledger, Trade};
 use crate::metrics::{self as m, BenchFrame, Drawdown, EqFrame, Month, PerfStats, Rolling, StatInput};
 use crate::occ::{parse_occ, underlying_of};
 use crate::util::{self, cummax, ny_date, Ts, NAN};
@@ -387,13 +387,41 @@ fn combos(ledger: &Ledger, open_pos: &[OpenPos], b: &Bundle, start_d: Option<Nai
             }
         }
     }
+    // what each combo still holds, and the cash its already-closed lots brought back: a partly closed
+    // strategy is shown as the legs still held (what Alpaca lists), not the legs it opened with
+    let mut held: HashMap<usize, IndexMap<String, f64>> = HashMap::new();
+    for (sym, lots) in &ledger.open_lots {
+        for l in lots {
+            let Some(cid) = l.combo_id else { continue };
+            *held.entry(cid).or_default().entry(sym.clone()).or_insert(0.0) += l.qty;
+        }
+    }
+    let mut close_cash: HashMap<usize, f64> = HashMap::new();
+    for ct in &ledger.closed {
+        let Some(cid) = ct.combo_id else { continue };
+        let sgn = if ct.long { 1.0 } else { -1.0 };
+        *close_cash.entry(cid).or_insert(0.0) += sgn * ct.qty * ct.close_price * ct.multiplier;
+    }
     let mut und_px: HashMap<String, Option<m::Closes>> = HashMap::new();
     for c in &ledger.combos {
         und_px.entry(c.underlying.clone()).or_insert_with(|| m::bar_closes(&b.bars, &c.underlying));
     }
     let mut rows = Vec::new();
-    for c in &ledger.combos {
-        let cid = c.id;
+    for c0 in &ledger.combos {
+        let cid = c0.id;
+        let rest: Option<Combo> = held.get(&cid).and_then(|h| {
+            let legs: IndexMap<String, f64> =
+                c0.legs.keys().filter_map(|s| h.get(s).filter(|q| q.abs() > 1e-9).map(|q| (s.clone(), *q))).collect();
+            if legs.is_empty() || (legs.len() == c0.legs.len() && legs.iter().all(|(s, q)| (c0.legs[s] - q).abs() < 1e-9)) {
+                return None;
+            }
+            let mut r = c0.clone();
+            r.legs = legs;
+            r.open_cash = c0.open_cash + close_cash.get(&cid).copied().unwrap_or(0.0);
+            r.strategy = classify(&r);
+            Some(r)
+        });
+        let c = rest.as_ref().unwrap_or(c0);
         let exps: Vec<NaiveDate> = c.legs.keys().filter_map(|s| parse_occ(s).map(|k| k.expiry)).collect();
         let open_d = ny_date(&c.open_time);
         let is_open = open_qty.get(&cid).copied().unwrap_or(0.0) > 1e-9;

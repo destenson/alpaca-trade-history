@@ -168,3 +168,24 @@ fn butterfly_needs_one_two_one() {
     assert_eq!(c(&[("SPCX261209P00142000", -1.0), ("SPCX261209P00145000", 2.0), ("SPCX261209P00148000", -1.0)]), "Short butterfly");
     assert_eq!(c(&[("SPCX261209P00142000", 1.0), ("SPCX261209P00145000", -2.0), ("SPCX261209P00149000", 1.0)]), "Long butterfly");
 }
+
+/// A strategy with one leg closed shows what's still held: ANT bear put spread −82.5P/+83P after the
+/// 82.5P is bought back is a long 83P, carrying the cash taken so far ($27 debit + $43 to buy back).
+#[test]
+fn partly_closed_strategy_shows_legs_still_held() {
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2026-11-02", "net_amount": "10000"}),
+        fill("2026-11-25T17:34:30Z", "ANT261204P00082500", "sell", 1.0, 4.90, Some("a")),
+        fill("2026-11-25T17:34:30Z", "ANT261204P00083000", "buy", 1.0, 5.17, Some("b")),
+        fill("2026-11-30T17:10:43Z", "ANT261204P00082500", "buy", 1.0, 0.43, Some("c")),
+    ];
+    let b = json!({"activities": acts, "positions": [{"symbol": "ANT261204P00083000", "asset_class": "us_option", "qty": "1",
+                   "avg_entry_price": "5.17", "current_price": "0.5", "market_value": "50", "cost_basis": "517"}]});
+    let bundle = alpaca_engine::bundle_from_json(&b);
+    let a = alpaca_engine::analysis::run(bundle, &[], 120.0, None, 0.0);
+    let open: Vec<_> = a.combos.iter().filter(|r| r.is_open).collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].strategy, "Long put");
+    assert!(open[0].legs.contains("83P") && !open[0].legs.contains("82.5P"), "{}", open[0].legs);
+    assert!(approx(open[0].max_risk, 70.0), "{}", open[0].max_risk);
+}
