@@ -29,12 +29,13 @@ butterflies, iron condors/butterflies, reverse condors, double verticals, ratio 
 
 ## Options strategy explorer
 
-The **Strategy explorer** button at the top of the web app opens a chooser of common strategies (long/short
+In the web app, the report has a **Strategy explorer** tab: a chooser of common strategies (long/short
 calls and puts, verticals, covered call, protective put, collar, straddles, strangles, iron condor and
 butterfly, call butterfly, ratio spread, risk reversal) with a full-width P/L-at-expiration chart: profit
 and loss zones, breakevens, max profit/loss, reward/risk, and a dotted estimate of today's value. Strikes
 come from the underlying price and a strike spacing, premiums from Black-Scholes at the IV and days to
-expiry you enter; any strike or premium can be typed over. It needs no account and calls no API.
+expiry you enter; any strike or premium can be typed over. It calls no API, and it isn't part of the
+downloaded report files.
 
 ## Using it
 
@@ -106,8 +107,9 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
   page (its styles scoped to the report box), so it runs with the page's access. Both the full and the
   shareable report can be downloaded; a downloaded file has no keys and can't send orders.
 * **Updates**: every build gets new file names (`app.js?v=<build>`, `engine-<build>.wasm`), so a
-  browser reload never runs a stale cached copy. The open page also checks for a newer deployment on
-  **Refresh** and when you return to the tab, and reloads into it (back to the same report tab when kept
+  browser reload never runs a stale cached copy. On opening, the page checks for a newer deployment (bypassing the browser's and GitHub's
+  caches, which keep `index.html` for up to 10 minutes) and moves to it by itself, so a plain reload
+  is always enough. It also checks on **Refresh** and when you return to the tab, and reloads into it (back to the same report tab when kept
   unlocked; otherwise it offers a reload button).
 * **Deploy**: `.github/workflows/pages.yml` runs the engine's tests, builds the site with
   `python3 scripts/build_site.py site` (needs `rustup target add wasm32-unknown-unknown`), and publishes it. One-time setup: repo **Settings → Pages →

@@ -691,20 +691,32 @@ try {                     // restored after an automatic reload for a new versio
 // reload into it: straight back to the report if this device is kept unlocked, otherwise offer a button
 // (reloading would drop keys held only in this tab's memory).
 const MY_BUILD = new URL(import.meta.url).searchParams.get('v');
-async function newerBuild() {
-  if (!MY_BUILD) return false;          // local preview without build stamps
+// GitHub Pages lets browsers and its CDN keep index.html for up to 10 minutes, so a plain reload can bring
+// back the old page. The manifest is fetched past both caches, and an update loads the page under a new
+// URL (?b=<build>), which neither cache has seen.
+async function liveBuild() {
+  if (!MY_BUILD) return null;           // local preview without build stamps
   try {
-    const m = await (await fetch('manifest.json', { cache: 'no-store' })).json();
-    return Boolean(m.build) && m.build !== MY_BUILD;
-  } catch (e) { return false; }
+    const m = await (await fetch(`manifest.json?t=${Date.now()}`, { cache: 'no-store' })).json();
+    return typeof m.build === 'string' && /^[0-9a-f]{6,40}$/.test(m.build) ? m.build : null;
+  } catch (e) { return null; }
 }
+async function newerBuild() {
+  const b = await liveBuild();
+  return b && b !== MY_BUILD ? b : null;
+}
+let pendingBuild = null;
 function reloadForUpdate() {
   try { sessionStorage.setItem('aa-resume', JSON.stringify({ tab: currentTab, view: currentView, y: Math.round(scrollY) })); } catch (e) { /* ignore */ }
-  location.reload();
+  const u = new URL(location.href);
+  if (pendingBuild) u.searchParams.set('b', pendingBuild); else u.searchParams.set('b', String(Date.now()));
+  location.replace(u.href);
 }
 let reloadWhenIdle = false;
 async function checkForUpdate() {
-  if (refreshing || !(await newerBuild())) return false;
+  const nb = refreshing ? null : await newerBuild();
+  if (!nb) return false;
+  pendingBuild = nb;
   const st = $('refreshStatus');
   if (st.querySelector('.linkbtn')) return true;       // already offered
   st.classList.remove('err');
@@ -727,6 +739,36 @@ async function checkForUpdate() {
   }
   return true;
 }
+// Opened or reloaded into an old copy of the page: go to the live one right away, unless keys have been
+// typed (they'd be lost) or a report is loading from keys held only in this tab. One try per build.
+let keysTyped = false;
+for (const id of ['form', 'unlockForm']) $(id).addEventListener('input', () => { keysTyped = true; });
+(async () => {
+  const here = new URL(location.href);
+  const tried = here.searchParams.get('b');
+  const nb = await newerBuild();
+  if (!nb) {
+    if (tried && MY_BUILD) { here.searchParams.delete('b'); history.replaceState(history.state, '', here.href); }
+    return;
+  }
+  if (tried === nb) return;                         // the new page didn't come: don't loop; the usual checks offer it later
+  pendingBuild = nb;
+  const busy = !$('progress').hidden && $('lock').hidden;
+  if (!keysTyped && !busy && $('result').hidden) { reloadForUpdate(); return; }
+  if (!$('result').hidden) { checkForUpdate(); return; }
+  // still on the form or loading: offer the update where it can be seen (the report's status line isn't yet)
+  const note = document.createElement('p');
+  note.className = 'updnote';
+  note.textContent = 'A new version of this page is live. ';
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'linkbtn'; b.textContent = 'Reload to update';
+  b.title = 'Reload the page; keys typed here but not saved will need to be entered again';
+  b.onclick = reloadForUpdate;
+  note.append(b);
+  document.querySelector('main').prepend(note);
+  new MutationObserver((_, mo) => { if (!$('result').hidden) { note.remove(); mo.disconnect(); checkForUpdate(); } })
+    .observe($('result'), { attributes: true, attributeFilter: ['hidden'] });
+})();
 // backup for a tab left open: look for a new version every few minutes (reloads by itself when it can)
 setInterval(() => { if (!$('result').hidden) checkForUpdate(); }, 5 * 60e3);
 // coming back to the page: a new version of the app if there is one, otherwise fresh data (updated in place)
@@ -926,6 +968,7 @@ const host = {
   onTab(id) {
     const switched = currentTab !== id;
     currentTab = id;
+    strategies.shown(id);
     if (switched) autoRefresh();
   },
   editOrder: (d) => openOrderDialog(d),
@@ -954,6 +997,7 @@ function styleEl(id) {
   if (!el) { el = document.createElement('style'); el.id = id; document.head.append(el); }
   return el;
 }
+const strategies = initStrategies(loadScript);
 let renderSeq = 0;
 async function render(html) {
   const seq = ++renderSeq;
@@ -974,6 +1018,7 @@ async function render(html) {
   if (styleEl('report-css').textContent !== css) styleEl('report-css').textContent = css;
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
+  strategies.mount(box);                            // the strategy explorer tab (app only)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;
   document.head.append(s);
@@ -988,7 +1033,6 @@ async function render(html) {
 }
 
 // ------------------------------------------------------------------------------ wiring
-initStrategies(loadScript);
 $('origin').textContent = location.origin;
 $('remember').addEventListener('change', (e) => {
   $('passrow').hidden = !e.target.checked;

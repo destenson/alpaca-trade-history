@@ -1,11 +1,10 @@
-// Strategy explorer: pick a common options strategy and see its P/L at expiration. Works without an
-// account: strikes come from the underlying price and a spacing, premiums from Black-Scholes at the
+// Strategy explorer, a tab of the report in the web app: pick a common options strategy and see its P/L
+// at expiration. Strikes come from the underlying price and a spacing, premiums from Black-Scholes at the
 // IV and days to expiry given (each strike and premium can be typed over). Nothing here talks to Alpaca.
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
 const PLOTLY_SRI = 'sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7';
-const OPEN_KEY = 'alpaca-analyzer.strategies.open';
 const PICK_KEY = 'alpaca-analyzer.strategies.pick';
 
 // legs: k = strike offset in spacings from the at-the-money strike; q = contracts (or 100-share lots
@@ -129,8 +128,8 @@ const store = { get(k) { try { return localStorage.getItem(k); } catch (_) { ret
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* storage unavailable */ } } };
 
 export function initStrategies(loadScript) {
-  const box = $('strat'), btn = $('stratBtn');
-  if (!box || !btn) return;
+  const box = $('strat');
+  if (!box) return { mount() {}, shown() {} };
   const st = { pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
     legs: [] };
   let plotly = null, drawn = false;
@@ -240,7 +239,7 @@ export function initStrategies(loadScript) {
   }
 
   async function draw(p, a) {
-    if (box.hidden) return;
+    if (box.offsetParent === null) return;     // its tab isn't showing; drawn when it is
     if (!plotly) {
       try { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; } catch (e) {
         $('sChart').textContent = 'The chart library could not be loaded.'; return;
@@ -289,20 +288,40 @@ export function initStrategies(loadScript) {
     drawn = true;
   }
 
-  function setOpen(open) {
-    box.hidden = !open;
-    btn.setAttribute('aria-expanded', String(open));
-    store.set(OPEN_KEY, open ? '1' : '0');
-    if (open) { if (!st.legs.length) build(); else update(); }
-  }
-  btn.addEventListener('click', () => { setOpen(box.hidden); if (!box.hidden) box.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
-  $('stratClose').addEventListener('click', () => setOpen(false));
   for (const id of ['sSpot', 'sWidth', 'sQty']) $(id).addEventListener('input', () => build(false));
   for (const id of ['sIv', 'sDays']) $(id).addEventListener('input', () => build(false));
   $('sReset').addEventListener('click', () => build(true));
   // follow the page theme
-  const redraw = () => { if (drawn && !box.hidden) update(); };
+  const redraw = () => { if (drawn) update(); };
   new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
-  if (store.get(OPEN_KEY) === '1') setOpen(true);
+
+  const TAB = 'explorer';
+  return {
+    /** Add the explorer as a tab of a freshly drawn report (before its script runs, so the report's own
+     *  tab switching picks it up): just before "Method & data checks", or last. The panel keeps its state
+     *  across report redraws. */
+    mount(root) {
+      const nav = root.querySelector('nav');
+      const first = root.querySelector('section.tab');
+      if (!nav || !first) return;
+      const a = document.createElement('a');
+      a.href = '#' + TAB; a.dataset.tab = TAB; a.textContent = 'Strategy explorer';
+      const notesA = nav.querySelector('a[data-tab="notes"]');
+      const links = nav.querySelectorAll('a[data-tab]');
+      if (notesA) notesA.before(a); else if (links.length) links[links.length - 1].after(a); else return;
+      const sec = document.createElement('section');
+      sec.id = TAB; sec.className = 'tab';
+      const h = document.createElement('h2'); h.textContent = 'Strategy explorer';
+      sec.append(h, box);
+      box.hidden = false;
+      const notes = root.querySelector('section.tab#notes');
+      if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);
+    },
+    /** The report switched to tab `id`. */
+    shown(id) {
+      if (id !== TAB) return;
+      if (!st.legs.length) build(); else requestAnimationFrame(update);
+    },
+  };
 }
