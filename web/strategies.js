@@ -184,6 +184,7 @@ export function initStrategies(loadScript, acct) {
 
   // ------------------------------------------------------------------ chooser
   const nameOf = (s, side) => s.names[side === 'buy' ? 0 : 1];
+  const an = (name) => `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name.toLowerCase()}`;
   const groups = [...new Set(STRATEGIES.map((s) => s.group))];
   $('stratPick').replaceChildren(...groups.map((g) => {
     const f = el('div', { class: 'sgroup' }, el('span', { class: 'sgname', text: g }));
@@ -295,39 +296,55 @@ export function initStrategies(loadScript, acct) {
     const k = nearest(ks, st.spot);
     return st.quotes[symOf('C', k)]?.iv || st.quotes[symOf('P', k)]?.iv || null;
   }
-  // default strikes: at the money, wings half an expected move apart (3% of the price without an IV);
-  // legs with different offsets never share a strike
+  // default strikes: the body at the listed strike nearest the price and each offset a whole number of
+  // strike steps from it, about half an expected move per offset (3% of the price without an IV), so every
+  // offset gets its own strike, in order, and legs with the same offset share one even when strikes are
+  // sparse. Prefers contracts with a live bid and ask; narrows the spacing (and moves the body off the money
+  // as a last resort) when the chain is short. null when no placement keeps the shape.
   function defaultStrikes() {
     const spot = st.spot || 0;
+    const opt = st.pick.legs.filter((l) => l.t !== 'S');
+    if (!opt.length) return st.pick.legs.map(() => null);
+    const quoted = (t, k) => { const q = st.quotes[symOf(t, k)]; return !!q && q.bid != null && q.ask != null; };
+    const listed = (t, k) => !!symOf(t, k);
+    const types = [...new Set(opt.map((l) => l.t))];
     const iv = atmIv();
     const width = iv ? 0.5 * spot * iv * Math.sqrt(Math.max(dteOf(st.exp), 1) / 365) : 0.03 * spot;
-    const placed = [];     // [offset, strike] per option type
-    return st.pick.legs.map((l) => {
-      if (l.t === 'S') return null;
-      const ks = strikesOf(l.t);
-      if (!ks.length) return null;
-      let i = ks.indexOf(nearest(ks, spot + l.k * width));
-      const mine = placed.filter((p) => p.t === l.t);
-      const same = mine.find((p) => p.k === l.k);
-      if (same) return same.strike;
-      // step away from a strike already used by a leg with another offset, in that offset's direction
-      for (let guard = 0; guard < ks.length && mine.some((p) => p.strike === ks[i]); guard++) {
-        const p = mine.find((pp) => pp.strike === ks[i]);
-        const ni = i + (l.k > p.k ? 1 : -1);
-        if (ni < 0 || ni >= ks.length) break;
-        i = ni;
+    const offs = opt.map((l) => l.k), lo = Math.min(...offs), hi = Math.max(...offs);
+    for (const has of [quoted, listed]) {
+      const lad = [...new Set(types.flatMap((t) => strikesOf(t)))].filter((k) => types.some((t) => has(t, k))).sort((a, b) => a - b);
+      if (!lad.length) continue;
+      const i0 = lad.indexOf(nearest(lad, spot));
+      const j = Math.min(i0 + 1, lad.length - 1), i = Math.max(i0 - 1, 0);
+      const step = j > i ? (lad[j] - lad[i]) / (j - i) : 1;
+      const fits = (c, n) => opt.every((l) => { const x = c + l.k * n; return x >= 0 && x < lad.length && has(l.t, lad[x]); });
+      for (let n = Math.max(1, Math.round(width / step)); n >= 1; n--) {
+        // the body nearest the money that fits
+        const cs = [];
+        for (let d = 0; d < lad.length; d++) { cs.push(i0 + d); if (d) cs.push(i0 - d); }
+        const c = cs.find((x) => x + lo * n >= 0 && x + hi * n < lad.length && fits(x, n));
+        if (c !== undefined && Math.abs(lad[c] - spot) <= Math.max(width, step) * 1.5) return st.pick.legs.map((l) => (l.t === 'S' ? null : lad[c + l.k * n]));
       }
-      placed.push({ t: l.t, k: l.k, strike: ks[i] });
-      return ks[i];
-    });
+    }
+    return null;
+  }
+  // do the chosen strikes keep the strategy's shape? (a higher offset needs a higher strike; equal offsets share one)
+  function shapeOk() {
+    const legs = st.pick.legs.map((l, i) => ({ k: l.k, strike: st.legs[i]?.strike, t: l.t })).filter((l) => l.t !== 'S');
+    for (const a of legs) for (const b of legs) {
+      if (a.k < b.k && !(a.strike < b.strike)) return false;
+      if (a.k === b.k && a.strike !== b.strike) return false;
+    }
+    return true;
   }
   function build(reset = true) {
     chipNames();
     $('sSideBuy').classList.toggle('on', st.side === 'buy');
     $('sSideSell').classList.toggle('on', st.side === 'sell');
-    if (!st.chain) { renderLegs(); update(); return; }
+    if (!st.chain) { st.noFit = false; renderLegs(); update(); return; }
     const sign = st.side === 'buy' ? 1 : -1;
-    const ks = defaultStrikes();
+    const ks = defaultStrikes() || st.pick.legs.map(() => null);
+    st.noFit = ks.some((k, i) => k === null && st.pick.legs[i].t !== 'S');
     const old = st.legs;
     st.legs = st.pick.legs.map((l, i) => {
       const keep = !reset && old.length === st.pick.legs.length && old[i] && old[i].t === l.t ? old[i].strike : null;
@@ -475,7 +492,11 @@ export function initStrategies(loadScript, acct) {
     $('sLimitSide').textContent = shownLim === null ? '' : `${dirOf(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? ' (mid)' : ''}`;
     $('sLimitMid').disabled = st.limit === null;
     $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
-    $('sNote').textContent = !st.chain ? '' : missing.length
+    const name = nameOf(st.pick, st.side);
+    $('sNote').textContent = !st.chain ? '' : st.noFit
+      ? `${st.und} doesn't list enough strikes near the money on ${expLabel(st.exp)} for ${an(name)}: try another expiration.`
+      : !shapeOk() ? `These strikes don't make ${an(name)}: each leg needs its own strike in order${st.pick.legs.some((l, i, a) => a.findIndex((x) => x.k === l.k && x !== l) >= 0) ? ', and the body legs one shared strike' : ''}. Reset strikes to fix it.`
+      : missing.length
       ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: pick another strike to price and place this strategy.`
       : st.legs.some((l) => l.t === 'S') ? 'The order covers the option legs only: the shares are bought or held separately.' : '';
     draw();
@@ -543,13 +564,18 @@ export function initStrategies(loadScript, acct) {
     const shapes = [];
     if (st.spot) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: st.spot, x1: st.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
     legShapes = [];
+    const tag = (l) => `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`;
+    const labelled = new Set();
     st.legs.forEach((l, i) => {
       if (l.t === 'S') return;
+      // legs sharing a strike (an iron butterfly's body): one label naming them all
+      const text = labelled.has(l.strike) ? '' : st.legs.filter((x) => x.t !== 'S' && x.strike === l.strike).map(tag).join(' ');
+      labelled.add(l.strike);
       legShapes[shapes.length] = i;
       const col = l.r > 0 ? c.accent : c.loss;
       shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: l.strike, x1: l.strike, y0: 0, y1: 1, editable: true,
         line: { color: rgba(col, 0.7), width: 4 },
-        label: { text: `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`, textposition: 'end', yanchor: 'bottom', font: { size: 11, color: col } } });
+        label: { text, textposition: 'end', yanchor: 'bottom', font: { size: 11, color: col } } });
     });
     const layout = {
       paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
