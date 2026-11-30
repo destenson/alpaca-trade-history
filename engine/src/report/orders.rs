@@ -64,6 +64,16 @@ fn price_cell(o: &PendingOrder, v: Option<f64>) -> Cell {
     order_cell(o, px(v, false), v)
 }
 
+/// The same clickable price as `order_cell`, for use in running text (the payoff cards' stats line).
+fn order_btn(o: &PendingOrder, v: Option<f64>, prefill: Option<f64>, est: bool) -> String {
+    match order_cell(o, px(v, est), prefill) {
+        Cell::Order(text, id, refs) => format!(
+            "<button type=\"button\" class=\"ord-edit\" data-oid=\"{}\" data-ref=\"{}\" title=\"Change this order's limit price\">{}</button>",
+            esc(&id), esc(&refs), esc(&text)),
+        _ => esc(&px(v, est)),
+    }
+}
+
 fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {
     if o.id.is_empty() || o.net_is_estimate || o.net.is_none() || text == "–" {
         return Cell::s(text);
@@ -567,9 +577,9 @@ impl<'a> Report<'a> {
             stats = format!(
                 "{} · limit {} (quoted mid {}, natural {}) · max profit {} · max loss {} · reward/risk {} · profit zone {}{}",
                 o.legs_label(),
-                px(o.net, o.net_is_estimate),
-                px(o.mid_now, false),
-                px(o.natural, false),
+                order_btn(o, o.net, None, o.net_is_estimate),
+                order_btn(o, o.mid_now, o.mid_now, false),
+                order_btn(o, o.natural, o.natural, false),
                 lim(o.max_gain),
                 super::lim_loss(o.max_loss),
                 num(rr(o), 2),
