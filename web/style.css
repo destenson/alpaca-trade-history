@@ -251,5 +251,3 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 .xwarn { margin: 10px 0; padding: 8px 12px; border-radius: 8px; color: #fff; font-weight: 600; }
 .xwarn.today { background: #d32f2f; }
 .xwarn.next { background: #a0522d; }
-.chip .xbadge.chipx { margin-left: 5px; font-size: 10.5px; line-height: 15px; padding: 0 5px; }
-.chip .xbadge.dn.chipx { line-height: 13px; }

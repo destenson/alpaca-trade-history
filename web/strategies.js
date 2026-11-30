@@ -128,7 +128,6 @@ export function dteBadge(exp) {
   const when = n === 0 ? "expires at today's close" : n === 1 ? "expires at the next trading session's close" : `${n} trading sessions to expiration`;
   return el('span', { class: `xbadge ${n === 0 ? 'd0' : n === 1 ? 'd1' : 'dn'}`, title: `${when} (${exp})`, text: `DTE${n}` });
 }
-const expOfSym = (sym) => { const m = OCC.exec(sym || ''); return m ? `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}` : null; };
 const soonest = (exps) => exps.filter(Boolean).sort()[0] || null;
 
 /**
@@ -277,11 +276,6 @@ export function initStrategies(loadScript, acct) {
       const tip = [];
       if (posN[s]) { b.append(el('span', { class: 'sbadge pos', text: String(posN[s]) })); tip.push(`${posN[s]} open option position${posN[s] > 1 ? 's' : ''}`); }
       if (counts[s]) { b.append(el('span', { class: 'sbadge', text: String(counts[s]) })); tip.push(`${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`); }
-      // the soonest expiration among its open option positions and open option orders
-      const exps = [...(acct.positions() || []).map((p) => p.symbol), ...(acct.orders?.() || []).flatMap((o) => (o.legs?.length ? o.legs : [o]).map((l) => l.symbol))]
-        .filter((x) => OCC.exec(x || '')?.[1] === s).map(expOfSym);
-      const xb = dteBadge(soonest(exps));
-      if (xb) { xb.classList.add('chipx'); b.append(xb); }
       if (tip.length) b.title = tip.join(', ');
       b.setAttribute('aria-pressed', String(s === st.und));
       b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
