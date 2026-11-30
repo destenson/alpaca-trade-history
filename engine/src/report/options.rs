@@ -220,7 +220,7 @@ impl<'a> Report<'a> {
                         let mut v: Value = serde_json::from_str(refs).unwrap_or(json!({}));
                         v["target"] = Value::Null;
                         v["profit"] = json!(true);
-                        Cell::OrderF(r.realized_pnl + f, id.clone(), v.to_string())
+                        Cell::OrderF(*f, id.clone(), v.to_string())
                     }
                     _ => Cell::N,
                 },
@@ -907,13 +907,16 @@ impl<'a> Report<'a> {
             }
         }
         let orders = O::parse_orders(&a.bundle.orders);
+        // a partly closed strategy: what its closed lots already made counts too, so the basis is the cash
+        // still in it (what the strategy table's P&L if filled uses)
+        let realized: HashMap<usize, f64> = a.combos.iter().map(|r| (r.combo_id, r.realized_pnl)).collect();
         let mut out = HashMap::new();
         for (cid, lg) in legs {
             let lg: Vec<(String, f64, f64, f64)> = lg.into_iter().filter(|(_, v)| v.0.abs() > 1e-9).map(|(k, v)| (k, v.0, v.1, v.2)).collect();
             if lg.is_empty() {
                 continue;
             }
-            let basis: f64 = lg.iter().map(|x| x.2).sum();
+            let basis: f64 = lg.iter().map(|x| x.2).sum::<f64>() - realized.get(&cid).copied().unwrap_or(0.0);
             let value: f64 = lg.iter().map(|x| x.3).sum();
             let qty: Vec<(String, f64)> = lg.iter().map(|x| (x.0.clone(), x.1)).collect();
             let (id, refs, fill) = closer(&qty, basis, value, &orders, &cid.to_string());

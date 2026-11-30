@@ -10,7 +10,7 @@ use crate::analysis::Recon;
 use crate::fillodds::fill_odds;
 use crate::orders::{self as O, PendingOrder};
 use crate::reprice as rp;
-use crate::util::{self, commas, esc, interp, money, num, pct, pyfmt_pct};
+use crate::util::{self, commas, esc, interp, money, pct, pyfmt_pct};
 
 fn px(v: Option<f64>, est: bool) -> String {
     match v {
@@ -26,10 +26,17 @@ fn px(v: Option<f64>, est: bool) -> String {
 }
 
 fn rr(o: &PendingOrder) -> f64 {
-    if o.max_gain.is_infinite() || o.max_loss.is_infinite() || o.max_loss == 0.0 || o.max_loss.is_nan() {
+    if o.max_gain.is_infinite() || o.max_loss.is_infinite() || o.max_loss.is_nan() {
         return f64::NAN;
     }
+    // nothing to lose (a $0.00 limit leaves only float dust): unlimited when there's something to gain
+    if o.max_loss.abs() < 0.005 {
+        return if o.max_gain > 0.005 { f64::INFINITY } else { f64::NAN };
+    }
     o.max_gain / -o.max_loss
+}
+fn rr_text(v: f64, dp: usize) -> String {
+    if v.is_infinite() { "unlimited".into() } else { util::num(v, dp) }
 }
 
 /// Strategy; orders on contracts with no quotes yet carry a hover note saying how they are priced.
@@ -326,7 +333,7 @@ impl<'a> Report<'a> {
         let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", "Natural", "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])
             .f("Max profit", super::flim())
             .f("Max loss", super::flim_loss())
-            .f("Reward/risk", super::fnum(2))
+            .f("Reward/risk", |c: &Cell| rr_text(c.f(), 2))
             .f("Prob. profit", super::fp(false, 0))
             .f("Fill", super::fp(false, 0))
             .f("Exp. profit", super::flim());
@@ -594,7 +601,7 @@ impl<'a> Report<'a> {
                 order_btn(o, o.natural, o.natural, false),
                 lim(o.max_gain),
                 super::lim_loss(o.max_loss),
-                num(rr(o), 2),
+                rr_text(rr(o), 2),
                 super::zones_text(&o.zones),
                 o.pop.map(|p| format!(" · prob. of profit ~{}", pyfmt_pct(p, 0, false))).unwrap_or_default()
             );
