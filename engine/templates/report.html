@@ -747,6 +747,12 @@ function captureState() {
   root.querySelectorAll('.rp-table tbody tr.edited').forEach((tr) => {
     s.rp[tr.dataset.und] = [tr.querySelector('.rp-spot').value, tr.querySelector('.rp-iv').value];
   });
+  // Options tab readings: the strategies left off the chart
+  s.off = {};
+  root.querySelectorAll('input.rd-on:not(:checked)').forEach((cb) => {
+    const tr = cb.closest('tr'), t = cb.closest('table');
+    (s.off[t.id] ||= []).push(`${tr.cells[0].dataset.v}|${tr.cells[1].dataset.v}`);
+  });
   return s;
 }
 function applyState(s) {
@@ -764,6 +770,14 @@ function applyState(s) {
     const t = byId(id);
     if (!t || !Array.isArray(open)) continue;
     open.forEach((g) => { const sum = t.querySelector(`tr.grp-sum[data-grp="${q(g)}"]`); if (sum) setGroup(t, sum, true); });
+  }
+  for (const [id, keys] of Object.entries(s.off || {})) {
+    const t = byId(id);
+    if (!t || !Array.isArray(keys)) continue;
+    for (const tr of t.tBodies[0].rows) {
+      const cb = tr.querySelector('input.rd-on');
+      if (cb && keys.includes(`${tr.cells[0].dataset.v}|${tr.cells[1].dataset.v}`)) { cb.checked = false; cb.dispatchEvent(new Event('change')); }
+    }
   }
   for (const [und, v] of Object.entries(s.rp || {})) {
     const tr = root.querySelector(`.rp-table tbody tr[data-und="${q(und)}"]`);

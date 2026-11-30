@@ -808,6 +808,45 @@ function autoRefresh() {
   refresh(false, true);
 }
 
+// Live updates, like the strategy explorer's: every 5 seconds while a report tab is on screen, fetch fresh
+// positions, open orders and quotes (nothing else) and rebuild the report from the saved history when any
+// of them moved. A changed position means a fill or expiration: that takes a full refresh instead.
+// The reader's view (tab, scroll, dropdowns, row checkboxes, sorting, re-pricing edits) is kept by render().
+let liveBusy = false;
+async function liveTick() {
+  if (liveBusy || refreshing || !lastCreds || !lastBundle || document.hidden || $('result').hidden || currentView !== 'full'
+      || currentTab === 'explorer' || $('ordDlg').open || rpEdited()) return;
+  const clock = lastBundle.clock;
+  if (clock && !clock.is_open && !stockSessionLive()) return;         // nothing trades: quotes can't move
+  const a = document.activeElement;
+  if (a && $('report').contains(a) && a.matches('input, select, textarea')) return;   // mid-edit: wait
+  liveBusy = true;
+  const sink = stepSink;
+  stepSink = () => {};
+  try {
+    const api = new Alpaca(lastCreds);
+    const [positions, orders] = [await api.positions(), await api.openOrders()];
+    if (posKey(positions) !== posKey(lastBundle.positions || [])) { stepSink = sink; liveBusy = false; return refresh(false, true); }
+    const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(lastBundle.activities), lastBundle.bars, lastBundle);
+    const b = { ...lastBundle, positions, orders, ...snaps, prices: { ...(lastBundle.prices || {}), ...snaps.prices } };
+    if (!snaps.clock) b.clock = lastBundle.clock;
+    const sig = bundleSig(b);
+    if (sig === lastSig || refreshing) return;
+    const mod = await loadEngine();
+    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const out = await runEngine(mod, JSON.stringify(b), JSON.stringify({ benchmarks, start: $('start').value || null }));
+    if (refreshing || $('ordDlg').open || rpEdited()) return;          // something else took over meanwhile
+    lastBundle = b; lastSig = sig; lastOrders = orders; lastPositions = positions;
+    applyResult(out);
+  } catch (e) {
+    console.warn('Live update failed:', e);
+  } finally {
+    stepSink = sink;
+    liveBusy = false;
+  }
+}
+setInterval(liveTick, 5000);
+
 let lastMeta = null;
 let lastOrders = [];
 let lastPositions = [];
@@ -825,6 +864,7 @@ function bundleSig(b) {
   ]);
 }
 let lastSig = null;
+let lastBundle = null;     // what the report on screen was built from (live updates swap in fresh quotes)
 async function analyze(creds, force = false, onlyIfChanged = false) {
   const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
   const engine = loadEngine();   // download the engine in parallel with the API calls
@@ -842,7 +882,9 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   step(`Rebuilding ${bundle.activities.length} activities into lots, strategies and charts…`);
   await new Promise((r) => setTimeout(r, 30));  // let the progress text paint
   const opts = { benchmarks, start: $('start').value || null };
-  return runEngine(mod, JSON.stringify(bundle), JSON.stringify(opts));
+  const out = await runEngine(mod, JSON.stringify(bundle), JSON.stringify(opts));
+  lastBundle = bundle;
+  return out;
 }
 
 function applyResult(out) {
