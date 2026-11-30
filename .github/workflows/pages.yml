@@ -1,38 +1,76 @@
 name: Deploy web app to GitHub Pages
 
+# One Pages site holds two copies of the app: the main branch at the site root, and the dev branch
+# (for trying out changes before they go live) at /dev/. Every deployment rebuilds both.
+# A push to dev doesn't deploy from dev itself (GitHub Pages only deploys from main): it starts this
+# workflow on main, which checks out both branches.
+
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch whose push started this deployment (dev: its engine tests must pass too)
+        default: main
 
 permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  dev-push:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy from main (which also builds dev)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f branch=dev
+
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check out the dev branch
+        id: dev
+        run: |
+          if git ls-remote --exit-code --heads origin dev >/dev/null; then
+            git fetch --depth 1 origin dev
+            git worktree add --detach dev-src FETCH_HEAD
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No dev branch: deploying main only"
+          fi
       - name: Rust toolchain (WebAssembly target)
         run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: engine
+          workspaces: |
+            engine
+            dev-src/engine
       - name: Test the analysis engine (Rust)
-        run: cargo test --release --manifest-path engine/Cargo.toml
+        run: |
+          cargo test --release --manifest-path engine/Cargo.toml
+          if [ "${{ inputs.branch }}" = "dev" ]; then
+            cargo test --release --manifest-path dev-src/engine/Cargo.toml
+          fi
       - name: Configure Pages (source must be "GitHub Actions")
         uses: actions/configure-pages@v5
         with:
           enablement: true
-      - name: Build site
-        run: |
-          python3 scripts/build_site.py site
+      - name: Build site (main at the root)
+        run: python3 scripts/build_site.py site
+      - name: Build dev site (at /dev/)
+        if: steps.dev.outputs.exists == 'true'
+        run: python3 dev-src/scripts/build_site.py site/dev
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
