@@ -409,7 +409,7 @@ impl<'a> Report<'a> {
                 _ => base,
             }
         };
-        let mut tb = Tbl::new(&["Symbol", "Payments", "Dividends paid", "Shares", "Avg cost", "Cash left", "Price now", "Value now", "Gain on shares", "Dividend ROI", "ROI reinvested", "You hold", "Bought since", "Vs. plan"])
+        let mut tb = Tbl::new(&["Symbol", "Payments", "Dividends paid", "Shares", "Avg cost", "Cash left", "Price now", "Value now", "Gain on shares", "Dividend ROI", "Dividend ROI (ann.)", "ROI reinvested", "ROI reinvested (ann.)", "You hold", "Bought since", "Vs. plan"])
             .f("Payments", super::fg())
             .f("Dividends paid", super::fm(false, 2))
             .f("Shares", super::fg())
@@ -419,7 +419,9 @@ impl<'a> Report<'a> {
             .f("Value now", super::fm(false, 2))
             .f("Gain on shares", super::fm(true, 2))
             .f("Dividend ROI", super::fp(true, 1))
+            .f("Dividend ROI (ann.)", super::fp(true, 1))
             .f("ROI reinvested", super::fp(true, 1))
+            .f("ROI reinvested (ann.)", super::fp(true, 1))
             .f("You hold", super::fg())
             .f("Bought since", super::fg())
             .f("Vs. plan", diff)
@@ -430,6 +432,8 @@ impl<'a> Report<'a> {
             .tip("Price now", "Current price of the stock.")
             .tip("Dividend ROI", "Dividends paid ÷ the cost basis of the shares you hold now (no longer held: everything you paid buying it).")
             .tip("ROI reinvested", "With the dividends reinvested: (value now of the plan's shares + cash left) ÷ the same cost basis as Dividend ROI.")
+            .tip("Dividend ROI (ann.)", "Dividend ROI as a yearly rate, compounded like Annualized in the Risk & return summary, from your first buy of the stock to today (or to your last sale when you no longer hold it).")
+            .tip("ROI reinvested (ann.)", "ROI reinvested as a yearly rate, over the same period as Dividend ROI (ann.).")
             .tip("Bought since", "Shares of this stock you bought on or after the first pay day the plan bought shares.")
             .tip("Vs. plan", "'buy N' = shares still to buy to match the plan; 'N extra' = you bought more than it calls for since then.");
         // as on the Options reinvest card: "Vs. plan" places a limit buy of the N shares still to buy (or changes the
@@ -465,6 +469,30 @@ impl<'a> Report<'a> {
                 .sum();
             if paid > 0.0 { paid } else { f64::NAN }
         };
+        // annualized like the Risk & return summary: (1 + ROI)^(1 / years) - 1, years = calendar days / 365.25, from
+        // the first buy of the stock in the analysis period (else its first pay day) to today, or to its last sale
+        // when no longer held
+        let today = self.today();
+        let stock_fills = |sym: &str| -> Vec<(NaiveDate, f64)> {
+            a.ledger.events.iter()
+                .filter(|e| e.kind == crate::ledger::Kind::Trade && !e.is_option && e.symbol == sym && a.start.map(|s| e.ny_date() >= s).unwrap_or(true))
+                .map(|e| (e.ny_date(), e.qty))
+                .collect()
+        };
+        let annualize = |roi: f64, sym: &str, held_now: bool| -> f64 {
+            let fills = stock_fills(sym);
+            let first_pay = divs.iter().filter(|x| x.1 == sym).map(|x| x.0).min();
+            let Some(from) = fills.iter().filter(|f| f.1 > 0.0).map(|f| f.0).min().or(first_pay) else { return f64::NAN };
+            let to = if held_now { today } else { fills.iter().filter(|f| f.1 < 0.0).map(|f| f.0).max().unwrap_or(today) };
+            let years = ((to - from).num_days() as f64 / 365.25).max(1.0 / 365.25);
+            if !roi.is_finite() {
+                f64::NAN
+            } else if roi > -1.0 {
+                (1.0 + roi).powf(1.0 / years) - 1.0
+            } else {
+                -1.0
+            }
+        };
         for r in &df {
             let hq = held.get(&r.symbol).copied().unwrap_or(0.0);
             let basis = if hq > 0.0 { a.close_basis(&[(r.symbol.clone(), hq)]) } else { basis_paid(&r.symbol) };
@@ -481,7 +509,9 @@ impl<'a> Report<'a> {
                 Cell::F(if r.shares > 0 { r.value } else { f64::NAN }),
                 Cell::F(r.gain),
                 Cell::F(roi(r.paid)),
+                Cell::F(annualize(roi(r.paid), &r.symbol, hq > 0.0)),
                 Cell::F(roi(reinvested)),
+                Cell::F(annualize(roi(reinvested), &r.symbol, hq > 0.0)),
                 Cell::F(hq),
                 Cell::F(r.bought_since),
                 buy(r, r.short_by, if r.short_by > 0.0 { r.short_by.ceil() } else { 0.0 }, true),
@@ -504,14 +534,14 @@ impl<'a> Report<'a> {
             to_buy.len(),
             money(buy_cost, false, 0)
         );
-        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Vs. plan</b> compares with the shares you bought from the plan's first buy on (<b>Bought since</b>), however you bought them. <b>Dividend ROI</b> and <b>ROI reinvested</b> are against the cost basis of the shares you hold now; for a stock you no longer hold, against everything you paid buying it since the analysis start date. Counts dividends from the analysis start date.".to_string();
+        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Vs. plan</b> compares with the shares you bought from the plan's first buy on (<b>Bought since</b>), however you bought them. <b>Dividend ROI</b> and <b>ROI reinvested</b> are against the cost basis of the shares you hold now; for a stock you no longer hold, against everything you paid buying it since the analysis start date. <b>(ann.)</b> columns turn them into yearly rates, compounded like Annualized in the Risk & return summary, from your first buy of the stock to today (or to your last sale). Counts dividends from the analysis start date.".to_string();
         if unpriced > 0 {
             note.push_str(&format!(" {} pay day(s) had no price history, so no shares were bought then.", unpriced));
         }
         format!(
             "<figure class=\"card wide\"><h3>Dividends reinvested in the stock</h3><p class=\"sub\">{}</p>{}<p class=\"note\">{}</p></figure>",
             sub,
-            table(&tb, "t_divreinvest", &["Gain on shares", "Dividend ROI", "ROI reinvested"]),
+            table(&tb, "t_divreinvest", &["Gain on shares", "Dividend ROI", "Dividend ROI (ann.)", "ROI reinvested", "ROI reinvested (ann.)"]),
             note
         )
     }
