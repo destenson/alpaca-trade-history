@@ -5,13 +5,13 @@ browser: **[open it here](https://destenson.github.io/alpaca-trade-history/)**. 
 history, rebuilds every position with FIFO lot matching, groups option legs into strategies, and shows an
 interactive report you can also download as one self-contained HTML file. From the report you can also
 change, cancel and place limit orders (see [Placing and changing orders](#placing-and-changing-orders));
-nothing is sent to Alpaca until you confirm it.
+nothing is sent to Alpaca until you confirm it. When a new order's bought legs (at the ask), plus the long premium paid so far today and your other open orders' bought legs, would exceed the Reg T excess (SMA) Alpaca reported at the last close, the popup shows a red Reg T call warning.
 
 ## What's in the report
 
 | Tab | Contents |
 |---|---|
-| **Overview** | Equity vs. net deposits vs. SPY/QQQ bought with the *same deposits on the same days* · KPI tiles · P&L attribution waterfall (stocks, options, unrealized, dividends, interest) reconciled to the account's P&L |
+| **Overview** | Equity vs. net deposits vs. SPY/QQQ bought with the *same deposits on the same days* · KPI tiles, including **long premium paid today** and **long premium in open orders** (long options have no loan value, so Reg T requires every one bought in a session to be paid in full at its close, even if sold again the same day) · P&L attribution waterfall (stocks, options, unrealized, dividends, interest) reconciled to the account's P&L |
 | **Performance** | Time-weighted return vs. benchmarks · cumulative $ P&L vs. buy & hold · daily P&L · monthly returns · daily-return scatter with β/α, correlation, up/down capture · rolling 21-day volatility, Sharpe and beta · risk/return table (Sharpe, Sortino, Calmar, max DD) |
 | **Drawdown** | Underwater curve vs. benchmarks · dollar drawdown · worst drawdown episodes |
 | **Trades** | *Closed positions only.* Cumulative realized P&L (stocks/options) · P&L distribution · holding period vs. P&L · realized P&L by underlying · **your trading vs. just holding the underlying** (every name with closed lots, first trade → last closed lot) · P&L by entry weekday and hour · trade timeline · sortable table of every closed lot |

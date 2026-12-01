@@ -19,6 +19,8 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Calmar" => "Annualized return divided by the worst drawdown.",
         "Max drawdown" => "The largest fall from a peak to a later low, as a % of the time-weighted return index.",
         "Win rate" => "Share of closed trades (or strategies) that made money.",
+        "Long premium paid today" => "Premium of every long option bought this session, including those sold again before the close. Long options have no loan value, so Reg T requires all of it to be paid in full at the close.",
+        "Long premium in open orders" => "What the bought legs of your open orders that open positions would add if they filled this session, at each leg's ask.",
         "Avg win / loss" => "Average profit of winning trades / average loss of losing trades.",
         "Profit factor" => "Gross profits divided by gross losses. Above 1 means winners outweigh losers.",
         "Largest win / loss" => "The single best and worst closed trade.",

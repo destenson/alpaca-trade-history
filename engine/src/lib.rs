@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod fillodds;
+pub mod fullypaid;
 pub mod glossary;
 pub mod interpret;
 pub mod jv;
@@ -83,7 +84,12 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
         json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd),
                "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
     });
-    Ok(json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts}).to_string())
+    // long option premium to pay in full at today's close, for the order popup's Reg T warning
+    let today = util::ny_date(&now);
+    let paid_today = fullypaid::by_day(&a.ledger.events).into_iter().find(|d| d.date == Some(today)).map(|d| d.premium).unwrap_or(0.0);
+    let (open_need, _, _) = fullypaid::open_order_need(&a.bundle.orders, &a.bundle.option_snapshots, &a.open_positions);
+    let fully_paid = json!({"paid_today": report::jf(paid_today), "open_need": report::jf(open_need)});
+    Ok(json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid}).to_string())
 }
 
 // ------------------------------------------------------------------------------- wasm interface

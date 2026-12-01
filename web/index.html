@@ -182,6 +182,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
   <p id="ordWhat" class="ordwhat"></p>
   <p id="ordRefs" class="muted"></p>
   <p id="ordXwarn" class="xwarn" role="alert" hidden></p>
+  <p id="ordRegT" class="xwarn today" role="alert" hidden></p>
   <div class="ordrow">
     <label id="ordQtyRow" hidden>Shares<input id="ordQty" type="number" step="1" min="1" inputmode="numeric" autocomplete="off"></label>
     <label>Time in force<select id="ordTif"><option value="gtc">GTC: until filled or cancelled (90 days max)</option><option value="day">DAY: this session only</option></select></label>

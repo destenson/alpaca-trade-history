@@ -1363,6 +1363,52 @@ function expWarning(o) {
   const many = worst.what.length > 1;
   return { cls: worst.n === 0 ? 'today' : 'next', text: `⚠ DTE${worst.n}: this order opens ${worst.what.join(', ')}, which expire${many ? '' : 's'} at ${worst.n === 0 ? "today's close" : `the close ${when} (the next trading session)`}.` };
 }
+// Long options have no loan value: Reg T makes every one bought in a session be paid in full at that
+// session's close, including those sold again the same day. The premium an order's bought, opening legs
+// need if it fills, at each leg's ask (its last trade when it has no quote).
+const longLegs = (o) => (o.legs?.length ? o.legs : [o]).filter((l) => l.side === 'buy' && OCC.test(l.symbol || '')
+  && (/_to_open$/.test(l.position_intent || '') || (!l.position_intent && (o.opening || o.roll || !o.synthetic))));
+function longNeed(o, extra = {}) {
+  const snaps = { ...(lastBundle?.option_snapshots || {}), ...extra };
+  let need = 0;
+  for (const l of longLegs(o)) {
+    const s = snaps[l.symbol] || {};
+    const ask = +(s.latestQuote?.ap) > 0 ? +s.latestQuote.ap : +(s.latestTrade?.p) > 0 ? +s.latestTrade.p : 0;
+    need += (+o.qty || 0) * (+(l.ratio_qty || 1)) * ask * 100;
+  }
+  return need;
+}
+// A new order whose bought legs would take the session's long option premium (paid so far today, plus open
+// orders, plus this order) past the account's Reg T excess at the last close (SMA): a Reg T call at the close.
+function regtWarning(c, extra) {
+  const fp = reports?.fully_paid, sma = Number(lastBundle?.account?.sma);
+  if (!fp || !Number.isFinite(sma)) return null;
+  const add = (c.place || c.swap ? longNeed(c.order, extra) : 0) - (c.swap ? longNeed(c.swap, extra) : 0);
+  if (!(add > 0)) return null;
+  // after today's close the order can only fill in the next session, where today's premium no longer counts
+  const nyHour = +new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(new Date());
+  const paid = lastBundle?.clock?.is_open === false && nyHour >= 16 ? 0 : fp.paid_today;
+  const total = paid + fp.open_need + add;
+  if (total <= sma) return null;
+  return `⚠ REG T CALL: this order's long options need ${money2(add)} paid in full. With ${money2(paid)} paid so far today and ${money2(fp.open_need)} in your other open orders, ` +
+    `that is ${money2(total)}, which is ${money2(total - sma)} more than the ${money2(sma)} Reg T excess (SMA) Alpaca reported at the last close. ` +
+    'If all of it fills this session, expect a Reg T call at the close.';
+}
+// shown when the popup opens; bought legs with no quote in the report (e.g. a cancelled order's) are fetched first
+async function showRegt(c) {
+  $('ordRegT').hidden = true;
+  if (!c || !(c.place || c.swap)) return;
+  const have = lastBundle?.option_snapshots || {};
+  const missing = [...new Set([...longLegs(c.order), ...(c.swap ? longLegs(c.swap) : [])].map((l) => l.symbol).filter((s) => !have[s]))];
+  let extra = {};
+  if (missing.length && lastCreds) {
+    try { extra = await new Alpaca(lastCreds).optionSnapshots(missing); } catch (_) { extra = {}; }
+  }
+  if (ordCur !== c) return;
+  const w = regtWarning(c, extra);
+  $('ordRegT').hidden = !w;
+  $('ordRegT').textContent = w || '';
+}
 function openOrderDialog(d, place = false) {
   if (typeof d.id !== 'string') return;
   let o, swapOf = null;
@@ -1392,7 +1438,7 @@ function openOrderDialog(d, place = false) {
   if (!o || o.type !== 'limit' || o.limit_price == null) {
     $('ordWhat').textContent = 'This order is no longer open or has no limit price to change. Refresh to update the report.';
     $('ordRefs').textContent = ''; $('ordPx').closest('.ordrow').hidden = true; $('ordGo').disabled = true;
-    $('ordProfitRow').hidden = true; $('ordKill').hidden = true; $('ordQtyRow').hidden = true;
+    $('ordProfitRow').hidden = true; $('ordKill').hidden = true; $('ordQtyRow').hidden = true; $('ordRegT').hidden = true;
     ordCur = null; dlg.showModal(); return;
   }
   $('ordPx').closest('.ordrow').hidden = false;
@@ -1433,6 +1479,7 @@ function openOrderDialog(d, place = false) {
     $('ordXwarn').hidden = !x;
     if (x) { $('ordXwarn').className = 'xwarn ' + x.cls; $('ordXwarn').textContent = x.text; }
   }
+  showRegt(ordCur);
   // a clicked natural / estimate price prefills the input (debit positive, like the report shows it)
   let pre = num(ref.prefill);
   if (pre !== null && !mleg) pre = Math.abs(pre);

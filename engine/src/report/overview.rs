@@ -44,14 +44,27 @@ impl<'a> Report<'a> {
                 bs.map(|b| util::pct(b.total_return, true, 1)).unwrap_or_else(|| "–".into()),
                 if self.share { String::new() } else { format!(" · same deposits {}", bs.map(|b| money(b.pnl, true, 0)).unwrap_or_else(|| "–".into())) }
             );
-            parts.push(Self::tiles(&[
+            let mut tiles = vec![
                 first,
                 ("Total P&L".into(), money(st.pnl, true, 0), format!("Time-weighted {}", pct(st.total_return, true, 1))),
                 (format!("vs {}", pb), pct(vs, true, 1), vs_detail),
                 ("Max drawdown".into(), pct(st.max_dd, false, 1), format!("{} peak-to-trough P&L", money(st.max_dd_dollar, false, 0))),
                 ("Sharpe".into(), num(st.sharpe, 2), format!("Sortino {} · vol {}", num(st.sortino, 2), pct(st.vol, false, 0))),
                 ("Win rate".into(), pct(win, false, 0), format!("{} closed lots · PF {}", t.len(), num(profit_factor(&pnl), 2))),
-            ]));
+            ];
+            if !self.share {
+                // long options have no loan value: every one bought today has to be fully paid at the close
+                let today = self.today();
+                let done = crate::fullypaid::by_day(&a.ledger.events).into_iter().find(|d| d.date == Some(today)).unwrap_or_default();
+                let (need, n_legs, unpriced) = crate::fullypaid::open_order_need(&a.bundle.orders, &a.bundle.option_snapshots, &a.open_positions);
+                let n = done.buys.len();
+                tiles.push(("Long premium paid today".into(), money(done.premium, false, 2),
+                    format!("{} long option buy{} · counts even if sold again before the close", n, if n == 1 { "" } else { "s" })));
+                tiles.push(("Long premium in open orders".into(), money(need, false, 2),
+                    format!("{} bought leg{} at the ask{}", n_legs, if n_legs == 1 { "" } else { "s" },
+                        if unpriced > 0 { format!(" · {} with no quote left out", unpriced) } else { String::new() })));
+            }
+            parts.push(Self::tiles(&tiles));
         }
         if let Some(e) = &a.equity {
             let x: Vec<String> = e.dates.iter().map(|d| isod(*d)).collect();
