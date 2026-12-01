@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::analysis::OpenPos;
 use crate::jv;
 use crate::ledger::{Event, Kind, EPS};
-use crate::orders::parse_orders;
+use crate::orders::{parse_orders, PendingOrder};
 
 /// One long option buy that opened (part of) a long position.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,39 +132,45 @@ pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
     days.into_values().collect()
 }
 
-/// What open orders would require at the close if they filled: bought option legs that open positions
-/// in full, at the leg's ask (its last trade when it has no quote), and stock buys at their limit × the
-/// initial margin rate. Returns (requirement, orders' legs counted, option legs with no price).
-pub fn open_order_need(raw_orders: &[Value], snapshots: &Value, open_positions: &[OpenPos], raw_positions: &[Value]) -> (f64, usize, usize) {
-    let held: HashMap<&str, f64> = open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
+/// What one open order would require at the close if it filled: bought option legs that open positions
+/// in full, at the leg's ask (its last trade when it has no quote), and a stock buy at its limit × the
+/// initial margin rate. Returns (requirement, legs counted, option legs with no price).
+pub fn order_need(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>, raw_positions: &[Value]) -> (f64, usize, usize) {
     let (mut need, mut n, mut unpriced) = (0.0, 0, 0);
-    for o in parse_orders(raw_orders).iter().filter(|o| !o.is_option && o.legs.len() == 1 && o.legs[0].ratio > 0.0 && o.legs[0].intent != "close") {
-        let l = &o.legs[0];
-        let q = (o.units - (-held.get(l.symbol.as_str()).copied().unwrap_or(0.0)).max(0.0)).max(0.0);
-        if let (true, Some(p)) = (q > EPS, o.net.filter(|p| *p > 0.0)) {
-            n += 1;
-            need += q * p * stock_rate(&l.symbol, raw_positions);
+    let short_of = |sym: &str| (-held.get(sym).copied().unwrap_or(0.0)).max(0.0);
+    if !o.is_option {
+        if let [l] = o.legs.as_slice() {
+            let q = (o.units - short_of(&l.symbol)).max(0.0);
+            if let (true, true, Some(p)) = (l.ratio > 0.0 && l.intent != "close", q > EPS, o.net.filter(|p| *p > 0.0)) {
+                n += 1;
+                need += q * p * stock_rate(&l.symbol, raw_positions);
+            }
         }
+        return (need, n, unpriced);
     }
-    for o in parse_orders(raw_orders).iter().filter(|o| o.is_option) {
-        for l in o.legs.iter().filter(|l| l.ratio > 0.0 && l.is_option() && l.intent != "close") {
-            let q = l.ratio * o.units;
-            // a buy on a contract held short closes it first (when the leg doesn't say which it does)
-            let q = if l.intent == "open" { q } else { (q - (-held.get(l.symbol.as_str()).copied().unwrap_or(0.0)).max(0.0)).max(0.0) };
-            if q <= EPS {
-                continue;
-            }
-            n += 1;
-            let snap = snapshots.get(&l.symbol);
-            let ask = snap.and_then(|s| s.get("latestQuote")).and_then(|q| jv::ff(q, "ap")).filter(|v| *v > 0.0);
-            let last = snap.and_then(|s| s.get("latestTrade")).and_then(|t| jv::ff(t, "p")).filter(|v| *v > 0.0);
-            match ask.or(last) {
-                Some(p) => need += q * p * 100.0,
-                None => unpriced += 1,
-            }
+    for l in o.legs.iter().filter(|l| l.ratio > 0.0 && l.is_option() && l.intent != "close") {
+        let q = l.ratio * o.units;
+        // a buy on a contract held short closes it first (when the leg doesn't say which it does)
+        let q = if l.intent == "open" { q } else { (q - short_of(&l.symbol)).max(0.0) };
+        if q <= EPS {
+            continue;
+        }
+        n += 1;
+        let snap = snapshots.get(&l.symbol);
+        let ask = snap.and_then(|s| s.get("latestQuote")).and_then(|q| jv::ff(q, "ap")).filter(|v| *v > 0.0);
+        let last = snap.and_then(|s| s.get("latestTrade")).and_then(|t| jv::ff(t, "p")).filter(|v| *v > 0.0);
+        match ask.or(last) {
+            Some(p) => need += q * p * 100.0,
+            None => unpriced += 1,
         }
     }
     (need, n, unpriced)
+}
+
+/// `order_need` summed over every open order.
+pub fn open_order_need(raw_orders: &[Value], snapshots: &Value, open_positions: &[OpenPos], raw_positions: &[Value]) -> (f64, usize, usize) {
+    let held: HashMap<&str, f64> = open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
+    parse_orders(raw_orders).iter().map(|o| order_need(o, snapshots, &held, raw_positions)).fold((0.0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
 }
 
 #[cfg(test)]

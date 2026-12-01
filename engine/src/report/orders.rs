@@ -335,7 +335,9 @@ impl<'a> Report<'a> {
             }
             None => Cell::s("–"),
         };
-        let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", "Mid (quoted)", "Natural", "Edge vs mid", est_col, "Edge vs est.", "TIF", "Placed"])
+        let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", "Mid (quoted)", "Natural", "Edge vs mid", est_col, "Edge vs est.", "Margin required", "TIF", "Placed"])
+            .f("Margin required", super::fm(false, 2))
+            .tip("Margin required", "What this order would require under Reg T at the close of the session it fills in: its bought legs that open positions in full (long options have no loan value), at each leg's ask. These add up to the Overview tab's Reg T for open orders.")
             .f("Edge vs mid", super::fm(true, 2))
             .f("Edge vs est.", super::fm(true, 2));
         let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", "Natural", "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])
@@ -345,6 +347,7 @@ impl<'a> Report<'a> {
             .f("Prob. profit", super::fp(false, 0))
             .f("Fill", super::fp(false, 0))
             .f("Exp. profit", super::flim());
+        let held: HashMap<&str, f64> = a.open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
         for (k, o) in opening.iter().enumerate() {
             let em = match (o.mid_now, o.net) {
                 (Some(m), Some(n)) if !o.net_is_estimate => (m - n) * o.units * o.mult(),
@@ -369,6 +372,10 @@ impl<'a> Report<'a> {
                 Cell::F(em),
                 price_cell(o, o.est_open),
                 Cell::F(edge_est(o)),
+                match crate::fullypaid::order_need(o, snaps, &held, &a.bundle.positions) {
+                    (_, _, u) if u > 0 => Cell::N,
+                    (v, _, _) => Cell::F(v),
+                },
                 Cell::s(o.tif.to_uppercase()),
                 placed,
             ]);
