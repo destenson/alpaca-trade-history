@@ -53,15 +53,19 @@ impl<'a> Report<'a> {
                 ("Win rate".into(), pct(win, false, 0), format!("{} closed lots · PF {}", t.len(), num(profit_factor(&pnl), 2))),
             ];
             if !self.share {
-                // long options have no loan value: every one bought today has to be fully paid at the close
+                // Reg T at today's close: long options bought today in full, stock bought today at its initial margin
                 let today = self.today();
-                let done = crate::fullypaid::by_day(&a.ledger.events).into_iter().find(|d| d.date == Some(today)).unwrap_or_default();
-                let (need, n_legs, unpriced) = crate::fullypaid::open_order_need(&a.bundle.orders, &a.bundle.option_snapshots, &a.open_positions);
-                let n = done.buys.len();
-                tiles.push(("Long premium paid today".into(), money(done.premium, false, 2),
-                    format!("{} long option buy{} · counts even if sold again before the close", n, if n == 1 { "" } else { "s" })));
-                tiles.push(("Long premium in open orders".into(), money(need, false, 2),
-                    format!("{} bought leg{} at the ask{}", n_legs, if n_legs == 1 { "" } else { "s" },
+                let done = crate::fullypaid::by_day(&a.ledger.events, &a.bundle.positions).into_iter().find(|d| d.date == Some(today)).unwrap_or_default();
+                let (need, n_legs, unpriced) = crate::fullypaid::open_order_need(&a.bundle.orders, &a.bundle.option_snapshots, &a.open_positions, &a.bundle.positions);
+                let stock = if done.stock_cost > 0.0 {
+                    format!(" · stock bought {} needs {}", money(done.stock_cost, false, 2), money(done.stock_req, false, 2))
+                } else {
+                    String::new()
+                };
+                tiles.push(("Reg T due at today's close".into(), money(done.required(), false, 2),
+                    format!("long options {} in full{}", money(done.premium, false, 2), stock)));
+                tiles.push(("Reg T for open orders".into(), money(need, false, 2),
+                    format!("if {} {}{}", n_legs, if n_legs == 1 { "order leg fills" } else { "order legs fill" },
                         if unpriced > 0 { format!(" · {} with no quote left out", unpriced) } else { String::new() })));
             }
             parts.push(Self::tiles(&tiles));

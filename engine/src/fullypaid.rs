@@ -1,9 +1,11 @@
-//! Long options that must be fully paid for at each close.
+//! What a day's purchases require under Reg T at that day's close.
 //!
-//! Long options have no loan value, so Reg T requires each one bought to be paid in full. At the
-//! close the requirement counts every long option opened that day, including the ones sold again
-//! before the close. This module adds up, per trading day (New York date), the premium of the long
-//! option contracts each day's buys opened, and how much of it was still held at that day's close.
+//! Long options have no loan value, so Reg T requires each one bought to be paid in full; stock bought
+//! (including shares delivered by an assigned put or an exercised call) needs its initial margin, 50%
+//! of the cost (all of it for a stock that isn't marginable). At the close the requirement counts every
+//! purchase that day, including the ones sold again before the close. This module adds up, per trading
+//! day (New York date), what each day's buys opened, and how much of the option premium was still
+//! held at that day's close.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -44,14 +46,53 @@ pub struct Day {
     /// of which sold again the same day
     pub closed_contracts: f64,
     pub closed_premium: f64,
+    /// stock bought that day (trades, and shares delivered by an assignment or exercise): its cost, and
+    /// the initial margin it needs
+    pub stock_cost: f64,
+    pub stock_req: f64,
+}
+
+impl Day {
+    /// What the day's purchases require at the close: long options in full, stock at its initial margin.
+    pub fn required(&self) -> f64 {
+        self.premium + self.stock_req
+    }
+}
+
+/// Reg T initial margin rate for buying `sym`: 50%, or 100% when Alpaca lists it as not marginable
+/// (as far as the open positions tell).
+pub fn stock_rate(sym: &str, raw_positions: &[Value]) -> f64 {
+    let not = raw_positions.iter().any(|p| jv::s(p, "symbol") == sym && p.get("asset_marginable").and_then(|v| v.as_bool()) == Some(false));
+    if not {
+        1.0
+    } else {
+        0.5
+    }
 }
 
 /// Every trading day with long option buys, oldest first.
-pub fn by_day(events: &[Event]) -> Vec<Day> {
+pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
+    let mut shares: HashMap<String, f64> = HashMap::new();
     let mut pos: HashMap<String, f64> = HashMap::new();
     let mut days: BTreeMap<NaiveDate, Day> = BTreeMap::new();
     // per day and contract: (contracts opened long, premium, position at the day's last event)
     let mut per: BTreeMap<NaiveDate, BTreeMap<String, (f64, f64, f64, f64)>> = BTreeMap::new();
+    for e in events.iter().filter(|e| !e.is_option && matches!(e.kind, Kind::Trade | Kind::Delivery | Kind::Split | Kind::TransferIn)) {
+        let before = shares.get(&e.symbol).copied().unwrap_or(0.0);
+        shares.insert(e.symbol.clone(), before + e.qty);
+        if matches!(e.kind, Kind::Trade | Kind::Delivery) && e.qty > EPS {
+            // a buy first covers a short position, the rest is a purchase
+            let bought = (e.qty - (-before).max(0.0)).max(0.0);
+            if bought > EPS {
+                let d = e.ny_date();
+                let day = days.entry(d).or_default();
+                day.date = Some(d);
+                let cost = bought * e.price * e.multiplier;
+                day.stock_cost += cost;
+                day.stock_req += cost * stock_rate(&e.symbol, raw_positions);
+            }
+        }
+    }
     for e in events.iter().filter(|e| e.is_option && (e.kind.is_position() || e.kind == Kind::OptAdjust)) {
         let before = pos.get(&e.symbol).copied().unwrap_or(0.0);
         let after = before + e.qty;
@@ -91,11 +132,20 @@ pub fn by_day(events: &[Event]) -> Vec<Day> {
     days.into_values().collect()
 }
 
-/// What the bought legs of open orders that open positions would need if they filled: contracts ×
-/// the leg's ask (its last trade when it has no quote) × 100. Returns (premium, legs, legs with no price).
-pub fn open_order_need(raw_orders: &[Value], snapshots: &Value, open_positions: &[OpenPos]) -> (f64, usize, usize) {
+/// What open orders would require at the close if they filled: bought option legs that open positions
+/// in full, at the leg's ask (its last trade when it has no quote), and stock buys at their limit × the
+/// initial margin rate. Returns (requirement, orders' legs counted, option legs with no price).
+pub fn open_order_need(raw_orders: &[Value], snapshots: &Value, open_positions: &[OpenPos], raw_positions: &[Value]) -> (f64, usize, usize) {
     let held: HashMap<&str, f64> = open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
     let (mut need, mut n, mut unpriced) = (0.0, 0, 0);
+    for o in parse_orders(raw_orders).iter().filter(|o| !o.is_option && o.legs.len() == 1 && o.legs[0].ratio > 0.0 && o.legs[0].intent != "close") {
+        let l = &o.legs[0];
+        let q = (o.units - (-held.get(l.symbol.as_str()).copied().unwrap_or(0.0)).max(0.0)).max(0.0);
+        if let (true, Some(p)) = (q > EPS, o.net.filter(|p| *p > 0.0)) {
+            n += 1;
+            need += q * p * stock_rate(&l.symbol, raw_positions);
+        }
+    }
     for o in parse_orders(raw_orders).iter().filter(|o| o.is_option) {
         for l in o.legs.iter().filter(|l| l.ratio > 0.0 && l.is_option() && l.intent != "close") {
             let q = l.ratio * o.units;
@@ -148,12 +198,29 @@ mod tests {
             {"id": "a", "order_class": "mleg", "type": "limit", "qty": "2", "filled_qty": "0", "limit_price": "0.5", "status": "new",
              "legs": [{"symbol": C, "side": "buy", "position_intent": "buy_to_open", "ratio_qty": "1"},
                       {"symbol": "XYZ300117C00055000", "side": "sell", "position_intent": "sell_to_open", "ratio_qty": "1"}]},
+            {"id": "c", "order_class": "simple", "type": "limit", "symbol": "XYZ", "side": "buy", "qty": "10", "filled_qty": "0", "limit_price": "20", "status": "new", "position_intent": "buy_to_open"},
             {"id": "b", "order_class": "simple", "type": "limit", "symbol": P, "side": "buy", "qty": "1", "filled_qty": "0", "limit_price": "0.4", "status": "new", "position_intent": "buy_to_close"}
         ]);
         let snaps = serde_json::json!({C: {"latestQuote": {"bp": 1.0, "ap": 1.2}}, P: {"latestQuote": {"bp": 0.3, "ap": 0.4}}});
-        let (need, n, unpriced) = open_order_need(orders.as_array().unwrap(), &snaps, &[]);
-        assert_eq!((n, unpriced), (1, 0));
-        assert!((need - 240.0).abs() < 1e-9);
+        let (need, n, unpriced) = open_order_need(orders.as_array().unwrap(), &snaps, &[], &[]);
+        assert_eq!((n, unpriced), (2, 0));
+        assert!((need - 340.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn assigned_put_shares_need_initial_margin() {
+        let evs = vec![
+            ev(0, (2030, 1, 2), 10, Kind::Trade, P, 1.0, 0.75),
+            ev(1, (2030, 1, 2), 16, Kind::Delivery, "XYZ", 100.0, 45.0),
+            ev(2, (2030, 1, 2), 18, Kind::Trade, "XYZ", -1.0, 44.0),
+        ];
+        let d = by_day(&evs, &[]);
+        assert_eq!(d.len(), 1);
+        assert!((d[0].stock_cost - 4500.0).abs() < 1e-9);
+        assert!((d[0].required() - (75.0 + 2250.0)).abs() < 1e-9);
+        let not_marginable = serde_json::json!([{"symbol": "XYZ", "asset_marginable": false}]);
+        let d = by_day(&evs, not_marginable.as_array().unwrap());
+        assert!((d[0].required() - (75.0 + 4500.0)).abs() < 1e-9);
     }
 
     #[test]
@@ -162,7 +229,7 @@ mod tests {
             ev(0, (2030, 1, 2), 10, Kind::Trade, C, 2.0, 1.50),
             ev(1, (2030, 1, 2), 14, Kind::Trade, C, -2.0, 1.80),
         ];
-        let d = by_day(&evs);
+        let d = by_day(&evs, &[]);
         assert_eq!(d.len(), 1);
         assert!((d[0].premium - 300.0).abs() < 1e-9);
         assert!((d[0].closed_premium - 300.0).abs() < 1e-9);
@@ -177,7 +244,7 @@ mod tests {
             ev(2, (2030, 1, 2), 11, Kind::Trade, P, 3.0, 0.50),
             ev(3, (2030, 1, 2), 15, Kind::Trade, P, -1.0, 0.60),
         ];
-        let d = by_day(&evs);
+        let d = by_day(&evs, &[]);
         assert!((d[0].premium - 350.0).abs() < 1e-9);
         assert!((d[0].contracts - 4.0).abs() < 1e-9);
         assert!((d[0].held_premium - 300.0).abs() < 1e-9);
@@ -190,7 +257,7 @@ mod tests {
             ev(0, (2030, 1, 2), 10, Kind::Trade, C, -1.0, 2.00),
             ev(1, (2030, 1, 3), 10, Kind::Trade, C, 3.0, 1.00),
         ];
-        let d = by_day(&evs);
+        let d = by_day(&evs, &[]);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].date, NaiveDate::from_ymd_opt(2030, 1, 3));
         assert!((d[0].contracts - 2.0).abs() < 1e-9);
@@ -204,7 +271,7 @@ mod tests {
             ev(1, (2030, 1, 3), 10, Kind::Trade, C, 1.0, 2.00),
             ev(2, (2030, 1, 3), 12, Kind::Trade, C, -1.0, 2.10),
         ];
-        let d = by_day(&evs);
+        let d = by_day(&evs, &[]);
         assert_eq!(d.len(), 2);
         assert!((d[1].premium - 200.0).abs() < 1e-9);
         assert!((d[1].held_premium - 200.0).abs() < 1e-9);
