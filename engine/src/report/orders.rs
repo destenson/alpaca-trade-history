@@ -12,7 +12,7 @@ use crate::orders::{self as O, PendingOrder};
 use crate::reprice as rp;
 use crate::util::{self, commas, esc, interp, money, pct, pyfmt_pct};
 
-fn px(v: Option<f64>, est: bool) -> String {
+pub(super) fn px(v: Option<f64>, est: bool) -> String {
     match v {
         None => "–".into(),
         Some(v) if v.is_nan() => "–".into(),
@@ -62,7 +62,7 @@ fn exp_profit(o: &PendingOrder) -> f64 {
 
 /// The limit price, clickable in the app to change it: carries the order id and the reference prices
 /// (per spread, debit positive) the change-price popup shows next to the input.
-fn limit_cell(o: &PendingOrder) -> Cell {
+pub(super) fn limit_cell(o: &PendingOrder) -> Cell {
     order_cell(o, px(o.net, o.net_is_estimate), None)
 }
 

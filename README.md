@@ -5,7 +5,7 @@ browser: **[open it here](https://destenson.github.io/alpaca-trade-history/)**. 
 history, rebuilds every position with FIFO lot matching, groups option legs into strategies, and shows an
 interactive report you can also download as one self-contained HTML file. From the report you can also
 change, cancel and place limit orders (see [Placing and changing orders](#placing-and-changing-orders));
-nothing is sent to Alpaca until you confirm it. When what a new order requires at its limit (bought option legs in full, each at the price it would fill at when the order fills at the limit; stock at 50%), plus what today's purchases and your other open orders require, would exceed the Reg T excess (SMA) Alpaca reported at the last close, the popup shows a red Reg T call warning.
+nothing is sent to Alpaca until you confirm it. When what a new order requires at its limit (bought option legs in full, each at the price it would fill at when the order fills at the limit; stock at 50%), plus what today's purchases and your other open orders require, would exceed the Special Memorandum Account (SMA: the Reg T excess that can cover new purchases) Alpaca reported at the last close, the popup shows a red Reg T call warning.
 
 ## What's in the report
 
@@ -20,6 +20,7 @@ nothing is sent to Alpaca until you confirm it. When what a new order requires a
 | **Positions** | Unrealized P&L by position · concentration · holdings table · **dividends reinvested in the stock** (whole shares each stock's dividends would have bought at each pay day's close, cash left, value now, dividend return on cost with and without reinvesting, vs. the shares bought since; Vs. plan and Price now place a limit buy) |
 | *Every ticker* | Links to Alpaca's trade page for it (new tab); the 📈 next to it opens the TradingView chart, and hovering it previews TradingView's mini chart |
 | *Every chart* | A **Log** button switches the value axis to a signed log scale: log for large values, −log(−x) for large negatives, linear within a small band around zero so it passes through 0; ticks and hover show real values; the choice is remembered per chart |
+| **Reg T** | What the close requires under Reg T (long options bought today in full, stock bought today including assigned or exercised shares at 50% initial margin, purchases sold again the same day included) against the Special Memorandum Account (SMA) Alpaca reported at the last close · today's purchases · open orders that buy, each at its limit, with a running total and the SMA left · what each past close required. Never in the shareable view. |
 | **Method & data checks** | Ledger vs. broker position reconciliation, fee treatment, warnings |
 
 Strategies detected: long/short calls and puts, covered calls (shares held at entry), cash-secured/short

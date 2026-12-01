@@ -50,6 +50,22 @@ pub struct Day {
     /// the initial margin it needs
     pub stock_cost: f64,
     pub stock_req: f64,
+    /// every purchase that day, in time order
+    pub items: Vec<Purchase>,
+}
+
+/// One purchase: a long option buy, a stock buy, or shares delivered by an assigned put / exercised call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Purchase {
+    pub time: crate::util::Ts,
+    pub symbol: String,
+    pub what: &'static str,
+    pub qty: f64,
+    pub price: f64,
+    pub cost: f64,
+    /// share of the cost Reg T requires at the close: 1 for long options, the initial margin rate for stock
+    pub rate: f64,
+    pub required: f64,
 }
 
 impl Day {
@@ -70,7 +86,7 @@ pub fn stock_rate(sym: &str, raw_positions: &[Value]) -> f64 {
     }
 }
 
-/// Every trading day with long option buys, oldest first.
+/// Every trading day with purchases (long options or stock), oldest first.
 pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
     let mut shares: HashMap<String, f64> = HashMap::new();
     let mut pos: HashMap<String, f64> = HashMap::new();
@@ -88,8 +104,17 @@ pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
                 let day = days.entry(d).or_default();
                 day.date = Some(d);
                 let cost = bought * e.price * e.multiplier;
+                let rate = stock_rate(&e.symbol, raw_positions);
                 day.stock_cost += cost;
-                day.stock_req += cost * stock_rate(&e.symbol, raw_positions);
+                day.stock_req += cost * rate;
+                let what = if e.kind == Kind::Trade {
+                    "Stock bought"
+                } else if events.iter().any(|x| x.kind == Kind::Exercised && x.underlying == e.symbol && x.ny_date() == d) {
+                    "Shares from an exercised call"
+                } else {
+                    "Shares from an assigned put"
+                };
+                day.items.push(Purchase { time: e.time, symbol: e.symbol.clone(), what, qty: bought, price: e.price, cost, rate, required: cost * rate });
             }
         }
     }
@@ -106,6 +131,7 @@ pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
                 let day = days.entry(d).or_default();
                 day.date = Some(d);
                 day.buys.push(LongBuy { symbol: e.symbol.clone(), qty: opened, price: e.price, premium });
+                day.items.push(Purchase { time: e.time, symbol: e.symbol.clone(), what: "Long option bought", qty: opened, price: e.price, cost: premium, rate: 1.0, required: premium });
                 let p = per.entry(d).or_default().entry(e.symbol.clone()).or_insert((0.0, 0.0, 0.0, 0.0));
                 p.0 += opened;
                 p.1 += premium;
@@ -115,6 +141,9 @@ pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
         if let Some(p) = per.get_mut(&d).and_then(|m| m.get_mut(&e.symbol)) {
             p.2 = after;
         }
+    }
+    for day in days.values_mut() {
+        day.items.sort_by_key(|x| x.time);
     }
     for (d, m) in per {
         let day = days.get_mut(&d).unwrap();
@@ -166,17 +195,27 @@ pub fn leg_fill_prices(legs: &[(f64, Option<f64>, Option<f64>)], limit: f64) -> 
 /// open positions in full, at the price `leg_fill_prices` estimates for them, and a stock buy at its
 /// limit × the initial margin rate. Returns (requirement, legs counted, option legs with no estimate).
 pub fn order_need(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>, raw_positions: &[Value]) -> (f64, usize, usize) {
+    let (need, n, unpriced, _) = order_need_legs(o, snapshots, held, raw_positions);
+    (need, n, unpriced)
+}
+
+/// `order_need`, plus each counted leg: (symbol, quantity, estimated fill price, share of the cost required).
+#[allow(clippy::type_complexity)]
+pub fn order_need_legs(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>, raw_positions: &[Value]) -> (f64, usize, usize, Vec<(String, f64, Option<f64>, f64)>) {
     let (mut need, mut n, mut unpriced) = (0.0, 0, 0);
+    let mut out = Vec::new();
     let short_of = |sym: &str| (-held.get(sym).copied().unwrap_or(0.0)).max(0.0);
     if !o.is_option {
         if let [l] = o.legs.as_slice() {
             let q = (o.units - short_of(&l.symbol)).max(0.0);
             if let (true, true, Some(p)) = (l.ratio > 0.0 && l.intent != "close", q > EPS, o.net.filter(|p| *p > 0.0)) {
                 n += 1;
-                need += q * p * stock_rate(&l.symbol, raw_positions);
+                let rate = stock_rate(&l.symbol, raw_positions);
+                need += q * p * rate;
+                out.push((l.symbol.clone(), q, Some(p), rate));
             }
         }
-        return (need, n, unpriced);
+        return (need, n, unpriced, out);
     }
     let quote = |sym: &str, k: &str| snapshots.get(sym).and_then(|s| s.get("latestQuote")).and_then(|q| jv::ff(q, k)).filter(|v| *v > 0.0);
     let legs: Vec<(f64, Option<f64>, Option<f64>)> = o.legs.iter().map(|l| (l.ratio, quote(&l.symbol, "bp"), quote(&l.symbol, "ap"))).collect();
@@ -199,8 +238,9 @@ pub fn order_need(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>
             Some(p) => need += q * p * 100.0,
             None => unpriced += 1,
         }
+        out.push((l.symbol.clone(), q, p, 1.0));
     }
-    (need, n, unpriced)
+    (need, n, unpriced, out)
 }
 
 /// `order_need` summed over every open order.

@@ -4,6 +4,7 @@
 mod options;
 mod orders;
 mod overview;
+mod regt;
 mod trades;
 
 use chrono::{Datelike, NaiveDate};
@@ -768,6 +769,9 @@ impl<'a> Report<'a> {
             self.orders();
         }
         self.positions();
+        if !self.share {
+            self.regt();
+        }
         self.notes();
     }
 

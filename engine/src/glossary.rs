@@ -20,6 +20,8 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Max drawdown" => "The largest fall from a peak to a later low, as a % of the time-weighted return index.",
         "Win rate" => "Share of closed trades (or strategies) that made money.",
         "Reg T due at today's close" => "What today's purchases require at the close under Reg T: every long option bought today in full (it has no loan value), and stock bought today, including shares delivered by an assignment or exercise, at its 50% initial margin. Purchases sold again before the close still count.",
+        "Special Memorandum Account (SMA)" => "Alpaca's running Reg T credit line: excess equity carried over from earlier days that can pay for new purchases without a Reg T call. This is the figure Alpaca reported at the last close.",
+        "SMA left if all fill" => "The Special Memorandum Account (SMA) minus what today's purchases and your open orders require at the close. Below zero means a Reg T call at the close if everything fills this session.",
         "Reg T for open orders" => "What your open orders would add if they filled this session: bought option legs that open positions in full, at the price each would fill at when the order fills at your limit, and stock buys at 50% of their limit.",
         "Avg win / loss" => "Average profit of winning trades / average loss of losing trades.",
         "Profit factor" => "Gross profits divided by gross losses. Above 1 means winners outweigh losers.",

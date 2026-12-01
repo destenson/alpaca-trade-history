@@ -1397,7 +1397,7 @@ function orderNeed(o, lim, extra = {}) {
   return 0;
 }
 // A new order that would take what the session's purchases require at the close (due so far today, plus open
-// orders, plus this order) past the account's Reg T excess at the last close (SMA): a Reg T call at the close.
+// orders, plus this order) past the Special Memorandum Account (SMA) Alpaca reported at the last close: a Reg T call at the close.
 function regtWarning(c, extra) {
   const fp = reports?.fully_paid, sma = Number(lastBundle?.account?.sma);
   if (!fp || !Number.isFinite(sma)) return null;
@@ -1412,7 +1412,7 @@ function regtWarning(c, extra) {
   const total = due + fp.open_need + add;
   if (total <= sma) return null;
   return `⚠ REG T CALL: this order needs ${money2(add)} at the close. With ${money2(due)} already due from today's purchases and ${money2(fp.open_need)} for your other open orders, ` +
-    `that is ${money2(total)}, which is ${money2(total - sma)} more than the ${money2(sma)} Reg T excess (SMA) Alpaca reported at the last close. ` +
+    `that is ${money2(total)}, which is ${money2(total - sma)} more than the ${money2(sma)} in your Special Memorandum Account (SMA), the Reg T excess Alpaca reported at the last close that can cover new purchases. ` +
     'If all of it fills this session, expect a Reg T call at the close.';
 }
 // shown when the popup opens; legs with no quote in the report (e.g. a cancelled order's) are fetched first
