@@ -428,8 +428,8 @@ impl<'a> Report<'a> {
             .tip("Shares", "Whole shares the dividends would have bought at each pay day's close.")
             .tip("Cash left", "Dividends not yet used: less than one share's price.")
             .tip("Price now", "Current price of the stock.")
-            .tip("Dividend ROI", "Dividends paid ÷ the cost basis of the shares you hold now.")
-            .tip("ROI reinvested", "With the dividends reinvested: (value now of the plan's shares + cash left) ÷ the cost basis of the shares you hold now.")
+            .tip("Dividend ROI", "Dividends paid ÷ the cost basis of the shares you hold now (no longer held: everything you paid buying it).")
+            .tip("ROI reinvested", "With the dividends reinvested: (value now of the plan's shares + cash left) ÷ the same cost basis as Dividend ROI.")
             .tip("Bought since", "Shares of this stock you bought on or after the first pay day the plan bought shares.")
             .tip("Vs. plan", "'buy N' = shares still to buy to match the plan; 'N extra' = you bought more than it calls for since then.");
         // as on the Options reinvest card: "Vs. plan" places a limit buy of the N shares still to buy (or changes the
@@ -457,9 +457,17 @@ impl<'a> Report<'a> {
             let refs = json!({"label": format!("{} shares", r.symbol), "prefill": jr(r.price_now, 4), "buy": {"symbol": r.symbol, "qty": n}});
             Cell::OrderF(v, format!("buy:{}", r.symbol), refs.to_string())
         };
+        // a stock no longer held: everything paid buying it in the analysis period (fees included)
+        let basis_paid = |sym: &str| -> f64 {
+            let paid: f64 = a.ledger.events.iter()
+                .filter(|e| e.kind == crate::ledger::Kind::Trade && !e.is_option && e.qty > 0.0 && e.symbol == sym && a.start.map(|s| e.ny_date() >= s).unwrap_or(true))
+                .map(|e| -e.cash)
+                .sum();
+            if paid > 0.0 { paid } else { f64::NAN }
+        };
         for r in &df {
             let hq = held.get(&r.symbol).copied().unwrap_or(0.0);
-            let basis = if hq > 0.0 { a.close_basis(&[(r.symbol.clone(), hq)]) } else { f64::NAN };
+            let basis = if hq > 0.0 { a.close_basis(&[(r.symbol.clone(), hq)]) } else { basis_paid(&r.symbol) };
             let roi = |x: f64| if basis.is_finite() && basis > 0.0 { x / basis } else { f64::NAN };
             let reinvested = if r.shares > 0 { r.value + r.cash } else { r.cash };
             tb.push(vec![
@@ -496,7 +504,7 @@ impl<'a> Report<'a> {
             to_buy.len(),
             money(buy_cost, false, 0)
         );
-        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Vs. plan</b> compares with the shares you bought from the plan's first buy on (<b>Bought since</b>), however you bought them. <b>Dividend ROI</b> and <b>ROI reinvested</b> are against the cost basis of the shares you hold now (blank when you hold none). Counts dividends from the analysis start date.".to_string();
+        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Vs. plan</b> compares with the shares you bought from the plan's first buy on (<b>Bought since</b>), however you bought them. <b>Dividend ROI</b> and <b>ROI reinvested</b> are against the cost basis of the shares you hold now; for a stock you no longer hold, against everything you paid buying it since the analysis start date. Counts dividends from the analysis start date.".to_string();
         if unpriced > 0 {
             note.push_str(&format!(" {} pay day(s) had no price history, so no shares were bought then.", unpriced));
         }
