@@ -5,7 +5,7 @@ browser: **[open it here](https://destenson.github.io/alpaca-trade-history/)**. 
 history, rebuilds every position with FIFO lot matching, groups option legs into strategies, and shows an
 interactive report you can also download as one self-contained HTML file. From the report you can also
 change, cancel and place limit orders (see [Placing and changing orders](#placing-and-changing-orders));
-nothing is sent to Alpaca until you confirm it. When what a new order requires (bought option legs in full at the ask, stock at 50%), plus what today's purchases and your other open orders require, would exceed the Reg T excess (SMA) Alpaca reported at the last close, the popup shows a red Reg T call warning.
+nothing is sent to Alpaca until you confirm it. When what a new order requires at its limit (bought option legs in full, each at the price it would fill at when the order fills at the limit; stock at 50%), plus what today's purchases and your other open orders require, would exceed the Reg T excess (SMA) Alpaca reported at the last close, the popup shows a red Reg T call warning.
 
 ## What's in the report
 

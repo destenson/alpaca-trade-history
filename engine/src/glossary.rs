@@ -20,7 +20,7 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Max drawdown" => "The largest fall from a peak to a later low, as a % of the time-weighted return index.",
         "Win rate" => "Share of closed trades (or strategies) that made money.",
         "Reg T due at today's close" => "What today's purchases require at the close under Reg T: every long option bought today in full (it has no loan value), and stock bought today, including shares delivered by an assignment or exercise, at its 50% initial margin. Purchases sold again before the close still count.",
-        "Reg T for open orders" => "What your open orders would add if they filled this session: bought option legs that open positions in full at the ask, and stock buys at 50% of their limit.",
+        "Reg T for open orders" => "What your open orders would add if they filled this session: bought option legs that open positions in full, at the price each would fill at when the order fills at your limit, and stock buys at 50% of their limit.",
         "Avg win / loss" => "Average profit of winning trades / average loss of losing trades.",
         "Profit factor" => "Gross profits divided by gross losses. Above 1 means winners outweigh losers.",
         "Largest win / loss" => "The single best and worst closed trade.",

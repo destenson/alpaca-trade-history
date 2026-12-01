@@ -132,9 +132,39 @@ pub fn by_day(events: &[Event], raw_positions: &[Value]) -> Vec<Day> {
     days.into_values().collect()
 }
 
-/// What one open order would require at the close if it filled: bought option legs that open positions
-/// in full, at the leg's ask (its last trade when it has no quote), and a stock buy at its limit × the
-/// initial margin rate. Returns (requirement, legs counted, option legs with no price).
+/// Each leg's estimated fill price when a multi-leg order fills at net `limit` (per unit, debit
+/// positive): every leg starts at its quote mid, and the gap between the limit and the net mid is shared
+/// out in proportion to each leg's half bid/ask spread (so a leg with a wide quote moves more, and each
+/// stays inside its own quote while the limit is between the net bid and net ask). `legs` are (signed
+/// ratio, bid, ask). A single leg fills at the limit. None for a leg with no two-sided quote when the
+/// split needs it.
+pub fn leg_fill_prices(legs: &[(f64, Option<f64>, Option<f64>)], limit: f64) -> Vec<Option<f64>> {
+    if legs.len() == 1 {
+        return vec![Some(limit.abs() / legs[0].0.abs())];
+    }
+    let q: Vec<Option<(f64, f64)>> = legs.iter().map(|(_, b, a)| match (b, a) {
+        (Some(b), Some(a)) if *a >= *b && *a > 0.0 => Some(((a + b) / 2.0, (a - b) / 2.0)),
+        _ => None,
+    }).collect();
+    if q.iter().any(|x| x.is_none()) {
+        return vec![None; legs.len()];
+    }
+    let q: Vec<(f64, f64)> = q.into_iter().map(|x| x.unwrap()).collect();
+    let net_mid: f64 = legs.iter().zip(&q).map(|(l, (m, _))| l.0 * m).sum();
+    let h: f64 = legs.iter().zip(&q).map(|(l, (_, h))| l.0.abs() * h).sum();
+    let gap = limit - net_mid;
+    legs.iter()
+        .zip(&q)
+        .map(|(l, (m, hw))| {
+            let shift = if h > EPS { gap * hw / h } else { gap / legs.iter().map(|l| l.0.abs()).sum::<f64>() };
+            Some((m + l.0.signum() * shift).max(0.0))
+        })
+        .collect()
+}
+
+/// What one open order would require at the close if it filled at its limit: bought option legs that
+/// open positions in full, at the price `leg_fill_prices` estimates for them, and a stock buy at its
+/// limit × the initial margin rate. Returns (requirement, legs counted, option legs with no estimate).
 pub fn order_need(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>, raw_positions: &[Value]) -> (f64, usize, usize) {
     let (mut need, mut n, mut unpriced) = (0.0, 0, 0);
     let short_of = |sym: &str| (-held.get(sym).copied().unwrap_or(0.0)).max(0.0);
@@ -148,7 +178,16 @@ pub fn order_need(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>
         }
         return (need, n, unpriced);
     }
-    for l in o.legs.iter().filter(|l| l.ratio > 0.0 && l.is_option() && l.intent != "close") {
+    let quote = |sym: &str, k: &str| snapshots.get(sym).and_then(|s| s.get("latestQuote")).and_then(|q| jv::ff(q, k)).filter(|v| *v > 0.0);
+    let legs: Vec<(f64, Option<f64>, Option<f64>)> = o.legs.iter().map(|l| (l.ratio, quote(&l.symbol, "bp"), quote(&l.symbol, "ap"))).collect();
+    let px = match o.net {
+        Some(lim) => leg_fill_prices(&legs, lim),
+        None => vec![None; legs.len()],
+    };
+    for (l, p) in o.legs.iter().zip(px) {
+        if !(l.ratio > 0.0 && l.is_option() && l.intent != "close") {
+            continue;
+        }
         let q = l.ratio * o.units;
         // a buy on a contract held short closes it first (when the leg doesn't say which it does)
         let q = if l.intent == "open" { q } else { (q - short_of(&l.symbol)).max(0.0) };
@@ -156,10 +195,7 @@ pub fn order_need(o: &PendingOrder, snapshots: &Value, held: &HashMap<&str, f64>
             continue;
         }
         n += 1;
-        let snap = snapshots.get(&l.symbol);
-        let ask = snap.and_then(|s| s.get("latestQuote")).and_then(|q| jv::ff(q, "ap")).filter(|v| *v > 0.0);
-        let last = snap.and_then(|s| s.get("latestTrade")).and_then(|t| jv::ff(t, "p")).filter(|v| *v > 0.0);
-        match ask.or(last) {
+        match p {
             Some(p) => need += q * p * 100.0,
             None => unpriced += 1,
         }
@@ -207,10 +243,21 @@ mod tests {
             {"id": "c", "order_class": "simple", "type": "limit", "symbol": "XYZ", "side": "buy", "qty": "10", "filled_qty": "0", "limit_price": "20", "status": "new", "position_intent": "buy_to_open"},
             {"id": "b", "order_class": "simple", "type": "limit", "symbol": P, "side": "buy", "qty": "1", "filled_qty": "0", "limit_price": "0.4", "status": "new", "position_intent": "buy_to_close"}
         ]);
-        let snaps = serde_json::json!({C: {"latestQuote": {"bp": 1.0, "ap": 1.2}}, P: {"latestQuote": {"bp": 0.3, "ap": 0.4}}});
+        let snaps = serde_json::json!({C: {"latestQuote": {"bp": 1.0, "ap": 1.2}}, "XYZ300117C00055000": {"latestQuote": {"bp": 0.4, "ap": 0.8}}, P: {"latestQuote": {"bp": 0.3, "ap": 0.4}}});
         let (need, n, unpriced) = open_order_need(orders.as_array().unwrap(), &snaps, &[], &[]);
         assert_eq!((n, unpriced), (2, 0));
-        assert!((need - 340.0).abs() < 1e-9);
+        assert!((need - 320.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legs_split_the_gap_to_the_limit_by_their_spreads() {
+        // net mid 1.10 - 0.60 = 0.50; paying 0.65 moves the long leg up 0.15 × 0.1/0.3 and the short one down 0.15 × 0.2/0.3
+        let p = leg_fill_prices(&[(1.0, Some(1.0), Some(1.2)), (-1.0, Some(0.4), Some(0.8))], 0.65);
+        assert!((p[0].unwrap() - 1.15).abs() < 1e-9);
+        assert!((p[1].unwrap() - 0.50).abs() < 1e-9);
+        assert!((1.0 * p[0].unwrap() - p[1].unwrap() - 0.65).abs() < 1e-9);
+        assert_eq!(leg_fill_prices(&[(1.0, None, None)], 2.5), vec![Some(2.5)]);
+        assert_eq!(leg_fill_prices(&[(1.0, Some(1.0), Some(1.2)), (-1.0, None, None)], 0.5), vec![None, None]);
     }
 
     #[test]

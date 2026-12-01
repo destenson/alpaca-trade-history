@@ -66,7 +66,7 @@ impl<'a> Report<'a> {
                     format!("long options {} in full{}", money(done.premium, false, 2), stock)));
                 tiles.push(("Reg T for open orders".into(), money(need, false, 2),
                     format!("if {} {}{}", n_legs, if n_legs == 1 { "order leg fills" } else { "order legs fill" },
-                        if unpriced > 0 { format!(" · {} with no quote left out", unpriced) } else { String::new() })));
+                        if unpriced > 0 { format!(" · {} with no two-sided quote left out", unpriced) } else { String::new() })));
             }
             parts.push(Self::tiles(&tiles));
         }

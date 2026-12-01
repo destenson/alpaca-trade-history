@@ -337,7 +337,7 @@ impl<'a> Report<'a> {
         };
         let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", "Mid (quoted)", "Natural", "Edge vs mid", est_col, "Edge vs est.", "Margin required", "TIF", "Placed"])
             .f("Margin required", super::fm(false, 2))
-            .tip("Margin required", "What this order would require under Reg T at the close of the session it fills in: its bought legs that open positions in full (long options have no loan value), at each leg's ask. These add up to the Overview tab's Reg T for open orders.")
+            .tip("Margin required", "What this order would require under Reg T at the close of the session it fills in: its bought legs that open positions in full (long options have no loan value), at the price each would fill at when the order fills at your limit (each leg starts at its mid, and the gap to your limit is shared out in proportion to each leg's bid/ask spread). These add up to the Overview tab's Reg T for open orders.")
             .f("Edge vs mid", super::fm(true, 2))
             .f("Edge vs est.", super::fm(true, 2));
         let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", "Natural", "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])

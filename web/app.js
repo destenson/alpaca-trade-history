@@ -1363,33 +1363,48 @@ function expWarning(o) {
   const many = worst.what.length > 1;
   return { cls: worst.n === 0 ? 'today' : 'next', text: `⚠ DTE${worst.n}: this order opens ${worst.what.join(', ')}, which expire${many ? '' : 's'} at ${worst.n === 0 ? "today's close" : `the close ${when} (the next trading session)`}.` };
 }
-// What an order requires under Reg T at the close of the session it fills in: bought option legs that open
-// positions in full (long options have no loan value), at each leg's ask (its last trade when it has no quote),
-// and a stock buy at its limit × the initial margin rate (50%, or all of it when the stock isn't marginable).
+// What an order requires under Reg T at the close of the session it fills in, if it fills at net limit `lim`
+// (debit positive): bought option legs that open positions in full (long options have no loan value), at the
+// price each would fill at, and a stock buy at the limit × the initial margin rate (50%, or all of it when the
+// stock isn't marginable). As in the engine (fullypaid::leg_fill_prices): a single leg fills at the limit; in a
+// multi-leg order each leg starts at its quote mid and the gap to the limit is shared out in proportion to each
+// leg's half bid/ask spread.
 const longLegs = (o) => (o.legs?.length ? o.legs : [o]).filter((l) => l.side === 'buy' && OCC.test(l.symbol || '')
   && (/_to_open$/.test(l.position_intent || '') || (!l.position_intent && (o.opening || o.roll || !o.synthetic))));
-function orderNeed(o, extra = {}) {
+function legFillPrices(legs, lim) {      // legs: [{ r: signed ratio, b, a }]
+  if (legs.length === 1) return [Math.abs(lim) / Math.abs(legs[0].r)];
+  if (legs.some((l) => !(l.a > 0 && l.b > 0 && l.a >= l.b))) return legs.map(() => null);
+  const netMid = legs.reduce((t, l) => t + l.r * (l.a + l.b) / 2, 0);
+  const h = legs.reduce((t, l) => t + Math.abs(l.r) * (l.a - l.b) / 2, 0);
+  const gap = lim - netMid, n = legs.reduce((t, l) => t + Math.abs(l.r), 0);
+  return legs.map((l) => Math.max(0, (l.a + l.b) / 2 + Math.sign(l.r) * (h > 1e-9 ? gap * (l.a - l.b) / 2 / h : gap / n)));
+}
+function orderNeed(o, lim, extra = {}) {
   const snaps = { ...(lastBundle?.option_snapshots || {}), ...extra };
-  let need = 0;
-  for (const l of longLegs(o)) {
-    const s = snaps[l.symbol] || {};
-    const ask = +(s.latestQuote?.ap) > 0 ? +s.latestQuote.ap : +(s.latestTrade?.p) > 0 ? +s.latestTrade.p : 0;
-    need += (+o.qty || 0) * (+(l.ratio_qty || 1)) * ask * 100;
+  const all = o.legs?.length ? o.legs : [o];
+  if (all.some((l) => OCC.test(l.symbol || ''))) {
+    const legs = all.map((l) => { const q = snaps[l.symbol]?.latestQuote || {}; return { r: (+(l.ratio_qty || 1)) * (l.side === 'buy' ? 1 : -1), b: +q.bp, a: +q.ap }; });
+    const px = legFillPrices(legs, lim);
+    const long = new Set(longLegs(o));
+    return all.reduce((t, l, i) => t + (long.has(l) && px[i] !== null ? (+o.qty || 0) * (+(l.ratio_qty || 1)) * px[i] * 100 : 0), 0);
   }
-  if (!o.legs?.length && o.side === 'buy' && !OCC.test(o.symbol || '') && !/_to_close$/.test(o.position_intent || '')) {
+  if (o.side === 'buy' && !/_to_close$/.test(o.position_intent || '')) {
     const p = (lastBundle?.positions || []).find((x) => x.symbol === o.symbol);
     const rate = p?.asset_marginable === false ? 1 : 0.5;
     const short = p && +p.qty < 0 ? -p.qty : 0;
-    need += Math.max(0, (+o.qty || 0) - short) * (+o.limit_price || 0) * rate;
+    return Math.max(0, (+o.qty || 0) - short) * Math.abs(lim) * rate;
   }
-  return need;
+  return 0;
 }
 // A new order that would take what the session's purchases require at the close (due so far today, plus open
 // orders, plus this order) past the account's Reg T excess at the last close (SMA): a Reg T call at the close.
 function regtWarning(c, extra) {
   const fp = reports?.fully_paid, sma = Number(lastBundle?.account?.sma);
   if (!fp || !Number.isFinite(sma)) return null;
-  const add = (c.place || c.swap ? orderNeed(c.order, extra) : 0) - (c.swap ? orderNeed(c.swap, extra) : 0);
+  const lim = newLimit();
+  if (lim === null) return null;
+  const qty = c.qtyEdit ? Number($('ordQty').value) || c.qty : c.qty;
+  const add = (c.place || c.swap ? orderNeed({ ...c.order, qty }, lim, extra) : 0) - (c.swap ? orderNeed(c.swap, swapLim(c.swap), extra) : 0);
   if (!(add > 0)) return null;
   // after today's close the order can only fill in the next session, where today's purchases no longer count
   const nyHour = +new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(new Date());
@@ -1400,17 +1415,19 @@ function regtWarning(c, extra) {
     `that is ${money2(total)}, which is ${money2(total - sma)} more than the ${money2(sma)} Reg T excess (SMA) Alpaca reported at the last close. ` +
     'If all of it fills this session, expect a Reg T call at the close.';
 }
-// shown when the popup opens; bought legs with no quote in the report (e.g. a cancelled order's) are fetched first
+// shown when the popup opens; legs with no quote in the report (e.g. a cancelled order's) are fetched first
 async function showRegt(c) {
   $('ordRegT').hidden = true;
   if (!c || !(c.place || c.swap)) return;
   const have = lastBundle?.option_snapshots || {};
-  const missing = [...new Set([...longLegs(c.order), ...(c.swap ? longLegs(c.swap) : [])].map((l) => l.symbol).filter((s) => !have[s]))];
+  const optLegs = (o) => (o.legs?.length ? o.legs : [o]).filter((l) => OCC.test(l.symbol || ''));
+  const missing = [...new Set([...optLegs(c.order), ...(c.swap ? optLegs(c.swap) : [])].map((l) => l.symbol).filter((s) => !have[s]))];
   let extra = {};
   if (missing.length && lastCreds) {
     try { extra = await new Alpaca(lastCreds).optionSnapshots(missing); } catch (_) { extra = {}; }
   }
   if (ordCur !== c) return;
+  c.regtExtra = extra;
   const w = regtWarning(c, extra);
   $('ordRegT').hidden = !w;
   $('ordRegT').textContent = w || '';
@@ -1606,7 +1623,15 @@ function newLimit() {
   const r = roundPx(ordCur, v);
   return ordCur.mleg && $('ordSide').value === 'credit' ? -r : r;
 }
-for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { setOrdMode(); $('ordErr').hidden = true; syncProfit(); });
+for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { setOrdMode(); $('ordErr').hidden = true; syncProfit(); regtSync(); });
+// the Reg T warning follows the limit and quantity as they are typed (once the popup's quotes are in)
+function regtSync() {
+  const c = ordCur;
+  if (!c || !c.regtExtra) return;
+  const w = regtWarning(c, c.regtExtra);
+  $('ordRegT').hidden = !w;
+  $('ordRegT').textContent = w || '';
+}
 // signed (debit positive) <-> what the inputs hold
 const signedOf = (c, nl) => (c.mleg ? nl : (c.order.side === 'sell' ? -nl : nl));
 function syncProfit() {          // price typed: show the profit it gives
@@ -1631,6 +1656,7 @@ $('ordProfit').addEventListener('input', () => {      // profit typed: set the p
   $('ordSide').value = net < 0 ? 'credit' : 'debit';
   const got = -net * c.scale - c.basis;
   $('ordProfitNote').textContent = `→ ${dc(net, c.mleg)}` + (Math.abs(got - want) >= 0.005 ? ` (profit ${got < 0 ? '−' : ''}${money2(got)} after rounding to the cent)` : '');
+  regtSync();
 });
 
 // Cancel the order outright (two clicks)
