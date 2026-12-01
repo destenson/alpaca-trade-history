@@ -377,11 +377,39 @@ impl<'a> Report<'a> {
             .filter(|r| r.kind == crate::ledger::Kind::Income && a.start.map(|s| r.date >= s).unwrap_or(true))
             .map(|r| (r.date, r.symbol, r.cash))
             .collect();
-        let df: Vec<_> = dividend_table(&divs, &a.bundle.bars, &|u| spot_from(a, u)).into_iter().filter(|r| r.paid > 0.0).collect();
+        let buys: Vec<(NaiveDate, String, f64)> = a
+            .ledger
+            .events
+            .iter()
+            .filter(|e| e.kind == crate::ledger::Kind::Trade && !e.is_option && e.qty > 0.0)
+            .map(|e| (e.ny_date(), e.symbol.clone(), e.qty))
+            .collect();
+        let df: Vec<_> = dividend_table(&divs, &buys, &a.bundle.bars, &|u| spot_from(a, u)).into_iter().filter(|r| r.paid > 0.0).collect();
         if df.is_empty() {
             return String::new();
         }
-        let mut tb = Tbl::new(&["Symbol", "Payments", "Dividends paid", "Shares", "Avg cost", "Cash left", "Price now", "Value now", "Gain on shares"])
+        let mut held: IndexMap<String, f64> = IndexMap::new();
+        for p in a.open_positions.iter().filter(|p| !p.is_option) {
+            *held.entry(p.symbol.clone()).or_insert(0.0) += p.qty;
+        }
+        let diff = |c: &Cell| {
+            let v = c.f();
+            let base = if v.is_nan() || v.abs() < 1e-9 {
+                "on plan".to_string()
+            } else if v > 0.0 {
+                format!("buy {}", util::g(v))
+            } else {
+                format!("{} extra", util::g(-v))
+            };
+            match c {
+                Cell::OrderF(_, _, refs) => match serde_json::from_str::<Value>(refs).ok().and_then(|r| r.get("open").and_then(|x| x.as_f64())) {
+                    Some(q) => format!("{} · {} on order", base, util::g(q)),
+                    None => base,
+                },
+                _ => base,
+            }
+        };
+        let mut tb = Tbl::new(&["Symbol", "Payments", "Dividends paid", "Shares", "Avg cost", "Cash left", "Price now", "Value now", "Gain on shares", "Dividend ROI", "ROI reinvested", "You hold", "Bought since", "Vs. plan"])
             .f("Payments", super::fg())
             .f("Dividends paid", super::fm(false, 2))
             .f("Shares", super::fg())
@@ -390,26 +418,50 @@ impl<'a> Report<'a> {
             .f("Price now", super::fm(false, 2))
             .f("Value now", super::fm(false, 2))
             .f("Gain on shares", super::fm(true, 2))
+            .f("Dividend ROI", super::fp(true, 1))
+            .f("ROI reinvested", super::fp(true, 1))
+            .f("You hold", super::fg())
+            .f("Bought since", super::fg())
+            .f("Vs. plan", diff)
             .tip("Payments", "Dividend payments received on this stock.")
             .tip("Dividends paid", "Total dividends received on this stock, net of any tax withheld.")
-            .tip("Shares", "Whole shares the dividends would have bought at each pay day's close: what to buy to reinvest them.")
+            .tip("Shares", "Whole shares the dividends would have bought at each pay day's close.")
             .tip("Cash left", "Dividends not yet used: less than one share's price.")
-            .tip("Price now", "Current price of the stock.");
-        // "Price now" places a new limit buy of the stock at today's price, as on the Options reinvest card:
-        // the plan's shares minus the shares still to fill on its open limit buys, or 1 share when that leaves none
+            .tip("Price now", "Current price of the stock.")
+            .tip("Dividend ROI", "Dividends paid ÷ the cost basis of the shares you hold now.")
+            .tip("ROI reinvested", "With the dividends reinvested: (value now of the plan's shares + cash left) ÷ the cost basis of the shares you hold now.")
+            .tip("Bought since", "Shares of this stock you bought on or after the first pay day the plan bought shares.")
+            .tip("Vs. plan", "'buy N' = shares still to buy to match the plan; 'N extra' = you bought more than it calls for since then.");
+        // as on the Options reinvest card: "Vs. plan" places a limit buy of the N shares still to buy (or changes the
+        // open limit buy for the stock, if there is one); "Price now" always places a new one, N minus the shares
+        // still to fill on its open limit buys, or 1 share when that leaves none
         let orders = O::parse_orders(&a.bundle.orders);
+        let open_buy = |sym: &str| orders.iter().find(|o| !o.is_option && o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == sym && o.legs[0].ratio > 0.0);
         let on_order = |sym: &str| -> f64 {
             orders.iter().filter(|o| !o.is_option && o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == sym && o.legs[0].ratio > 0.0).map(|o| o.units).sum()
         };
-        let buy = |r: &crate::reinvest::DivRow| -> Cell {
+        let buy = |r: &crate::reinvest::DivRow, v: f64, n: f64, from_plan: bool| -> Cell {
             if !r.price_now.is_finite() || r.price_now <= 0.0 || !super::is_ticker(&r.symbol) {
-                return Cell::F(r.price_now);
+                return Cell::F(v);
             }
-            let n = (r.shares as f64 - on_order(&r.symbol)).ceil().max(1.0);
+            if let Some(o) = open_buy(&r.symbol).filter(|_| from_plan) {
+                let mut refs = json!({"label": format!("{} limit buy", r.symbol), "prefill": jr(r.price_now, 4), "open": on_order(&r.symbol)});
+                if n >= 1.0 {
+                    refs["qty"] = json!(n);
+                }
+                return Cell::OrderF(v, o.id.clone(), refs.to_string());
+            }
+            if n < 1.0 {
+                return Cell::F(v);
+            }
             let refs = json!({"label": format!("{} shares", r.symbol), "prefill": jr(r.price_now, 4), "buy": {"symbol": r.symbol, "qty": n}});
-            Cell::OrderF(r.price_now, format!("buy:{}", r.symbol), refs.to_string())
+            Cell::OrderF(v, format!("buy:{}", r.symbol), refs.to_string())
         };
         for r in &df {
+            let hq = held.get(&r.symbol).copied().unwrap_or(0.0);
+            let basis = if hq > 0.0 { a.close_basis(&[(r.symbol.clone(), hq)]) } else { f64::NAN };
+            let roi = |x: f64| if basis.is_finite() && basis > 0.0 { x / basis } else { f64::NAN };
+            let reinvested = if r.shares > 0 { r.value + r.cash } else { r.cash };
             tb.push(vec![
                 Cell::s(&r.symbol),
                 Cell::I(r.payments as i64),
@@ -417,35 +469,41 @@ impl<'a> Report<'a> {
                 Cell::I(r.shares),
                 Cell::F(r.avg_cost),
                 Cell::F(r.cash),
-                buy(r),
+                buy(r, r.price_now, (r.short_by.ceil() - on_order(&r.symbol)).ceil().max(1.0), false),
                 Cell::F(if r.shares > 0 { r.value } else { f64::NAN }),
                 Cell::F(r.gain),
+                Cell::F(roi(r.paid)),
+                Cell::F(roi(reinvested)),
+                Cell::F(hq),
+                Cell::F(r.bought_since),
+                buy(r, r.short_by, if r.short_by > 0.0 { r.short_by.ceil() } else { 0.0 }, true),
             ]);
         }
+        let to_buy: Vec<_> = df.iter().filter(|r| r.short_by > 0.0).collect();
+        let buy_cost: f64 = to_buy.iter().map(|r| r.short_by * r.price_now).filter(|v| !v.is_nan()).sum();
         let tot_cost: f64 = df.iter().map(|r| r.cost).sum();
         let tot_val: f64 = df.iter().map(|r| r.value).filter(|v| !v.is_nan()).sum();
-        let buy_cost: f64 = df.iter().map(|r| r.shares as f64 * r.price_now).filter(|v| !v.is_nan()).sum();
         let unpriced: usize = df.iter().map(|r| r.unpriced).sum();
         let sub = format!(
-            "Dividends from {} stock{} ({}) would have bought shares costing {}, worth {} now ({}). Reinvesting them means buying {} shares across {} names for about {} at current prices.",
+            "Dividends from {} stock{} ({}) would have bought shares costing {}, worth {} now ({}). Matching the plan means buying {} shares across {} names for about {} at current prices.",
             df.len(),
             if df.len() == 1 { "" } else { "s" },
             money(df.iter().map(|r| r.paid).sum(), false, 0),
             money(tot_cost, false, 0),
             money(tot_val, false, 0),
             money(tot_val - tot_cost, true, 0),
-            df.iter().map(|r| r.shares).sum::<i64>(),
-            df.iter().filter(|r| r.shares > 0).count(),
+            to_buy.iter().map(|r| r.short_by).sum::<f64>().trunc() as i64,
+            to_buy.len(),
             money(buy_cost, false, 0)
         );
-        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Shares</b> is what to buy to reinvest them; shares you already bought don't reduce it. Counts dividends from the analysis start date.".to_string();
+        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Vs. plan</b> compares with the shares you bought from the plan's first buy on (<b>Bought since</b>), however you bought them. <b>Dividend ROI</b> and <b>ROI reinvested</b> are against the cost basis of the shares you hold now (blank when you hold none). Counts dividends from the analysis start date.".to_string();
         if unpriced > 0 {
             note.push_str(&format!(" {} pay day(s) had no price history, so no shares were bought then.", unpriced));
         }
         format!(
             "<figure class=\"card wide\"><h3>Dividends reinvested in the stock</h3><p class=\"sub\">{}</p>{}<p class=\"note\">{}</p></figure>",
             sub,
-            table(&tb, "t_divreinvest", &["Gain on shares"]),
+            table(&tb, "t_divreinvest", &["Gain on shares", "Dividend ROI", "ROI reinvested"]),
             note
         )
     }

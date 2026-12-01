@@ -615,15 +615,17 @@ fn d(s: &str) -> chrono::NaiveDate {
 #[test]
 fn dividends_buy_whole_shares_on_pay_day_and_carry_the_rest() {
     let divs = vec![(d("2026-01-05"), "XYZ".to_string(), 30.0), (d("2026-01-07"), "XYZ".to_string(), 60.0), (d("2026-01-07"), "XYZ".to_string(), -6.0)];
-    let r = &dividend_table(&divs, &xyz_bars(), &|_| Some(30.0))[0];
+    let r = &dividend_table(&divs, &[(d("2026-01-06"), "XYZ".to_string(), 5.0), (d("2026-01-08"), "XYZ".to_string(), 1.0)], &xyz_bars(), &|_| Some(30.0))[0];
     assert_eq!((r.payments, r.paid), (2, 84.0));
     // day 1: $30 < $40 buys nothing; day 3: $84 at $25 buys 3, $9 left
     assert!(r.shares == 3 && approx(r.cost, 75.0) && approx(r.cash, 9.0));
     assert!(approx(r.value, 90.0) && approx(r.gain, 15.0) && r.unpriced == 0);
+    // only buys from the plan's first buy (day 3) on count against it
+    assert!(r.bought_since == 1.0 && r.short_by == 2.0);
 }
 
 #[test]
 fn dividends_without_price_history_buy_nothing() {
-    let r = &dividend_table(&[(d("2026-01-05"), "ABC".to_string(), 50.0)], &json!({}), &|_| None)[0];
+    let r = &dividend_table(&[(d("2026-01-05"), "ABC".to_string(), 50.0)], &[], &json!({}), &|_| None)[0];
     assert!(r.shares == 0 && r.cash == 50.0 && r.unpriced == 1 && r.value.is_nan());
 }

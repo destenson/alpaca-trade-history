@@ -124,10 +124,15 @@ pub struct DivRow {
     pub value: f64,
     pub gain: f64,
     pub unpriced: usize,
+    /// shares of the stock bought on or after the first pay day that bought plan shares
+    pub bought_since: f64,
+    /// plan shares minus `bought_since` (> 0: still to buy)
+    pub short_by: f64,
 }
 
 /// `divs`: (pay day, stock, amount) for every dividend-type cash row (withholdings are negative).
-pub fn dividend_table(divs: &[(NaiveDate, String, f64)], bars: &Value, price_now: &dyn Fn(&str) -> Option<f64>) -> Vec<DivRow> {
+/// `buys`: (day, stock, shares) for every stock buy fill.
+pub fn dividend_table(divs: &[(NaiveDate, String, f64)], buys: &[(NaiveDate, String, f64)], bars: &Value, price_now: &dyn Fn(&str) -> Option<f64>) -> Vec<DivRow> {
     let mut sorted: Vec<&(NaiveDate, String, f64)> = divs.iter().filter(|d| !d.1.is_empty() && d.2 != 0.0).collect();
     sorted.sort_by_key(|d| d.0);
     let mut groups: IndexMap<&str, Vec<&(NaiveDate, String, f64)>> = IndexMap::new();
@@ -147,6 +152,10 @@ pub fn dividend_table(divs: &[(NaiveDate, String, f64)], bars: &Value, price_now
             plan.add(d, amt, px);
         }
         let now = price_now(sym).filter(|v| *v != 0.0);
+        let bought_since: f64 = match plan.buys.first() {
+            Some((d0, _, _)) => buys.iter().filter(|b| b.1 == sym && b.0 >= *d0).map(|b| b.2).sum::<f64>() + 0.0,
+            None => 0.0,
+        };
         rows.push(DivRow {
             symbol: sym.to_string(),
             payments: g.iter().filter(|x| x.2 > 0.0).count(),
@@ -162,6 +171,8 @@ pub fn dividend_table(divs: &[(NaiveDate, String, f64)], bars: &Value, price_now
                 _ => f64::NAN,
             },
             unpriced,
+            bought_since,
+            short_by: plan.shares as f64 - bought_since,
         });
     }
     rows.sort_by(|a, b| b.paid.total_cmp(&a.paid));
