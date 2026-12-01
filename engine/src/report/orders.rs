@@ -886,6 +886,7 @@ impl<'a> Report<'a> {
                 table(&st, "t_pos", &["Unrealized", "%"])
             ));
         }
+        parts.push(self.dividend_card());
         // options: one collapsible group per underlying, its total first
         let mut by: std::collections::BTreeMap<&str, Vec<&crate::analysis::OpenPos>> = std::collections::BTreeMap::new();
         for x in op.iter().filter(|x| x.is_option) {

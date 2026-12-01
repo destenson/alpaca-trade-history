@@ -11,7 +11,7 @@ use super::{dur, iso, jf, jr, jvec, lim, pn, slug, spot_from, table, when, Cell,
 use crate::analysis::{ComboRow, OpenPos};
 use crate::interpret::{build_units, readings, OptRow};
 use crate::orders as O;
-use crate::reinvest::reinvest_table;
+use crate::reinvest::{dividend_table, reinvest_table};
 use crate::reprice as rp;
 use crate::util::{self, esc, interp, money, num, pct};
 
@@ -360,6 +360,92 @@ impl<'a> Report<'a> {
             "<figure class=\"card wide\"><h3>Option profits reinvested in the underlying</h3><p class=\"sub\">{}</p>{}<p class=\"note\">{}</p></figure>",
             sub,
             table(&tb, "t_reinvest", &["Gain on shares", "Cash left (L)"]),
+            note
+        )
+    }
+
+    /// Positions tab: the Options reinvest card's plan, fed by each stock's dividends instead of option profits.
+    pub fn dividend_card(&mut self) -> String {
+        let a = self.a;
+        if self.share {
+            return String::new();
+        }
+        let divs: Vec<(NaiveDate, String, f64)> = a
+            .ledger
+            .cash_rows()
+            .into_iter()
+            .filter(|r| r.kind == crate::ledger::Kind::Income && a.start.map(|s| r.date >= s).unwrap_or(true))
+            .map(|r| (r.date, r.symbol, r.cash))
+            .collect();
+        let df: Vec<_> = dividend_table(&divs, &a.bundle.bars, &|u| spot_from(a, u)).into_iter().filter(|r| r.paid > 0.0).collect();
+        if df.is_empty() {
+            return String::new();
+        }
+        let mut tb = Tbl::new(&["Symbol", "Payments", "Dividends paid", "Shares", "Avg cost", "Cash left", "Price now", "Value now", "Gain on shares"])
+            .f("Payments", super::fg())
+            .f("Dividends paid", super::fm(false, 2))
+            .f("Shares", super::fg())
+            .f("Avg cost", super::fm(false, 2))
+            .f("Cash left", super::fm(false, 2))
+            .f("Price now", super::fm(false, 2))
+            .f("Value now", super::fm(false, 2))
+            .f("Gain on shares", super::fm(true, 2))
+            .tip("Payments", "Dividend payments received on this stock.")
+            .tip("Dividends paid", "Total dividends received on this stock, net of any tax withheld.")
+            .tip("Shares", "Whole shares the dividends would have bought at each pay day's close: what to buy to reinvest them.")
+            .tip("Cash left", "Dividends not yet used: less than one share's price.")
+            .tip("Price now", "Current price of the stock.");
+        // "Price now" places a new limit buy of the stock at today's price, as on the Options reinvest card:
+        // the plan's shares minus the shares still to fill on its open limit buys, or 1 share when that leaves none
+        let orders = O::parse_orders(&a.bundle.orders);
+        let on_order = |sym: &str| -> f64 {
+            orders.iter().filter(|o| !o.is_option && o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == sym && o.legs[0].ratio > 0.0).map(|o| o.units).sum()
+        };
+        let buy = |r: &crate::reinvest::DivRow| -> Cell {
+            if !r.price_now.is_finite() || r.price_now <= 0.0 || !super::is_ticker(&r.symbol) {
+                return Cell::F(r.price_now);
+            }
+            let n = (r.shares as f64 - on_order(&r.symbol)).ceil().max(1.0);
+            let refs = json!({"label": format!("{} shares", r.symbol), "prefill": jr(r.price_now, 4), "buy": {"symbol": r.symbol, "qty": n}});
+            Cell::OrderF(r.price_now, format!("buy:{}", r.symbol), refs.to_string())
+        };
+        for r in &df {
+            tb.push(vec![
+                Cell::s(&r.symbol),
+                Cell::I(r.payments as i64),
+                Cell::F(r.paid),
+                Cell::I(r.shares),
+                Cell::F(r.avg_cost),
+                Cell::F(r.cash),
+                buy(r),
+                Cell::F(if r.shares > 0 { r.value } else { f64::NAN }),
+                Cell::F(r.gain),
+            ]);
+        }
+        let tot_cost: f64 = df.iter().map(|r| r.cost).sum();
+        let tot_val: f64 = df.iter().map(|r| r.value).filter(|v| !v.is_nan()).sum();
+        let buy_cost: f64 = df.iter().map(|r| r.shares as f64 * r.price_now).filter(|v| !v.is_nan()).sum();
+        let unpriced: usize = df.iter().map(|r| r.unpriced).sum();
+        let sub = format!(
+            "Dividends from {} stock{} ({}) would have bought shares costing {}, worth {} now ({}). Reinvesting them means buying {} shares across {} names for about {} at current prices.",
+            df.len(),
+            if df.len() == 1 { "" } else { "s" },
+            money(df.iter().map(|r| r.paid).sum(), false, 0),
+            money(tot_cost, false, 0),
+            money(tot_val, false, 0),
+            money(tot_val - tot_cost, true, 0),
+            df.iter().map(|r| r.shares).sum::<i64>(),
+            df.iter().filter(|r| r.shares > 0).count(),
+            money(buy_cost, false, 0)
+        );
+        let mut note = "How it's counted: each dividend paid on a stock adds to a pot for that stock on its pay day (net of any tax withheld); whenever the pot covers a share, whole shares are bought at that day's close and the rest stays in the pot (<b>Cash left</b>). <b>Shares</b> is what to buy to reinvest them; shares you already bought don't reduce it. Counts dividends from the analysis start date.".to_string();
+        if unpriced > 0 {
+            note.push_str(&format!(" {} pay day(s) had no price history, so no shares were bought then.", unpriced));
+        }
+        format!(
+            "<figure class=\"card wide\"><h3>Dividends reinvested in the stock</h3><p class=\"sub\">{}</p>{}<p class=\"note\">{}</p></figure>",
+            sub,
+            table(&tb, "t_divreinvest", &["Gain on shares"]),
             note
         )
     }

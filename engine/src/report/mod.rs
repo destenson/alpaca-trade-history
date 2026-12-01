@@ -111,11 +111,13 @@ pub struct Tbl<'a> {
     pub badges: std::collections::HashMap<(usize, String), String>,
     /// What a cell sorts by when it isn't its shown value: (row, column) -> number (see `Tbl::sort_key`)
     pub sort_keys: std::collections::HashMap<(usize, String), f64>,
+    /// Header hover tips for this table only, in place of the glossary's (see `Tbl::tip`)
+    pub tips: std::collections::HashMap<String, String>,
 }
 
 impl<'a> Tbl<'a> {
     pub fn new(cols: &[&str]) -> Tbl<'a> {
-        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default() }
+        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default() }
     }
     /// A badge (HTML, e.g. `exp_badge`) after column `col` of the last row pushed; empty = none.
     pub fn badge(&mut self, col: &str, html: String) {
@@ -129,8 +131,13 @@ impl<'a> Tbl<'a> {
             self.sort_keys.insert((self.rows.len() - 1, col.to_string()), v);
         }
     }
+    /// Column `col`'s header tip in this table, in place of the glossary's.
+    pub fn tip(mut self, col: &str, text: &str) -> Self {
+        self.tips.insert(col.to_string(), text.to_string());
+        self
+    }
     pub fn with_cols(cols: Vec<String>) -> Tbl<'a> {
-        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default() }
+        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default() }
     }
     pub fn f(mut self, col: &str, f: impl Fn(&Cell) -> String + 'a) -> Self {
         self.fmt.push((col.to_string(), Box::new(f)));
@@ -367,7 +374,7 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
     if t.rows.is_empty() {
         return "<p class=\"empty\">No rows.</p>".into();
     }
-    let th: String = t.cols.iter().enumerate().map(|(i, c)| format!("<th data-k=\"{}\"{}>{}</th>", i, tip_attr(c), esc(c))).collect();
+    let th: String = t.cols.iter().enumerate().map(|(i, c)| format!("<th data-k=\"{}\"{}>{}</th>", i, t.tips.get(c).map(|x| format!(" data-tip=\"{}\" tabindex=\"0\"", esc(x))).unwrap_or_else(|| tip_attr(c)), esc(c))).collect();
     let mut body = String::new();
     let mut gid: Vec<String> = Vec::new();
     for (ri, r) in t.rows.iter().enumerate() {
