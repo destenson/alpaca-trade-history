@@ -18,8 +18,6 @@ impl<'a> Report<'a> {
         let today = self.today();
         let days = by_day(&a.ledger.events, &a.bundle.positions);
         let done = days.iter().find(|d| d.date == Some(today)).cloned().unwrap_or_default();
-        let acct = a.bundle.account.as_ref();
-        let sma = acct.and_then(|x| crate::jv::ff(x, "sma"));
         let (allo, needs) = self.regt_orders();
 
         let mut parts = vec![Self::tiles(&self.regt_tiles())];
@@ -55,22 +53,16 @@ impl<'a> Report<'a> {
         ));
 
         // ---- open orders
-        let mut to = Tbl::new(&["#", "Underlying", "Legs", "Limit", "Bought legs at", "Margin required", "Running total", "SMA left"])
+        let mut to = Tbl::new(&["#", "Underlying", "Legs", "Limit", "Bought legs at", "Margin required"])
             .f("Margin required", super::fm(false, 2))
-            .f("Running total", super::fm(false, 2))
-            .f("SMA left", super::fm(true, 2))
             .tip("Bought legs at", "The price each bought leg that opens a position would fill at when the order fills at your limit: each leg starts at its quote mid, and the gap to your limit is shared out in proportion to each leg's bid/ask spread.")
-            .tip("Margin required", "What the order requires at the close if it fills: its bought option legs in full, stock buys at 50%.")
-            .tip("Running total", "Today's purchases plus this order and every order above it.")
-            .tip("SMA left", "The SMA minus the running total: below zero, these orders filling this session would bring a Reg T call at the close.");
-        let mut run = done.required();
+            .tip("Margin required", "What the order requires at the close if it fills: its bought option legs in full, stock buys at 50%.");
         let mut k = 0;
         for (o, n) in allo.iter().zip(&needs) {
             if n.1 == 0 {
                 continue;
             }
             k += 1;
-            run += n.0;
             let at: Vec<String> = n.3.iter().map(|(sym, q, p, _)| format!("{}{} {}", if *q != 1.0 { format!("{}× ", util::g(*q)) } else { String::new() }, leg(sym), p.map(|v| format!("${:.2}", v)).unwrap_or_else(|| "no quote".into()))).collect();
             to.push(vec![
                 Cell::I(k),
@@ -79,17 +71,13 @@ impl<'a> Report<'a> {
                 if o.is_option { limit_cell(o) } else { Cell::s(px(o.net, false)) },
                 Cell::s(at.join(", ")),
                 if n.2 > 0 { Cell::N } else { Cell::F(n.0) },
-                Cell::F(run),
-                sma.map(|s| Cell::F(s - run)).unwrap_or(Cell::N),
             ]);
             to.badge("Legs", self.order_badge(o));
         }
         parts.push(format!(
-            "<figure class=\"card wide\"><h3>Open orders if they fill</h3><p class=\"sub\">Open orders that buy, in the order they were placed, each at your limit. The running total starts from today's purchases ({}); <b>SMA left</b> is the {} {} minus that total.</p>{}</figure>",
-            money(done.required(), false, 2),
-            SMA,
-            sma.map(|v| money(v, false, 2)).unwrap_or_else(|| "–".into()),
-            if to.rows.is_empty() { "<p class=\"empty\">No open orders that buy.</p>".into() } else { table(&to, "t_regt_orders", &["SMA left"]) }
+            "<figure class=\"card wide\"><h3>Open orders if they fill</h3><p class=\"sub\">Open orders that buy, each filled at your limit: {} in all.</p>{}</figure>",
+            money(needs.iter().map(|n| n.0).sum::<f64>(), false, 2),
+            if to.rows.is_empty() { "<p class=\"empty\">No open orders that buy.</p>".into() } else { table(&to, "t_regt_orders", &[]) }
         ));
 
         // ---- each past close
