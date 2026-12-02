@@ -491,7 +491,9 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
     step(`Loading quotes and Greeks for ${openOpts.length} option contracts (positions + open orders)…`);
     option_snapshots = await api.optionSnapshots(openOpts);
   }
-  const missing = [...new Set([...unds.filter((s) => !bars[s]), ...orderUnds])];
+  // stock order symbols with no price history (never traded), for the Orders tab's Price now
+  const orderStocks = orders.filter((o) => o.symbol && !OCC.test(o.symbol) && !(o.legs || []).some((l) => OCC.test(l.symbol || '')) && !bars[o.symbol]).map((o) => o.symbol);
+  const missing = [...new Set([...unds.filter((s) => !bars[s]), ...orderUnds, ...orderStocks])];
   const prices = missing.length ? await api.latestPrices(missing) : {};
   let clock = null, stock_snapshots = {};
   if (rpUnds.length) {

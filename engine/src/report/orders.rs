@@ -199,22 +199,15 @@ impl<'a> Report<'a> {
         let market = self.market().cloned().unwrap();
         O::evaluate(&mut allo, &a.ledger, &a.open_positions, snaps, &|u| spot_from(a, u), today, Some(&market));
         let skipped_close = allo.iter().filter(|o| o.is_option && o.effect == "close").count();
-        let skipped_stock = allo.iter().filter(|o| !o.is_option).count();
-        let mut skipped = Vec::new();
-        if skipped_close > 0 {
-            skipped.push(format!("{} closing option order{}", skipped_close, if skipped_close != 1 { "s" } else { "" }));
-        }
-        if skipped_stock > 0 {
-            skipped.push(format!("{} stock order{}", skipped_stock, if skipped_stock != 1 { "s" } else { "" }));
-        }
-        let skip_note = if skipped.is_empty() {
-            String::new()
+        let skip_note = if skipped_close > 0 {
+            format!("<p class=\"note\">Not projected here: {} closing option order{} (take-profits and exits on positions you already hold).</p>", skipped_close, if skipped_close != 1 { "s" } else { "" })
         } else {
-            format!("<p class=\"note\">Not projected here: {} (take-profits and exits on positions you already hold).</p>", skipped.join(" and "))
+            String::new()
         };
+        let stock_card = self.stock_orders(&allo);
         let mut opening: Vec<PendingOrder> = allo.into_iter().filter(|o| o.is_option && o.effect != "close").collect();
         if opening.is_empty() {
-            self.section("orders", "Orders", format!("<p class=\"empty\">No open option strategy orders.</p>{}", skip_note));
+            self.section("orders", "Orders", format!("<p class=\"empty\">No open option strategy orders.</p>{}{}", stock_card, skip_note));
             return;
         }
         opening.sort_by(|x, y| {
@@ -541,8 +534,52 @@ impl<'a> Report<'a> {
         for (gi, (und, os)) in by_sym.into_iter().enumerate() {
             parts.push(self.underlying_card(gi, und, os, &opening, today, &market));
         }
+        parts.push(stock_card);
         parts.push(skip_note);
         self.section("orders", "Orders", parts.concat());
+    }
+
+    /// Every open stock order (buys and sells, closing ones included) in one table.
+    fn stock_orders(&mut self, allo: &[PendingOrder]) -> String {
+        let a = self.a;
+        let held: HashMap<&str, f64> = a.open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
+        let mut tb = Tbl::new(&["#", "Symbol", "Legs", "Order", "Limit", "Price now", "Margin required", "Placed"])
+            .f("Price now", super::fm(false, 2))
+            .f("Margin required", super::fm(false, 2))
+            .tip("Margin required", "What a buy would require under Reg T at the close of the session it fills in, at your limit: 50% initial margin, or 100% when the stock isn't marginable. Sells require none.");
+        let mut stocks: Vec<&PendingOrder> = allo.iter().filter(|o| !o.is_option).collect();
+        stocks.sort_by(|x, y| (x.underlying.clone(), x.submitted.map(|s| s.timestamp_micros()).unwrap_or(0)).cmp(&(y.underlying.clone(), y.submitted.map(|s| s.timestamp_micros()).unwrap_or(0))));
+        for (k, o) in stocks.iter().enumerate() {
+            let kind = match (o.order_type.as_str(), o.stop) {
+                (t, Some(sp)) if t.contains("stop") => format!("{} · stop ${} · {}", t.replace('_', " "), commas(sp, 2), o.tif.to_uppercase()),
+                (t, _) => format!("{} · {}", t.replace('_', " "), o.tif.to_uppercase()),
+            };
+            let placed = match o.submitted {
+                Some(s) => Cell::T(util::to_ny(&s).format("%m/%d %H:%M").to_string(), s.timestamp() as f64),
+                None => Cell::s("–"),
+            };
+            tb.push(vec![
+                Cell::I(k as i64 + 1),
+                Cell::s(&o.underlying),
+                Cell::s(o.legs_label()),
+                Cell::s(kind),
+                limit_cell(o),
+                Cell::F(o.spot.unwrap_or(f64::NAN)),
+                match crate::fullypaid::order_need(o, &a.bundle.option_snapshots, &held, &a.bundle.positions) {
+                    (_, 0, _) => Cell::N,
+                    (v, _, _) => Cell::F(v),
+                },
+                placed,
+            ]);
+            tb.badge("Legs", self.order_badge(o));
+        }
+        if tb.rows.is_empty() {
+            return String::new();
+        }
+        format!(
+            "<figure class=\"card wide\"><h3>Stock orders</h3><p class=\"sub\">Every open order to buy or sell shares; the ones that close shares you hold also show on the Positions tab. Click a limit price to change the order.</p>{}</figure>",
+            table(&tb, "t_stock_orders", &[])
+        )
     }
 
     /// One card per underlying, like the Options tab's position cards: a picker of all its orders
