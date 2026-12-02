@@ -196,6 +196,7 @@ impl<'a> Report<'a> {
             .f("Days", super::fnum(1))
             .f("P&L", super::fm(true, 2))
             .f("P&L at natural", super::fm(true, 2))
+            .tip("Days", "Calendar days held: from opening to closing, or to now while still open.")
             .f("P&L if filled", super::fm(true, 2))
             .f("Return on risk", super::fp(true, 0));
         let mut rows: Vec<&ComboRow> = c.iter().collect();
@@ -228,7 +229,7 @@ impl<'a> Report<'a> {
                 Cell::F(r.net_premium),
                 Cell::F(r.max_risk),
                 Cell::s(r.outcome),
-                Cell::F(r.hold_days),
+                Cell::F(if r.is_open { util::secs(&r.open_time, &self.now) / 86400.0 } else { r.hold_days }),
                 match closers.get(&r.combo_id) {
                     Some((id, refs, _)) => Cell::OrderF(r.pnl, id.clone(), refs.clone()),
                     None => Cell::F(r.pnl),
