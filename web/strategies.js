@@ -1241,15 +1241,19 @@ export function initStrategies(loadScript, acct) {
     }
     return out;
   }
+  const dteIn = (dte, lim) => dte === null || ((lim.minDte == null || dte >= lim.minDte) && (lim.maxDte == null || dte <= lim.maxDte));
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
     const spr = num('scMaxSpr');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat'), minRr: num('scMinRr') };   // a 0% spread is no criterion: any
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat'), minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte') };   // a 0% spread is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
     const run = ++sc.run, und = st.und, spot = st.spot;
-    const exps = Object.keys(st.chain).sort();
+    // the DTE range limits which expirations are downloaded (in trading sessions, as the DTE column)
+    const lim = scanLimits();
+    const exps = Object.keys(st.chain).sort().filter((e) => dteIn(sessionsTo(e), lim));
+    if (!exps.length) { $('scStatus').textContent = `No ${und} expiration within that DTE range.`; return; }
     $('scRun').disabled = true; $('scStop').hidden = false;
     sc.qcache = {};                           // fresh quotes on every scan
     let rows = [], done = 0;
@@ -1306,7 +1310,7 @@ export function initStrategies(loadScript, acct) {
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9));
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim));
     // conflicts with your account: buying a contract you have a sell order on (or selling one you have a buy
     // order on) is a wash Alpaca refuses; trading against a contract you hold closes it instead of opening
     for (const r of pool) {
@@ -1385,7 +1389,7 @@ export function initStrategies(loadScript, acct) {
   $('scRun').addEventListener('click', runScan);
   // Max spread: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   $('scMaxSpr').addEventListener('input', (e) => { if (!e.inputType && $('scMaxSpr').value !== '' && Number($('scMaxSpr').value) <= 0) $('scMaxSpr').value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
