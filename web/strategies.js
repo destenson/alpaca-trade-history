@@ -1252,8 +1252,8 @@ export function initStrategies(loadScript, acct) {
   const dteIn = (dte, lim) => dte === null || ((lim.minDte == null || dte >= lim.minDte) && (lim.maxDte == null || dte <= lim.maxDte));
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
-    const spr = num('scMaxSpr');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat'), minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread is no criterion: any
+    const spr = num('scMaxSpr'), nat = num('scMaxNat');
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
@@ -1395,8 +1395,8 @@ export function initStrategies(loadScript, acct) {
     renderLegs(); update();     // the page stays where it is: the builder below updates in place
   }
   $('scRun').addEventListener('click', runScan);
-  // Max spread: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
-  $('scMaxSpr').addEventListener('input', (e) => { if (!e.inputType && $('scMaxSpr').value !== '' && Number($('scMaxSpr').value) <= 0) $('scMaxSpr').value = ''; });
+  // Max spread and Max natural: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
+  for (const id of ['scMaxSpr', 'scMaxNat']) $(id).addEventListener('input', (e) => { if (!e.inputType && $(id).value !== '' && Number($(id).value) <= 0) $(id).value = ''; });
   for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
