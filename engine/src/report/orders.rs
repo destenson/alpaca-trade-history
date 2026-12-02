@@ -207,7 +207,7 @@ impl<'a> Report<'a> {
         let stock_card = self.stock_orders(&allo);
         let mut opening: Vec<PendingOrder> = allo.into_iter().filter(|o| o.is_option && o.effect != "close").collect();
         if opening.is_empty() {
-            self.section("orders", "Orders", format!("<p class=\"empty\">No open option strategy orders.</p>{}{}", stock_card, skip_note));
+            self.section("orders", "Orders", format!("{}<p class=\"empty\">No open option strategy orders.</p>{}", stock_card, skip_note));
             return;
         }
         opening.sort_by(|x, y| {
@@ -267,7 +267,7 @@ impl<'a> Report<'a> {
             tiles.insert(1, ("Moved since quotes".into(), stale.len().to_string(),
                 stale.iter().map(|u| format!("{} {}", u.symbol, pyfmt_pct(u.mv(), 1, true))).collect::<Vec<_>>().join(", ")));
         }
-        let mut parts = vec![Self::tiles(&tiles)];
+        let mut parts = vec![stock_card, Self::tiles(&tiles)];
 
         let pu: Vec<String> = {
             let mut v: Vec<String> = priced.iter().map(|&i| opening[i].underlying.clone()).collect();
@@ -534,7 +534,6 @@ impl<'a> Report<'a> {
         for (gi, (und, os)) in by_sym.into_iter().enumerate() {
             parts.push(self.underlying_card(gi, und, os, &opening, today, &market));
         }
-        parts.push(stock_card);
         parts.push(skip_note);
         self.section("orders", "Orders", parts.concat());
     }
