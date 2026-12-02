@@ -1226,6 +1226,12 @@ export function initStrategies(loadScript, acct) {
           const lo = spot * RR_DOWN ** days, hi = spot * RR_UP ** days;
           const capP = Math.max(...[lo, hi, ...a.ks.filter((k) => k > lo && k < hi)].map((x) => pnlAt(legs, x, -net * 100)));
           const capped = a.maxP === null || capP < a.maxP - 0.005;
+          // outlook: the P/L at expiration averaged over moves up (½ to 2 standard deviations) against the same
+          // moves down, and against no move (a single point misses strategies that only pay on bigger moves)
+          const avg = (dir) => [0.5, 1, 1.5, 2].reduce((t, m) => t + pnlAt(legs, spot * Math.exp(dir * m * sig), -net * 100), 0) / 4;
+          const pu = avg(1), pd = avg(-1), p0 = pnlAt(legs, spot, -net * 100);
+          const tilt = 0.2 * -a.maxL;
+          const outlook = pu - pd > tilt ? 'Bullish' : pd - pu > tilt ? 'Bearish' : p0 >= (pu + pd) / 2 ? 'Neutral' : 'Volatile';
           // chance of profit: the stretches between breakevens where the P/L is positive
           const edges = [0, ...a.be, Infinity];
           let pop = 0;
@@ -1233,7 +1239,7 @@ export function initStrategies(loadScript, acct) {
             const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
             if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
           }
-          out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
+          out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
             rr: capP / -a.maxL, rrCap: capped, pop, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
@@ -1245,7 +1251,7 @@ export function initStrategies(loadScript, acct) {
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
     const spr = num('scMaxSpr');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat'), minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte') };   // a 0% spread is no criterion: any
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat'), minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
@@ -1305,12 +1311,12 @@ export function initStrategies(loadScript, acct) {
     const tbl = $('scRows').closest('table');
     const lim = scanLimits();
     const k = sc.key, d = sc.dir;
-    const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' ? r[k] : k === 'maxL' ? r.maxL : k === 'conf' ? r.conf : r[k] ?? Infinity);
+    const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' || k === 'outlook' ? r[k] : k === 'maxL' ? r.maxL : k === 'conf' ? r.conf : r[k] ?? Infinity);
     const mine = mineMap();
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim));
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook));
     // conflicts with your account: buying a contract you have a sell order on (or selling one you have a buy
     // order on) is a wash Alpaca refuses; trading against a contract you hold closes it instead of opening
     for (const r of pool) {
@@ -1359,7 +1365,7 @@ export function initStrategies(loadScript, acct) {
       });
       const tr = el('tr', { tabindex: '0', title: 'Load into the builder', 'data-rank': String(r.rank) },
         el('td', { class: 'num', text: String(r.rank) }),
-        el('td', { text: r.name }), el('td', { text: expLabel(r.exp) }), el('td', { class: 'num', text: r.dte === null ? '–' : String(r.dte) }), el('td', { text: r.strikes }),
+        el('td', { text: r.name }), el('td', { text: r.outlook }), el('td', { text: expLabel(r.exp) }), el('td', { class: 'num', text: r.dte === null ? '–' : String(r.dte) }), el('td', { text: r.strikes }),
         el('td', { class: 'num', text: dcTxt(r.net) }),
         el('td', { class: 'num', text: dcTxt(r.nat) }),
         el('td', { class: 'num', text: usd(r.spr, 0) }),
@@ -1389,11 +1395,11 @@ export function initStrategies(loadScript, acct) {
   $('scRun').addEventListener('click', runScan);
   // Max spread: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   $('scMaxSpr').addEventListener('input', (e) => { if (!e.inputType && $('scMaxSpr').value !== '' && Number($('scMaxSpr').value) <= 0) $('scMaxSpr').value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
-      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['rank', 'name', 'exp', 'dte', 'strikes'].includes(th.dataset.k) ? 1 : -1);
+      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['rank', 'name', 'outlook', 'exp', 'dte', 'strikes'].includes(th.dataset.k) ? 1 : -1);
       sc.key = th.dataset.k; renderScan();
     });
   }
