@@ -44,6 +44,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         <label title="Leave empty for any">Min chance of profit (%)<input id="scMinPop" type="number" step="5" min="0" max="100" inputmode="decimal" placeholder="any"></label>
         <label title="Each leg's bid/ask width as a share of its mid, averaged over the legs. Leave empty for any">Max spread (%)<input id="scMaxSpr" type="number" step="5" min="0" inputmode="decimal" placeholder="any"></label>
         <label title="The natural price's size, credit or debit, per share. Leave empty for any">Max natural ($)<input id="scMaxNat" type="number" step="0.5" min="0" inputmode="decimal" placeholder="any"></label>
+        <label title="Reward/risk as shown in the table, capped for strategies marked *. Leave empty for any">Min reward/risk<input id="scMinRr" type="number" step="0.1" min="0" inputmode="decimal" placeholder="any"></label>
         <button type="button" id="scRun" class="primary" disabled>Scan</button>
         <button type="button" id="scStop" hidden>Stop</button>
       </div>
@@ -61,7 +62,8 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         volatility of that expiration, with no drift. Because the market prices out-of-the-money options (puts especially) above that
         flat volatility, selling them tends to rank well: treat the ranking as a starting point. Prices are at the mid; Natural is
         the net at the natural price (buy at the ask, sell at the bid) and Spread is what that costs over the mid, per contract. Spread % and Max spread
-        compare each leg's bid/ask width with its mid, averaged over the legs. Filters and the two checkboxes apply right away, without a
+        compare each leg's bid/ask width with its mid, averaged over the legs. Reward/risk marked * caps the reward at a 10% move in the underlying per trading session, up or down, compounded to
+        expiration (unlimited profit, or a best case beyond that range); Max profit stays uncapped. Filters and the two checkboxes apply right away, without a
         new scan. Conflicts: a contract you hold or have an open order on, or one a higher-ranked row also uses ("overlaps #3").
         Click a row to load it below.</p>
     </details>

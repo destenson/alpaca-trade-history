@@ -1143,6 +1143,7 @@ export function initStrategies(loadScript, acct) {
   // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
   const sc = { run: 0, rows: [], key: 'ev', dir: -1, qcache: {} };
   const SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
+  const RR_UP = 1.1, RR_DOWN = 0.9;     // the reward/risk cap: 10% a session up, 10% a session down
   const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
   function strikeCombos(id, ks, spot) {
     const n = ks.length, out = [];
@@ -1200,6 +1201,7 @@ export function initStrategies(loadScript, acct) {
       ks = ks.filter((k) => keep.has(k));
     }
     const ev0 = (t, k) => bs(spot, k, T, iv, t, 0);   // expected payoff per share
+    const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
     const out = [];
     for (const s0 of STRATEGIES) {
       if (s0.legs.some((l) => l.t === 'S')) continue;
@@ -1219,6 +1221,11 @@ export function initStrategies(loadScript, acct) {
           });
           const a = analyze(legs, -net * 100);
           if (a.maxL === null || !(a.maxP === null || a.maxP > 0.5) || a.maxL > -0.5) continue;
+          // reward for reward/risk: the best P/L with the underlying at most 10% a session up or down
+          // (compounded) by expiration, so unlimited-profit strategies get a finite, comparable figure
+          const lo = spot * RR_DOWN ** days, hi = spot * RR_UP ** days;
+          const capP = Math.max(...[lo, hi, ...a.ks.filter((k) => k > lo && k < hi)].map((x) => pnlAt(legs, x, -net * 100)));
+          const capped = a.maxP === null || capP < a.maxP - 0.005;
           // chance of profit: the stretches between breakevens where the P/L is positive
           const edges = [0, ...a.be, Infinity];
           let pop = 0;
@@ -1227,7 +1234,7 @@ export function initStrategies(loadScript, acct) {
             if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
           }
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
-            rr: a.maxP === null ? Infinity : a.maxP / -a.maxL, pop, ev: (exp0 - net) * 100,
+            rr: capP / -a.maxL, rrCap: capped, pop, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
       }
@@ -1237,7 +1244,7 @@ export function initStrategies(loadScript, acct) {
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
     const spr = num('scMaxSpr');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat') };   // a 0% spread is no criterion: any
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat'), minRr: num('scMinRr') };   // a 0% spread is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
@@ -1287,7 +1294,7 @@ export function initStrategies(loadScript, acct) {
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9));
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9));
     for (const r of pool) {
       r.mine = r.syms.filter((x) => mine.has(x)).map((x) => `${occTxt(x)} ${mine.get(x)}`);
     }
@@ -1323,7 +1330,7 @@ export function initStrategies(loadScript, acct) {
         el('td', { class: 'num', text: (r.sprPct * 100).toFixed(0) + '%' }),
         el('td', { class: 'num gain', text: r.maxP === null ? 'Unlimited' : usd(r.maxP, 0) }),
         el('td', { class: 'num loss', text: usd(r.maxL, 0) }),
-        el('td', { class: 'num', text: r.rr === Infinity ? '∞' : r.rr.toFixed(2) }),
+        el('td', r.rrCap ? { class: 'num', title: 'Reward capped at a 10% move per trading session, up or down, compounded to expiration', text: r.rr.toFixed(2) + '*' } : { class: 'num', text: r.rr.toFixed(2) }),
         el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' }),
         el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }),
         el('td', {}, ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
@@ -1346,7 +1353,7 @@ export function initStrategies(loadScript, acct) {
   $('scRun').addEventListener('click', runScan);
   // Max spread: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   $('scMaxSpr').addEventListener('input', (e) => { if (!e.inputType && $('scMaxSpr').value !== '' && Number($('scMaxSpr').value) <= 0) $('scMaxSpr').value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
