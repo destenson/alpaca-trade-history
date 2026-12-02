@@ -496,18 +496,14 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const missing = [...new Set([...unds.filter((s) => !bars[s]), ...orderUnds, ...orderStocks])];
   const prices = missing.length ? await api.latestPrices(missing) : {};
   let clock = null, stock_snapshots = {};
-  // held stocks' quotes too, for their P&L at natural (sold at the bid)
-  const held = positions.filter((p) => p.asset_class === 'us_equity').map((p) => p.symbol);
-  const quoted = [...new Set([...rpUnds, ...held])].sort();
   if (rpUnds.length) {
     step('Checking after-hours and overnight prices for option underlyings…');
     try { clock = await api.clock(); } catch (_) { clock = prev?.clock || null; }
-    stock_snapshots = { default: await api.stockSnapshots(quoted) };
+    stock_snapshots = { default: await api.stockSnapshots(rpUnds) };
     const night = await api.stockSnapshots(rpUnds, 'overnight');
     if (Object.keys(night).length) stock_snapshots.overnight = night;
   } else {
     try { clock = await api.clock(); } catch (_) { clock = null; }
-    if (held.length) stock_snapshots = { default: await api.stockSnapshots(quoted) };
   }
   return { option_snapshots, prices, clock, stock_snapshots };
 }
@@ -928,7 +924,7 @@ function bundleSig(b) {
     (b.orders || []).map((o) => [o.id, o.status, o.limit_price, o.stop_price, o.qty, o.filled_qty]),
     (b.positions || []).map((p) => [p.symbol, p.qty, p.current_price]),
     Object.entries(b.option_snapshots || {}).map(([k, v]) => [k, q(v)]),
-    Object.entries(b.stock_snapshots || {}).map(([f, book]) => [f, Object.entries(book || {}).map(([k, v]) => [k, v?.latestTrade?.p, v?.dailyBar?.c, v?.latestQuote?.bp, v?.latestQuote?.ap])]),
+    Object.entries(b.stock_snapshots || {}).map(([f, book]) => [f, Object.entries(book || {}).map(([k, v]) => [k, v?.latestTrade?.p, v?.dailyBar?.c])]),
     b.prices, (b.activities || []).length, b.clock?.is_open,
   ]);
 }
