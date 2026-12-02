@@ -874,7 +874,7 @@ impl<'a> Report<'a> {
             parts.push(self.fig("f_conc", data, json!({"yaxis": {"tickformat": ".0%"}, "bargap": 0.3}), 280, "", "Stock concentration (share of long stock value)", &sub, false));
         }
         let orders = O::parse_orders(&a.bundle.orders);
-        let cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Cost basis", "Unrealized", "%"];
+        let cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Cost basis", "Unrealized", "P&L at natural", "%"];
         let mk = || {
             Tbl::new(&cols)
                 .f("Qty", |c| match c {
@@ -888,6 +888,7 @@ impl<'a> Report<'a> {
                 .f("Value", super::fm(false, 2))
                 .f("Cost basis", super::fm(false, 2))
                 .f("Unrealized", super::fm(true, 2))
+                .f("P&L at natural", super::fm(true, 2))
                 .f("%", super::fp(true, 1))
         };
         let this_year = chrono::Datelike::year(&self.today());
@@ -904,6 +905,8 @@ impl<'a> Report<'a> {
         // cost basis, unrealized and % against what closing the position is measured by (its cost group's
         // cash in, as in every close popup)
         let basis = |x: &crate::analysis::OpenPos| a.close_basis(&[(x.symbol.clone(), x.qty)]);
+        // what a position is worth closed at the natural (a long sells at the bid, a short buys at the ask)
+        let nat = |x: &crate::analysis::OpenPos| x.qty * super::options::natural_px(a, &x.symbol, x.qty) * x.multiplier;
         let row = |x: &crate::analysis::OpenPos| {
             let b = basis(x);
             vec![
@@ -915,6 +918,7 @@ impl<'a> Report<'a> {
                 Cell::F(x.market_value),
                 Cell::F(b),
                 position_close_cell(x, b, &orders),
+                Cell::F(nat(x) - b),
                 Cell::F(if b != 0.0 { (x.market_value - b) / b.abs() } else { f64::NAN }),
             ]
         };
@@ -926,7 +930,7 @@ impl<'a> Report<'a> {
         if !st.rows.is_empty() {
             parts.push(format!(
                 "<figure class=\"card wide\"><h3>Open stock positions</h3><p class=\"sub\">Avg cost = fee-inclusive cost basis ÷ quantity from the ledger; “Broker avg” is Alpaca’s figure for comparison. Click Unrealized to close a position at a chosen profit.</p>{}</figure>",
-                table(&st, "t_pos", &["Unrealized", "%"])
+                table(&st, "t_pos", &["Unrealized", "P&L at natural", "%"])
             ));
         }
         parts.push(self.dividend_card());
@@ -961,6 +965,7 @@ impl<'a> Report<'a> {
                         Cell::F(val),
                         Cell::F(cost),
                         tot_upl,
+                        Cell::F(xs.iter().map(|x| nat(x)).sum::<f64>() - cost),
                         Cell::F(if cost != 0.0 { upl / cost.abs() } else { f64::NAN }),
                     ],
                     und,
@@ -973,7 +978,7 @@ impl<'a> Report<'a> {
             }
             parts.push(format!(
                 "<figure class=\"card wide\"><h3>Open option positions</h3><p class=\"sub\">One row per underlying: ▸ shows its contracts. Prices are per share (× 100 per contract), at the quote mid: Alpaca’s own marks can sit at the closing side of wide quotes. Click Unrealized to close a contract, or a whole underlying (up to 4 legs), at a chosen profit.</p>{}</figure>",
-                table(&ot, "t_pos_opt", &["Unrealized", "%"])
+                table(&ot, "t_pos_opt", &["Unrealized", "P&L at natural", "%"])
             ));
         }
         if let Some(t) = self.closing_orders() {
@@ -1054,7 +1059,7 @@ impl<'a> Report<'a> {
                 };
                 nt.push_grouped(
                     vec![Cell::s(*und), Cell::s(format!("{} positions", xs.len())), Cell::s(""), Cell::s(""), Cell::s(""), Cell::F(val), Cell::F(cost), tot_upl,
-                         Cell::F(if cost != 0.0 { upl / cost.abs() } else { f64::NAN })],
+                         Cell::F(xs.iter().map(|x| nat(x)).sum::<f64>() - cost), Cell::F(if cost != 0.0 { upl / cost.abs() } else { f64::NAN })],
                     und,
                     true,
                 );
@@ -1068,7 +1073,7 @@ impl<'a> Report<'a> {
                 n_pos,
                 if n_pos == 1 { "" } else { "s" },
                 if n_secured > 0.0 { format!("; {} share{} securing short calls (100 per contract, held or in open orders) are left out", util::g(n_secured), if n_secured == 1.0 { "" } else { "s" }) } else { String::new() },
-                table(&nt, "t_pos_open", &["Unrealized", "%"])
+                table(&nt, "t_pos_open", &["Unrealized", "P&L at natural", "%"])
             ));
         }
         self.section("positions", "Positions", parts.concat());
@@ -1086,9 +1091,10 @@ impl<'a> Report<'a> {
         let market = self.market().cloned();
         O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), today, market.as_ref());
         let pos_of = |sym: &str| a.open_positions.iter().find(|p| p.symbol == sym && p.qty != 0.0);
-        let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", "Mid (quoted)", "Natural", "Cost basis", "Unrealized", "P&L if filled"])
+        let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", "Mid (quoted)", "Natural", "Cost basis", "Unrealized", "P&L at natural", "P&L if filled"])
             .f("Cost basis", super::fm(false, 2))
             .f("Unrealized", super::fm(true, 2))
+            .f("P&L at natural", super::fm(true, 2))
             .f("P&L if filled", super::fm(true, 2));
         let mut k = 0;
         for o in &allo {
@@ -1096,6 +1102,7 @@ impl<'a> Report<'a> {
             let mut closes = Vec::new();
             let mut closed_legs: Vec<(String, f64)> = Vec::new();
             let mut value = 0.0;          // market value of what it closes (NaN if any is unknown)
+            let mut natural = 0.0;        // ... closed at the natural instead
             let mut all_close = true;
             for l in &o.legs {
                 let q = l.ratio * units;                      // signed: + buy, − sell
@@ -1104,6 +1111,7 @@ impl<'a> Report<'a> {
                         let closed = q.abs().min(p.qty.abs()) * p.qty.signum();
                         closed_legs.push((p.symbol.clone(), closed));
                         value += p.market_value / p.qty * closed;
+                        natural += closed * super::options::natural_px(a, &p.symbol, p.qty) * p.multiplier;
                         if q.abs() > p.qty.abs() + 1e-9 {
                             all_close = false;            // also opens the other way
                         }
@@ -1149,6 +1157,7 @@ impl<'a> Report<'a> {
                     }
                     _ => Cell::F(value - basis),
                 },
+                Cell::F(natural - basis),
                 match wb(limit_cell(o), true) {
                     Cell::Order(_, id, refs) if !pnl.is_nan() => Cell::OrderF(pnl, id, refs),
                     _ => Cell::F(pnl),
@@ -1161,7 +1170,7 @@ impl<'a> Report<'a> {
         }
         Some(format!(
             "<figure class=\"card wide\"><h3>Open orders that close positions</h3><p class=\"sub\">Every open order with a leg that closes (part of) a position above; hover the legs for what it closes. <b>Cost basis</b> is the fee-inclusive basis of what it closes; <b>Unrealized</b> is what that part is up or down now (market value − cost basis); <b>P&amp;L if filled</b> = cash at your limit − that basis, before closing fees (– for stop/market orders, or when a leg also opens a new position). Click a limit or natural price to change the order, a P&amp;L to set the limit from a profit, or Unrealized to close at today\u{2019}s profit.</p>{}</figure>",
-            table(&tb, "t_closing", &["Unrealized", "P&L if filled"])
+            table(&tb, "t_closing", &["Unrealized", "P&L at natural", "P&L if filled"])
         ))
     }
 
