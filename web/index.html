@@ -49,12 +49,12 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         <button type="button" id="scStop" hidden>Stop</button>
       </div>
       <div class="srow sscanin">
-        <label class="check" title="A candidate trading a contract you hold or have an open order on can net against it, or be refused by Alpaca"><input type="checkbox" id="scMine" checked> Show candidates using contracts you hold or have orders on</label>
-        <label class="check" title="Candidates that trade a contract a higher-ranked candidate also trades can't both be opened as listed"><input type="checkbox" id="scOverlap" checked> Show candidates sharing a contract with a higher-ranked one</label>
+        <label class="check" title="Buying a contract you have a sell order on, or selling one you have a buy order on, is a wash Alpaca refuses; trading a contract you hold the other way closes it"><input type="checkbox" id="scMine" checked> Show candidates that wash with your open orders or close a position</label>
+        <label class="check" title="A candidate trading a contract the other way from a higher-ranked (lower #) candidate can't be open at the same time: the orders would wash"><input type="checkbox" id="scOverlap" checked> Show candidates that wash with a higher-ranked one</label>
       </div>
       <p id="scStatus" class="muted" role="status" aria-live="polite"></p>
       <div class="sscanwrap"><table class="sscant" hidden><thead><tr>
-        <th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="dte" class="num" title="Trading sessions to expiration: 0 on expiration day, 1 when it expires at the next session's close">DTE</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th><th data-k="nat" class="num">Natural</th><th data-k="spr" class="num">Spread</th><th data-k="sprPct" class="num" title="Each leg's bid/ask width as a share of its mid, averaged over the legs">Spread %</th>
+        <th data-k="rank" class="num" title="Rank in the scan by expected P/L; it stays with the candidate however the table is sorted">#</th><th data-k="name">Strategy</th><th data-k="exp">Expiration</th><th data-k="dte" class="num" title="Trading sessions to expiration: 0 on expiration day, 1 when it expires at the next session's close">DTE</th><th data-k="strikes">Strikes</th><th data-k="net" class="num">Net</th><th data-k="nat" class="num">Natural</th><th data-k="spr" class="num">Spread</th><th data-k="sprPct" class="num" title="Each leg's bid/ask width as a share of its mid, averaged over the legs">Spread %</th>
         <th data-k="maxP" class="num">Max profit</th><th data-k="maxL" class="num">Max loss</th><th data-k="rr" class="num">Reward / risk</th>
         <th data-k="pop" class="num">Chance of profit</th><th data-k="ev" class="num">Expected P/L</th><th data-k="conf">Conflicts</th></tr></thead><tbody id="scRows"></tbody></table></div>
       <p class="fine">Defined-risk strategies only (the most you can lose is known), every listed expiration, quantity 1, every leg with a
@@ -64,8 +64,9 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         the net at the natural price (buy at the ask, sell at the bid) and Spread is what that costs over the mid, per contract. Spread % and Max spread
         compare each leg's bid/ask width with its mid, averaged over the legs. Reward/risk marked * caps the reward at a 10% move in the underlying per trading session, up or down, compounded to
         expiration (unlimited profit, or a best case beyond that range); Max profit stays uncapped. Filters and the two checkboxes apply right away, without a
-        new scan. Conflicts: a contract you hold or have an open order on, or one a higher-ranked row also uses ("overlaps #3").
-        Click a row to load it below.</p>
+        new scan. # is the rank by expected P/L, fixed for the scan (click its header for that order).
+        Conflicts: a wash with one of your open orders (buying a contract you have a sell order on, or the reverse), closing a contract you
+        hold, or a wash with a higher-ranked candidate ("overlaps #3": click it to scroll to that row). Click a row to load it below.</p>
     </details>
     <div id="stratPick" class="spick" aria-label="Strategies"></div>
     <div class="srow sinputs">

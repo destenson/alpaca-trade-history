@@ -1233,7 +1233,7 @@ export function initStrategies(loadScript, acct) {
             const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
             if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
           }
-          out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
+          out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
             rr: capP / -a.maxL, rrCap: capped, pop, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
@@ -1267,6 +1267,7 @@ export function initStrategies(loadScript, acct) {
       }
       rows.sort((a, b) => b.ev - a.ev);
       if (rows.length > SCAN_POOL) rows.length = SCAN_POOL;
+      rows.forEach((r, i) => { r.rank = i + 1; });   // the fixed rank: by expected P/L
       sc.rows = rows;
       sc.about = `${und} over ${exps.length} expirations, priced at the mid, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
       renderScan();
@@ -1276,14 +1277,15 @@ export function initStrategies(loadScript, acct) {
       if (run === sc.run) { $('scRun').disabled = !st.chain; $('scStop').hidden = true; }
     }
   }
-  // contracts you hold or have an open order on
+  // contracts you hold (+1 long, -1 short) or have an open order on (the sides: +1 buy, -1 sell)
   function mineMap() {
     const mine = new Map();
-    for (const p of acct.positions() || []) if (OCC.test(p.symbol || '')) mine.set(p.symbol, 'held');
-    for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '') && !mine.has(l.symbol)) mine.set(l.symbol, 'in an open order');
+    const at = (sym) => { if (!mine.has(sym)) mine.set(sym, { held: 0, ord: new Set() }); return mine.get(sym); };
+    for (const p of acct.positions() || []) if (OCC.test(p.symbol || '') && +p.qty) at(p.symbol).held = Math.sign(+p.qty);
+    for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '')) at(l.symbol).ord.add(l.side === 'sell' ? -1 : 1);
     return mine;
   }
-  const mineKey = (m = mineMap()) => [...m].map((x) => x.join(':')).sort().join(',');
+  const mineKey = (m = mineMap()) => [...m].map(([x, v]) => `${x}:${v.held}:${[...v.ord].sort()}`).sort().join(',');
   // the filters, sort and conflict marks apply to the scanned pool as they change (no new scan)
   function renderScan() {
     const tbl = $('scRows').closest('table');
@@ -1295,34 +1297,53 @@ export function initStrategies(loadScript, acct) {
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
     let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9));
+    // conflicts with your account: buying a contract you have a sell order on (or selling one you have a buy
+    // order on) is a wash Alpaca refuses; trading against a contract you hold closes it instead of opening
     for (const r of pool) {
-      r.mine = r.syms.filter((x) => mine.has(x)).map((x) => `${occTxt(x)} ${mine.get(x)}`);
+      r.mine = [];
+      r.syms.forEach((x, i) => {
+        const m = mine.get(x), dir = Math.sign(r.qs[i]);
+        if (!m) return;
+        if (m.ord.has(-dir)) r.mine.push(`wash: ${occTxt(x)} ${dir > 0 ? 'sell' : 'buy'} order`);
+        if (m.held === -dir) r.mine.push(`closes ${occTxt(x)} held`);
+      });
     }
     if (!showMine) pool = pool.filter((r) => !r.mine.length);
-    for (const r of pool) r.conf = r.mine.length;
-    pool.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
-    // overlaps: shares a contract with a candidate ranked above it (in this order)
-    const used = new Map();     // contract -> rank of the first row using it
-    const rows = [];
-    for (const r of pool) {
-      if (rows.length >= SCAN_KEEP) break;
-      const hit = r.syms.find((x) => used.has(x));
-      r.over = hit ? used.get(hit) : null;
+    // conflicts between candidates, by their fixed rank in the scan: trading a contract the other way from a
+    // higher-ranked candidate (both can't be open at once: the orders would wash)
+    const used = new Map();     // contract -> { 1: rank of the first row buying it, -1: of the first selling it }
+    const kept = [];
+    for (const r of [...pool].sort((a, b) => a.rank - b.rank)) {
+      let hit = null;
+      r.syms.forEach((x, i) => { const u = used.get(x)?.[-Math.sign(r.qs[i])]; if (u && (hit === null || u < hit)) hit = u; });
+      r.over = hit;
       if (hit && !showOver) continue;
-      rows.push(r);
-      for (const x of r.syms) if (!used.has(x)) used.set(x, rows.length);
+      kept.push(r);
+      r.syms.forEach((x, i) => { const u = used.get(x) || {}; u[Math.sign(r.qs[i])] ??= r.rank; used.set(x, u); });
     }
+    for (const r of kept) r.conf = r.mine.length + (r.over ? 1 : 0);
+    kept.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
+    const rows = kept.slice(0, SCAN_KEEP);
+    const byRank = new Map(sc.rows.map((r) => [r.rank, r]));
     tbl.hidden = !rows.length;
     if (sc.about) {
       $('scStatus').textContent = !sc.rows.length ? 'No defined-risk candidates with live quotes.'
         : !rows.length ? `Nothing of ${sc.rows.length.toLocaleString()} candidates matches these filters (${sc.about}).`
-        : `${!showOver ? `${rows.length} sharing no contract, from ` : rows.length < pool.length ? `Top ${rows.length} of ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
+        : `${!showOver ? `${rows.length < kept.length ? `Top ${rows.length} of ` : ''}${kept.length.toLocaleString()} with no wash between them, from ` : rows.length < pool.length ? `Top ${rows.length} of ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
     }
     for (const th of tbl.querySelectorAll('th')) {
       if (th.dataset.k === k) th.setAttribute('aria-sort', d > 0 ? 'ascending' : 'descending'); else th.removeAttribute('aria-sort');
     }
     $('scRows').replaceChildren(...rows.map((r) => {
-      const tr = el('tr', { tabindex: '0', title: 'Load into the builder' },
+      const over = r.over ? byRank.get(r.over) : null;
+      const tag = over ? el('span', { class: 'sflag', text: `overlaps #${r.over}`, title: `Would wash with #${r.over}: ${over.name} · ${expLabel(over.exp)} · ${over.strikes}` }) : null;
+      tag?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const to = $('scRows').querySelector(`tr[data-rank="${r.over}"]`), wrap = tbl.parentElement;
+        if (to) { wrap.scrollTop = to.offsetTop - tbl.tHead.offsetHeight; to.focus({ preventScroll: true }); }
+      });
+      const tr = el('tr', { tabindex: '0', title: 'Load into the builder', 'data-rank': String(r.rank) },
+        el('td', { class: 'num', text: String(r.rank) }),
         el('td', { text: r.name }), el('td', { text: expLabel(r.exp) }), el('td', { class: 'num', text: r.dte === null ? '–' : String(r.dte) }), el('td', { text: r.strikes }),
         el('td', { class: 'num', text: dcTxt(r.net) }),
         el('td', { class: 'num', text: dcTxt(r.nat) }),
@@ -1334,7 +1355,7 @@ export function initStrategies(loadScript, acct) {
         el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' }),
         el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }),
         el('td', {}, ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
-          ...(r.over ? [el('span', { class: 'sflag', text: `overlaps #${r.over}` })] : [])));
+          ...(tag ? [tag] : [])));
       const go = () => loadCandidate(r);
       tr.addEventListener('click', go);
       tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
@@ -1357,7 +1378,7 @@ export function initStrategies(loadScript, acct) {
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
-      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['name', 'exp', 'dte', 'strikes'].includes(th.dataset.k) ? 1 : -1);
+      sc.dir = sc.key === th.dataset.k ? -sc.dir : (['rank', 'name', 'exp', 'dte', 'strikes'].includes(th.dataset.k) ? 1 : -1);
       sc.key = th.dataset.k; renderScan();
     });
   }
