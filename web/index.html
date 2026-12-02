@@ -43,6 +43,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         <label title="Leave empty for any">Max loss ($)<input id="scMaxLoss" type="number" step="50" min="0" inputmode="decimal" placeholder="any"></label>
         <label title="Leave empty for any">Min chance of profit (%)<input id="scMinPop" type="number" step="5" min="0" max="100" inputmode="decimal" placeholder="any"></label>
         <label title="Each leg's bid/ask width as a share of its mid, averaged over the legs. Leave empty for any">Max spread (%)<input id="scMaxSpr" type="number" step="5" min="0" inputmode="decimal" placeholder="any"></label>
+        <label title="The natural price's size, credit or debit, per share. Leave empty for any">Max natural ($)<input id="scMaxNat" type="number" step="0.5" min="0" inputmode="decimal" placeholder="any"></label>
         <button type="button" id="scRun" class="primary" disabled>Scan</button>
         <button type="button" id="scStop" hidden>Stop</button>
       </div>

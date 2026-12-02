@@ -1237,7 +1237,7 @@ export function initStrategies(loadScript, acct) {
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
     const spr = num('scMaxSpr');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null };   // a 0% spread is no criterion: any
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: num('scMaxNat') };   // a 0% spread is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
@@ -1287,7 +1287,7 @@ export function initStrategies(loadScript, acct) {
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr));
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9));
     for (const r of pool) {
       r.mine = r.syms.filter((x) => mine.has(x)).map((x) => `${occTxt(x)} ${mine.get(x)}`);
     }
@@ -1346,7 +1346,7 @@ export function initStrategies(loadScript, acct) {
   $('scRun').addEventListener('click', runScan);
   // Max spread: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   $('scMaxSpr').addEventListener('input', (e) => { if (!e.inputType && $('scMaxSpr').value !== '' && Number($('scMaxSpr').value) <= 0) $('scMaxSpr').value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
