@@ -1282,10 +1282,20 @@ export function initStrategies(loadScript, acct) {
     const mine = new Map();
     const at = (sym) => { if (!mine.has(sym)) mine.set(sym, { held: 0, ord: new Set() }); return mine.get(sym); };
     for (const p of acct.positions() || []) if (OCC.test(p.symbol || '') && +p.qty) at(p.symbol).held = Math.sign(+p.qty);
-    for (const o of acct.orders?.() || []) for (const l of (o.legs?.length ? o.legs : [o])) if (OCC.test(l.symbol || '')) at(l.symbol).ord.add(l.side === 'sell' ? -1 : 1);
+    mine.sigs = new Set();      // the legs of each open order, to spot candidates already placed
+    for (const o of acct.orders?.() || []) {
+      const ls = o.legs?.length ? o.legs : [o];
+      for (const l of ls) if (OCC.test(l.symbol || '')) at(l.symbol).ord.add(l.side === 'sell' ? -1 : 1);
+      mine.sigs.add(orderSig(ls.map((l) => l.symbol), ls.map((l) => (l.side === 'sell' ? -1 : 1) * (o.legs?.length ? (+l.ratio_qty || 1) : 1))));
+    }
     return mine;
   }
-  const mineKey = (m = mineMap()) => [...m].map(([x, v]) => `${x}:${v.held}:${[...v.ord].sort()}`).sort().join(',');
+  // contracts and signed ratios (reduced), in a fixed order
+  function orderSig(syms, qs) {
+    const g = qs.reduce((a, q) => gcd(a, Math.round(Math.abs(q))), 0) || 1;
+    return syms.map((x, i) => `${x}:${Math.round(qs[i]) / g}`).sort().join(',');
+  }
+  const mineKey = (m = mineMap()) => [...m].map(([x, v]) => `${x}:${v.held}:${[...v.ord].sort()}`).sort().join(',') + '|' + [...m.sigs].sort().join('|');
   // the filters, sort and conflict marks apply to the scanned pool as they change (no new scan)
   function renderScan() {
     const tbl = $('scRows').closest('table');
@@ -1301,6 +1311,7 @@ export function initStrategies(loadScript, acct) {
     // order on) is a wash Alpaca refuses; trading against a contract you hold closes it instead of opening
     for (const r of pool) {
       r.mine = [];
+      r.open = mine.sigs.has(orderSig(r.syms, r.qs));
       r.syms.forEach((x, i) => {
         const m = mine.get(x), dir = Math.sign(r.qs[i]);
         if (!m) return;
@@ -1354,7 +1365,7 @@ export function initStrategies(loadScript, acct) {
         el('td', r.rrCap ? { class: 'num', title: 'Reward capped at a 10% move per trading session, up or down, compounded to expiration', text: r.rr.toFixed(2) + '*' } : { class: 'num', text: r.rr.toFixed(2) }),
         el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' }),
         el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }),
-        el('td', {}, ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
+        el('td', {}, ...(r.open ? [el('span', { class: 'sflag', text: 'Open', title: 'You have an open order for this candidate' })] : []), ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
           ...(tag ? [tag] : [])));
       const go = () => loadCandidate(r);
       tr.addEventListener('click', go);
