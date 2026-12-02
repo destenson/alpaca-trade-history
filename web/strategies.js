@@ -1230,8 +1230,10 @@ export function initStrategies(loadScript, acct) {
           // moves down, and against no move (a single point misses strategies that only pay on bigger moves)
           const avg = (dir) => [0.5, 1, 1.5, 2].reduce((t, m) => t + pnlAt(legs, spot * Math.exp(dir * m * sig), -net * 100), 0) / 4;
           const pu = avg(1), pd = avg(-1), p0 = pnlAt(legs, spot, -net * 100);
-          const tilt = 0.2 * -a.maxL;
-          const outlook = pu - pd > tilt ? 'Bullish' : pd - pu > tilt ? 'Bearish' : p0 >= (pu + pd) / 2 ? 'Neutral' : 'Volatile';
+          // directional when the gap between up and down is at least a third of how much the moves change the P/L
+          // in all (a long strangle a little off center pays more one way, but it is still a bet on movement)
+          const swing = Math.abs(pu - p0) + Math.abs(pd - p0), tilt = swing / 3;
+          const outlook = swing > 0.01 && pu - pd > tilt ? 'Bullish' : swing > 0.01 && pd - pu > tilt ? 'Bearish' : p0 >= (pu + pd) / 2 ? 'Neutral' : 'Volatile';
           // chance of profit: the stretches between breakevens where the P/L is positive
           const edges = [0, ...a.be, Infinity];
           let pop = 0;
