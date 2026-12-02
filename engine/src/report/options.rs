@@ -54,7 +54,7 @@ impl<'a> Report<'a> {
         let grp = |key: &dyn Fn(&ComboRow) -> bool, lab: &str| Group { lab: lab.into(), tk: lab.into(), pnl: c.iter().filter(|r| key(r)).map(|r| r.pnl).collect() };
         let groups: Vec<Group> = by_key(&|r| r.strategy.clone()).into_iter().map(|(k, _)| grp(&|r| r.strategy == k, &k)).collect();
         parts.push(self.dist_fig("f_strat", groups, "P&L by strategy",
-            &format!("Legs opened within the grouping window on one underlying form a strategy; covered calls are detected from shares held at entry. {}", open_note),
+            &format!("Legs opened by one order form a strategy; covered calls are detected from shares held at entry. {}", open_note),
             true, "trades", "", "", None));
 
         // cumulative by strategy (top 5 + other)

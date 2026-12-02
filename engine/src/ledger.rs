@@ -532,6 +532,7 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
     let mut combos: Vec<Combo> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut forming: HashMap<String, usize> = HashMap::new();
+    let mut order_combo: HashMap<String, usize> = HashMap::new();   // order id -> the strategy its fills opened
     let mut pending: IndexMap<String, Vec<usize>> = IndexMap::new();
 
     fn flush_split(sym: &str, pending: &mut IndexMap<String, Vec<usize>>, book: &mut Book, events: &[Event], warnings: &mut Vec<String>) {
@@ -700,31 +701,35 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
                 }
                 let combo_id = if ev.is_option {
                     let und = ev.underlying.clone();
-                    let start_new = match forming.get(&und) {
-                        None => true,
-                        Some(&cid) => {
-                            let c = &combos[cid - 1];
-                            util::secs(&c.last_open_time.unwrap_or(c.open_time), &ev.time) > combo_window_s
+                    // one strategy = the legs one order opened: a multi-leg order's legs fill at the same instant (each
+                    // leg has its own order id), and a single order's later partial fills share its id. Separately placed
+                    // orders stay separate strategies, however close together they fill.
+                    let by_order = ev.order_id.as_ref().and_then(|o| order_combo.get(o)).copied().filter(|&cid| combos[cid - 1].underlying == und);
+                    let same_instant = forming.get(&und).copied().filter(|&cid| combos[cid - 1].last_open_time == Some(ev.time));
+                    let cid = match by_order.or(same_instant) {
+                        Some(cid) => cid,
+                        None => {
+                            let held = book.position(&und);
+                            let id = combos.len() + 1;
+                            combos.push(Combo {
+                                id,
+                                underlying: und.clone(),
+                                open_time: ev.time,
+                                legs: IndexMap::new(),
+                                open_cash: 0.0,
+                                last_open_time: None,
+                                rolled_from: None,
+                                rolled_to: None,
+                                stock_held_at_open: held,
+                                strategy: String::new(),
+                            });
+                            id
                         }
                     };
-                    if start_new {
-                        let held = book.position(&und);
-                        let id = combos.len() + 1;
-                        combos.push(Combo {
-                            id,
-                            underlying: und.clone(),
-                            open_time: ev.time,
-                            legs: IndexMap::new(),
-                            open_cash: 0.0,
-                            last_open_time: None,
-                            rolled_from: None,
-                            rolled_to: None,
-                            stock_held_at_open: held,
-                            strategy: String::new(),
-                        });
-                        forming.insert(und.clone(), id);
+                    forming.insert(und.clone(), cid);
+                    if let Some(o) = &ev.order_id {
+                        order_combo.insert(o.clone(), cid);
                     }
-                    let cid = forming[&und];
                     let c = &mut combos[cid - 1];
                     *c.legs.entry(ev.symbol.clone()).or_insert(0.0) += q;
                     c.open_cash += -q * ev.price * ev.multiplier;

@@ -225,3 +225,24 @@ fn close_basis_counts_the_whole_fill_group() {
     let held: f64 = ["ANT261218C00080000", "ANT261218C00085000", "ANT261218C00090000"].iter().map(|s| a.held_cost(s)).sum();
     assert!(approx(held, 100.0), "{}", held);
 }
+
+#[test]
+fn strategies_follow_orders_not_timing() {
+    let l = ledger_of(vec![
+        // three separate single-leg orders seconds apart: three strategies
+        fill("2026-01-05T15:00:00Z", "ABC260116P00050000", "buy", 1.0, 1.0, Some("s1")),
+        fill("2026-01-05T15:00:20Z", "ABC260123P00048000", "buy", 1.0, 1.5, Some("s2")),
+        fill("2026-01-05T15:01:30Z", "ABC260116C00049000", "buy", 1.0, 0.8, Some("s3")),
+        // one multi-leg order: its legs fill at the same instant, each under its own leg order id
+        fill("2026-01-05T15:02:00Z", "ABC260130C00055000", "buy", 1.0, 0.6, Some("m1a")),
+        fill("2026-01-05T15:02:00Z", "ABC260130C00057000", "sell", 1.0, 0.3, Some("m1b")),
+        // a later partial fill of the first order joins its strategy
+        fill("2026-01-05T15:03:00Z", "ABC260116P00050000", "buy", 1.0, 1.1, Some("s1")),
+    ]);
+    assert_eq!(l.combos.len(), 4);
+    assert_eq!(l.combos[0].legs.len(), 1);
+    assert!(approx(l.combos[0].legs["ABC260116P00050000"], 2.0));
+    assert_eq!(l.combos[1].legs.len(), 1);
+    assert_eq!(l.combos[2].legs.len(), 1);
+    assert_eq!(l.combos[3].legs.len(), 2);
+}
