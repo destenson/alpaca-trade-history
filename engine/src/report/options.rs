@@ -314,7 +314,7 @@ impl<'a> Report<'a> {
             .f("Shares (L)", super::fg())
             .f("Cash left (L)", super::fm(true, 2));
         // a limit buy of the stock at today's price: N shares from "Vs. plan". When a limit buy for it is already
-        // open, "Vs. plan" changes that order instead (N prefilled). "Price now" always places a new one, so orders
+        // open, "Vs. plan" changes that order instead, starting from its own quantity and limit. "Price now" always places a new one, so orders
         // of other sizes at other limits can sit next to it: N minus the shares still to fill on its open limit
         // buys, or 1 share when that leaves none.
         let orders = if self.share { Vec::new() } else { O::parse_orders(&a.bundle.orders) };
@@ -329,10 +329,8 @@ impl<'a> Report<'a> {
                 return Cell::F(v);
             }
             if let Some(o) = open_buy(&r.underlying).filter(|_| from_plan) {
-                let mut refs = json!({"label": format!("{} limit buy", r.underlying), "prefill": jr(r.price_now, 4), "open": on_order(&r.underlying)});
-                if n >= 1.0 {
-                    refs["qty"] = json!(n);
-                }
+                // the popup starts from the order's own quantity and limit
+                let refs = json!({"label": format!("{} limit buy", r.underlying), "open": on_order(&r.underlying)});
                 return Cell::OrderF(v, o.id.clone(), refs.to_string());
             }
             if n < 1.0 {
