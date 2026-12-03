@@ -1464,7 +1464,8 @@ function openOrderDialog(d, place = false) {
     $('ordWhat').textContent = 'This order is no longer open or has no limit price to change. Refresh to update the report.';
     $('ordRefs').textContent = ''; $('ordPx').closest('.ordrow').hidden = true; $('ordGo').disabled = true;
     $('ordProfitRow').hidden = true; $('ordKill').hidden = true; $('ordQtyRow').hidden = true; $('ordRegT').hidden = true;
-    ordCur = null; dlg.showModal(); return;
+    $('ordPickRow').hidden = true;
+    ordCur = null; if (!dlg.open) dlg.showModal(); return;
   }
   $('ordPx').closest('.ordrow').hidden = false;
   const mleg = o.order_class === 'mleg';
@@ -1484,6 +1485,21 @@ function openOrderDialog(d, place = false) {
   ordCur.buyNew = !!o.buyNew;
   if (swapOf) {         // cancel `swapOf`, then place `o`; `swapOf` is placed again if `o` is rejected
     Object.assign(ordCur, { swap: swapOf, id: swapOf.id, recreate: true, opening: false, closing: false, heldBp: num(ref.held) });
+  }
+  // several open buys of one stock (reinvest table's Vs. plan): pick which one to change
+  const pick = !place && Array.isArray(ref.pick) ? ref.pick.map((id) => lastOrders.find((x) => x.id === id)).filter((x) => x && x.type === 'limit' && x.limit_price != null) : [];
+  $('ordPickRow').hidden = pick.length < 2 || !pick.includes(o);
+  if (!$('ordPickRow').hidden) {
+    $('ordPick').replaceChildren(...pick.map((x) => {
+      const op = document.createElement('option');
+      const placed = new Date(x.created_at || x.submitted_at || '');
+      op.value = x.id;
+      op.textContent = `${+x.qty} ${+x.qty === 1 ? 'share' : 'shares'} @ ${dc(+x.limit_price)}` +
+        (Number.isNaN(placed.getTime()) ? '' : ` · placed ${placed.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`);
+      return op;
+    }));
+    $('ordPick').value = o.id;
+    $('ordPick').onchange = () => openOrderDialog({ ...d, id: $('ordPick').value });
   }
   $('ordTif').value = o.time_in_force === 'day' ? 'day' : 'gtc';
   // shares are editable for a new buy and for an existing stock order (a plan click can prefill N)
@@ -1522,7 +1538,7 @@ function openOrderDialog(d, place = false) {
     $('ordErr').textContent = `Alpaca can't change an order while it is ${NOT_REPLACEABLE[o.status]}. Try again in a moment.`;
     $('ordErr').hidden = false;
   }
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
   // closing orders: work from a target profit too (cash at the limit − cost basis of what it closes)
   const basis = num(ref.basis), scale = num(ref.scale);
   ordCur.basis = basis !== null && scale > 0 && (!place || o.synthetic) ? basis : null;

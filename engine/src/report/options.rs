@@ -330,7 +330,12 @@ impl<'a> Report<'a> {
             }
             if let Some(o) = open_buy(&r.underlying).filter(|_| from_plan) {
                 // the popup starts from the order's own quantity and limit
-                let refs = json!({"label": format!("{} limit buy", r.underlying), "open": on_order(&r.underlying)});
+                let mut refs = json!({"label": format!("{} limit buy", r.underlying), "open": on_order(&r.underlying)});
+                // several open buys: the popup lets you pick which one to change (newest first)
+                let ids: Vec<&String> = orders.iter().filter(|x| !x.is_option && x.order_type == "limit" && x.legs.len() == 1 && x.legs[0].symbol == r.underlying && x.legs[0].ratio > 0.0).map(|x| &x.id).collect();
+                if ids.len() > 1 {
+                    refs["pick"] = json!(ids);
+                }
                 return Cell::OrderF(v, o.id.clone(), refs.to_string());
             }
             if n < 1.0 {
