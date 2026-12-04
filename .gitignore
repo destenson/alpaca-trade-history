@@ -9,3 +9,5 @@ reports/
 .env
 build/
 site/
+.claude/
+
