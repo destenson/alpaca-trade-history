@@ -1544,9 +1544,8 @@ function closingOrderFrom(n) {
     if (!p || l.side !== side || l.ratio_qty * qty > Math.abs(pq) + 1e-9) return null;
     legs.push({ symbol: l.symbol, side, position_intent: side === 'sell' ? 'sell_to_close' : 'buy_to_close', ratio_qty: String(l.ratio_qty) });
   }
-  // new option orders default to DAY (conditions change by the next session); stock closing orders stay GTC
-  const tif = legs.every((l) => OCC.test(l.symbol || '')) ? 'day' : 'gtc';
-  const base = { id: null, synthetic: true, type: 'limit', time_in_force: tif, limit_price: '0', status: 'new', qty: String(qty) };
+  // closing orders default to GTC (a DAY one expires at the close and leaves the position without one)
+  const base = { id: null, synthetic: true, type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty) };
   return legs.length > 1 ? { ...base, order_class: 'mleg', legs }
     : { ...base, order_class: 'simple', symbol: legs[0].symbol, side: legs[0].side, position_intent: legs[0].position_intent, qty: String(qty * +legs[0].ratio_qty) };
 }
@@ -1594,7 +1593,7 @@ function rollOrderFrom(n) {
     legs.push({ symbol: l.symbol, side: l.side, position_intent: l.position_intent, ratio_qty: String(r) });
   }
   if (!closes || new Set(legs.map((l) => l.symbol)).size !== legs.length) return null;
-  return { id: null, synthetic: true, opening: true, roll: true, type: 'limit', time_in_force: 'day', limit_price: '0', status: 'new', qty: String(qty), order_class: 'mleg', legs };
+  return { id: null, synthetic: true, opening: true, roll: true, type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty), order_class: 'mleg', legs };
 }
 // A new limit buy of a stock (from the reinvestment plan); the quantity stays editable in the popup.
 function buyOrderFrom(d) {
@@ -1819,8 +1818,10 @@ function openOrderDialog(d, place = false) {
     $('ordPick').value = o.id;
     $('ordPick').onchange = () => openOrderDialog({ ...d, id: $('ordPick').value });
   }
-  // a new option order (placing a cancelled one again too) defaults to DAY; a changed order keeps its own
-  $('ordTif').value = (place && isOpt) || o.time_in_force === 'day' ? 'day' : 'gtc';
+  // a new order that closes a position (a roll too, and placing a cancelled one again) defaults to GTC; a new
+  // option order that only opens defaults to DAY; a changed order keeps its own
+  const closes = (o.legs?.length ? o.legs : [o]).some((l) => /_to_close$/.test(l.position_intent || ''));
+  $('ordTif').value = place ? (closes || !isOpt ? 'gtc' : 'day') : o.time_in_force === 'day' ? 'day' : 'gtc';
   // shares are editable for a new buy and for an existing stock order (a plan click can prefill N)
   ordCur.qtyEdit = !!o.buyNew || (!mleg && !isOpt && !o.synthetic && o.type === 'limit' && o.order_class !== 'oco');
   ordCur.qty0 = qty;
