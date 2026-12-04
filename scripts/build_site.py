@@ -16,6 +16,7 @@ Needs a Rust toolchain with the wasm32-unknown-unknown target (``rustup target a
 import hashlib
 import json
 import shutil
+import time
 import subprocess
 import sys
 import urllib.request
@@ -67,13 +68,14 @@ for f in sorted([p for p in out.rglob("*") if p.is_file()] + [wasm]):
     h.update(f.read_bytes())
 build = h.hexdigest()[:12]
 name = f"engine-{build}.wasm"
+built_at = int(time.time())       # when this build was made: a page only moves to a newer one
 shutil.copy(wasm, out / name)
 index = out / "index.html"
 html = index.read_text()
 for asset in ("app.js", "style.css"):
     if f'"{asset}"' not in html:
         sys.exit(f"index.html no longer references {asset}")
-    html = html.replace(f'"{asset}"', f'"{asset}?v={build}"')
+    html = html.replace(f'"{asset}"', f'"{asset}?v={build}&t={built_at}"' if asset == "app.js" else f'"{asset}?v={build}"')
 index.write_text(html)
 app = out / "app.js"
 js = app.read_text()
@@ -82,6 +84,6 @@ if "'./strategies.js'" not in js:
 if "'./engine-worker.js'" not in js:
     sys.exit("app.js no longer loads ./engine-worker.js")
 app.write_text(js.replace("'./strategies.js'", f"'./strategies.js?v={build}'").replace("'./engine-worker.js'", f"'./engine-worker.js?v={build}'"))
-(out / "manifest.json").write_text(json.dumps({"engine": name, "build": build}))
+(out / "manifest.json").write_text(json.dumps({"engine": name, "build": build, "time": built_at}))
 (out / ".nojekyll").write_text("")
 print(f"site built in {out}: build {build}, {name} ({(out / name).stat().st_size / 1e6:.1f} MB)")

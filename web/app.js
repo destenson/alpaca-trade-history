@@ -990,6 +990,7 @@ try {                     // restored after an automatic reload for a new versio
 // reload into it: straight back to the report if this device is kept unlocked, otherwise offer a button
 // (reloading would drop keys held only in this tab's memory).
 const MY_BUILD = new URL(import.meta.url).searchParams.get('v');
+const MY_TIME = Number(new URL(import.meta.url).searchParams.get('t')) || 0;     // when this build was made (seconds)
 // GitHub Pages lets browsers and its CDN keep index.html for up to 10 minutes, so a plain reload can bring
 // back the old page. The manifest is fetched past both caches, and an update loads the page under a new
 // URL (?b=<build>), which neither cache has seen.
@@ -997,7 +998,10 @@ async function liveBuild() {
   if (!MY_BUILD) return null;           // local preview without build stamps
   try {
     const m = await (await fetch(`manifest.json?t=${Date.now()}`, { cache: 'no-store' })).json();
-    return typeof m.build === 'string' && /^[0-9a-f]{6,40}$/.test(m.build) ? m.build : null;
+    if (typeof m.build !== 'string' || !/^[0-9a-f]{6,40}$/.test(m.build)) return null;
+    // the CDN can still hand out an older deployment's manifest for a few minutes after a newer one: only move forward
+    if (MY_TIME && !(Number(m.time) > MY_TIME)) return null;
+    return m.build;
   } catch (e) { return null; }
 }
 async function newerBuild() {
