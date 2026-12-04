@@ -2,7 +2,7 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
-import { initStrategies, sessionsTo, expDays } from './strategies.js';
+import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange } from './strategies.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -649,7 +649,29 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
     try { clock = await api.clock(); } catch (_) { clock = null; }
   }
   const last_trades = await lastTradeData(api, clock, openOpts, prev);
-  return { option_snapshots, prices, clock, stock_snapshots, last_trades };
+  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades };
+  await addDayRanges(api, out, prev, rpUnds);
+  return out;
+}
+
+// The option underlyings' range over the last day (the latest extended-hours session, plus the current one
+// while it trades), shaded on the P&L charts: b.day_range = {underlying: [low, high]}. The sessions' 5-minute
+// bars (b.session_hilo) are downloaded again at most once a minute, and only while they can still change.
+async function addDayRanges(api, b, prev, unds) {
+  const key = JSON.stringify(unds);
+  const p = prev?.session_hilo, now = Date.now();
+  // bars fetched after 20:16 New York time (or before 4:00 with it still before 4:00) are complete for the day
+  const settled = p && nyDayOf(p.at) === nyDayOf(now) && (nyMinOf(p.at) >= 20 * 60 + 16 || (nyMinOf(p.at) < 4 * 60 && nyMinOf(now) < 4 * 60));
+  let hl = p;
+  if (unds.length && !(p && p.key === key && (settled || now - p.at < 60e3))) {
+    try { hl = { key, at: now, data: await sessionHiLo(api, DATA, unds) }; } catch (_) { hl = p; }
+  }
+  b.session_hilo = hl || null;
+  b.day_range = {};
+  for (const u of unds) {
+    const r = dayRange(hl?.data?.[u], b.stock_snapshots?.default?.[u], now);
+    if (r) b.day_range[u] = r;
+  }
 }
 
 // mode: 'full' (no cache / forced), 'update' (download only what's new), 'closed' (market closed since the
@@ -687,6 +709,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
         b.stock_snapshots = { default: { ...(b.stock_snapshots?.default || {}), ...dflt },
                               overnight: { ...(b.stock_snapshots?.overnight || {}), ...night } };
       }
+      await addDayRanges(api, b, cache, [...new Set([...rpUnds, ...positions.filter((p) => p.asset_class === 'us_option').map((p) => OCC.exec(p.symbol)?.[1]).filter(Boolean)])].sort());
       const tried = new Set(b.barsTried || Object.keys(b.bars));
       const needBars = syms(b.activities).filter((s) => !tried.has(s));
       if (needBars.length) {
@@ -1002,12 +1025,13 @@ function autoRefresh() {
 let liveBusy = false;
 // The bundle as JSON: the history part (activities, bars, equity history...) only changes on a full
 // refresh, so its text is kept and the live part (positions, orders, quotes, clock) is spliced in.
-const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock', 'last_trades'];
+const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock', 'last_trades', 'day_range'];
 let histJson = { acts: null, bars: null, text: '' };
 function bundleJson(b) {
   if (histJson.acts !== b.activities || histJson.bars !== b.bars) {
     const rest = { ...b };
     for (const k of LIVE_KEYS) delete rest[k];
+    delete rest.session_hilo;     // only the app uses it (for day_range)
     histJson = { acts: b.activities, bars: b.bars, text: JSON.stringify(rest) };
   }
   const live = JSON.stringify(Object.fromEntries(LIVE_KEYS.map((k) => [k, b[k] ?? null])));
@@ -1073,7 +1097,7 @@ function bundleSig(b) {
     (b.positions || []).map((p) => [p.symbol, p.qty, p.current_price]),
     Object.entries(b.option_snapshots || {}).map(([k, v]) => [k, q(v)]),
     Object.entries(b.stock_snapshots || {}).map(([f, book]) => [f, Object.entries(book || {}).map(([k, v]) => [k, v?.latestTrade?.p, v?.dailyBar?.c])]),
-    b.prices, (b.activities || []).length, b.clock?.is_open, b.last_trades?.at,
+    b.prices, (b.activities || []).length, b.clock?.is_open, b.last_trades?.at, b.day_range,
   ]);
 }
 let lastSig = null;

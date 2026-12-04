@@ -97,6 +97,70 @@ export function impliedVol(price, s, k, t, right) {
 }
 const nyDay = (ms) => new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 const nyMin = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number); return (h % 24) * 60 + m; };
+// Extended-hours session: 4:00 to 20:00 New York time (pre-market, regular hours and after hours)
+const EXT_OPEN = 4 * 60, EXT_CLOSE = 20 * 60;
+const inExt = (ms) => { const m = nyMin(ms); return m >= EXT_OPEN && m < EXT_CLOSE; };
+/** Low and high of each New York day's extended-hours session (4:00-20:00) over the last week, per symbol,
+ *  from 5-minute bars: {symbol: {day: [low, high]}}. Free plans can't query the latest 15 minutes of SIP
+ *  data, so SIP ends 16 minutes ago; if SIP is refused, the IEX feed up to now. */
+export async function sessionHiLo(api, data, symbols) {
+  const out = {};
+  if (!symbols.length) return out;
+  const start = new Date(Date.now() - 7 * 864e5).toISOString();
+  const pull = async (feed, end) => {
+    const got = {};
+    const params = { symbols: symbols.join(','), timeframe: '5Min', start, end: end.toISOString(), limit: 10000, feed };
+    for (let i = 0; i < 50; i++) {
+      const r = await api.get(`${data}/v2/stocks/bars`, params);
+      for (const [sym, bars] of Object.entries(r?.bars || {})) (got[sym] ||= []).push(...bars);
+      if (!r?.next_page_token) break;
+      params.page_token = r.next_page_token;
+    }
+    return got;
+  };
+  let raw;
+  try { raw = await pull(undefined, new Date(Date.now() - 16 * 6e4)); }
+  catch (_) { raw = await pull('iex', new Date()).catch(() => ({})); }
+  for (const [sym, bars] of Object.entries(raw)) {
+    const days = {};
+    for (const b of bars) {
+      const t = Date.parse(b.t);
+      if (!Number.isFinite(t) || !inExt(t) || !(b.l > 0) || !(b.h > 0)) continue;
+      const d = nyDay(t), r = days[d];
+      days[d] = r ? [Math.min(r[0], b.l), Math.max(r[1], b.h)] : [b.l, b.h];
+    }
+    out[sym] = days;
+  }
+  return out;
+}
+/** The underlying's range over the last day, [low, high]: the latest extended-hours session (4:00-20:00 New
+ *  York) and, while one is trading, the current session too. `days` is the symbol's sessionHiLo entry;
+ *  `snap` its stock snapshot, whose latest trade and minute bar cover the minutes the bars don't reach yet. */
+export function dayRange(days, snap, now = Date.now()) {
+  const today = nyDay(now);
+  const live = [];        // today's prints from the snapshot (inside the extended-hours session)
+  const tr = snap?.latestTrade, mb = snap?.minuteBar;
+  if (tr?.p > 0 && Date.parse(tr.t) && nyDay(Date.parse(tr.t)) === today && inExt(Date.parse(tr.t))) live.push([tr.p, tr.p]);
+  if (mb?.l > 0 && mb?.h > 0 && Date.parse(mb.t) && nyDay(Date.parse(mb.t)) === today && inExt(Date.parse(mb.t))) live.push([mb.l, mb.h]);
+  const ds = Object.keys(days || {}).filter((d) => d <= today).sort();
+  const open = inExt(now) && (ds.includes(today) || live.length > 0);
+  let use;
+  if (open) {
+    const prev = ds.filter((d) => d < today).pop();
+    use = [...(prev ? [days[prev]] : []), ...(days[today] ? [days[today]] : []), ...live];
+  } else {
+    const last = ds.pop();
+    use = last ? [days[last], ...(last === today ? live : [])] : [];
+  }
+  if (!use.length) return null;
+  return [Math.min(...use.map((r) => r[0])), Math.max(...use.map((r) => r[1]))];
+}
+/** The shaded band of the stock's range over the last day (dayRange) on a P&L chart, behind the curves. */
+export function rangeShape([lo, hi], color) {
+  return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false,
+    fillcolor: color, opacity: 0.18, line: { width: 0 }, showlegend: true,
+    name: `Last day's range $${lo.toFixed(2)}–$${hi.toFixed(2)}` };
+}
 /** Expiration close (16:00 New York) of an expiration date, as a time. */
 export function expClose(exp) {
   const noon = Date.parse(exp + 'T12:00:00Z');
@@ -311,9 +375,16 @@ export function initStrategies(loadScript, acct) {
   }
   // the stock's latest print on any feed, after-hours and overnight included (the overnight feed comes back
   // empty without a subscription for it); the usual price when there's none
+  let lastSnap = null;      // the stock snapshot (default feed) loadSpot got last
+  // the stock's range over the last day (dayRange), shaded on the chart: after loadSpot, for its snapshot
+  async function loadRange(und) {
+    const hl = await sessionHiLo(acct.api(), acct.data, [und]);
+    return dayRange(hl[und], lastSnap?.und === und ? lastSnap.snap : null);
+  }
   async function loadSpot(und) {
     const api = acct.api();
     const books = await Promise.all([api.stockSnapshots([und]), api.stockSnapshots([und], 'overnight')].map((p) => p.catch(() => ({}))));
+    lastSnap = { und, snap: books[0]?.[und] || null };
     let best = null;
     for (const b of books) { const tr = b?.[und]?.latestTrade; if (tr?.p > 0 && (!best || Date.parse(tr.t) > Date.parse(best.t))) best = tr; }
     if (best) return +best.p;
@@ -691,7 +762,8 @@ export function initStrategies(loadScript, acct) {
       const exps = Object.keys(chain).sort();
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       if (st.order && st.order.x.und !== und) stopEditing();
-      st.und = und; st.chain = chain; st.spot = spot; st.quotes = {};
+      st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null;
+      loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; draw(); } }).catch(() => {});
       sc.run++; sc.rows = []; sc.qcache = {}; sc.about = ''; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
       // first expiration at least a week out (the nearest one when there is none)
@@ -1076,6 +1148,7 @@ export function initStrategies(loadScript, acct) {
     }
     if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
     const shapes = [];
+    if (st.range) shapes.push(rangeShape(st.range, c.muted));
     if (st.spot) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: st.spot, x1: st.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
     legShapes = [];
     const tag = (l) => `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`;
@@ -1646,6 +1719,8 @@ export function initStrategies(loadScript, acct) {
   $('sRequote').addEventListener('click', async () => {
     if (!st.und) return;
     try { st.spot = (await loadSpot(st.und)) || st.spot; } catch (_) { /* keep the old price */ }
+    const und = st.und;
+    loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; draw(); } }).catch(() => {});
     loadExp(false);
   });
   $('sSideBuy').addEventListener('click', () => { if (st.side !== 'buy') { st.side = 'buy'; build(false); } });

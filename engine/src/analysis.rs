@@ -32,6 +32,8 @@ pub struct Bundle {
     pub clock: Option<Value>,
     /// market closed: {bars: underlying -> 1-minute closes of the latest session, trades: contract -> last trade}
     pub last_trades: Value,
+    /// underlying -> [low, high] over the last day (latest extended-hours session, plus the current one while it trades)
+    pub day_range: Value,
 }
 
 #[derive(Clone, Debug)]

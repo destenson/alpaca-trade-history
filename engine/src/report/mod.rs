@@ -564,6 +564,19 @@ pub fn spot_from(a: &Analysis, und: &str) -> Option<f64> {
     bars.last().and_then(|b| crate::jv::f(b, "c"))
 }
 
+/// The shaded band of `und`'s range over the last day on a P&L chart (behind the curves, with a legend entry),
+/// when the app supplied one.
+pub fn day_range_shape(a: &Analysis, und: &str) -> Option<Value> {
+    let r = crate::jv::arr(a.bundle.day_range.get(und));
+    let (lo, hi) = (r.first().and_then(crate::jv::float_of)?, r.get(1).and_then(crate::jv::float_of)?);
+    if !(lo > 0.0 && hi >= lo) {
+        return None;
+    }
+    Some(json!({"type": "rect", "xref": "x", "yref": "paper", "x0": lo, "x1": hi, "y0": 0, "y1": 1, "layer": "below",
+        "fillcolor": "var:muted", "opacity": 0.18, "line": {"width": 0}, "showlegend": true,
+        "name": format!("Last day's range ${}–${}", crate::util::commas(lo, 2), crate::util::commas(hi, 2))}))
+}
+
 pub fn dur(days: f64) -> String {
     if days.is_nan() {
         return "–".into();

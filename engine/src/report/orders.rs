@@ -736,8 +736,11 @@ impl<'a> Report<'a> {
             data.push(json!({"type": "scatter", "mode": "lines", "name": name, "x": super::jraw(&cur.x),
                 "y": cur.expiry.iter().map(|v| jr(v + d, 2)).collect::<Vec<_>>(), "line": line}));
         }
-        let shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
+        let mut shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
                             {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
+        if let Some(r) = super::day_range_shape(a, und) {
+            shapes.as_array_mut().unwrap().push(r);
+        }
         let mu = market.underlyings.get(und);
         let spot_lbl = if mu.map(|u| u.stale()).unwrap_or(false) { "latest" } else { "spot" };
         let fid = if *all {
