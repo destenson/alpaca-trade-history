@@ -1225,15 +1225,28 @@ impl<'a> Report<'a> {
         cids.sort_by_key(|c| (open_time(*c), *c));
         let mut orders: Vec<O::PendingOrder> = O::parse_orders(&a.bundle.orders).into_iter().filter(|o| o.is_option && o.legs.iter().all(|l| l.is_option())).collect();
         crate::util::sort_by(&mut orders, |x, y| x.submitted.cmp(&y.submitted).then(x.id.cmp(&y.id)));
+        // the orders the held lots were opened by (an mleg order's fills can carry its legs' ids)
+        let keys: std::collections::HashSet<&str> = a.ledger.open_lots.values().flatten().filter(|l| l.combo_id.is_some()).map(|l| l.order_key.as_str()).collect();
+        let opening: std::collections::HashSet<String> = a
+            .bundle
+            .orders
+            .iter()
+            .filter(|o| {
+                std::iter::once(crate::jv::s(o, "id")).chain(crate::jv::arr(o.get("legs")).iter().map(|l| crate::jv::s(l, "id"))).any(|id| !id.is_empty() && keys.contains(id.as_str()))
+            })
+            .map(|o| crate::jv::s(o, "id"))
+            .collect();
         let mut left = held.clone();
         let mut groups: HashMap<usize, Vec<IndexMap<String, f64>>> = HashMap::new();
         for o in &orders {
-            // the order must close what's held: every leg on the other side of an open position
+            // the order must say it closes (every leg "…_to_close") what's held: every leg on the other side of an
+            // open position. An order that opened one of the strategies (still listed while its fills come in)
+            // never counts.
             let closes = o.legs.iter().all(|l| {
                 let q = l.ratio * o.units;
-                l.intent != "open" && left.values().any(|h| h.get(&l.symbol).is_some_and(|hq| hq * q < 0.0))
+                l.intent == "close" && left.values().any(|h| h.get(&l.symbol).is_some_and(|hq| hq * q < 0.0))
             });
-            if !closes {
+            if !closes || opening.contains(o.id.as_str()) {
                 continue;
             }
             let mut need: Vec<(String, f64)> = o.legs.iter().map(|l| (l.symbol.clone(), -l.ratio * o.units)).collect();
