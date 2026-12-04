@@ -61,9 +61,10 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         <th data-k="maxP" class="num">Max profit</th><th data-k="maxL" class="num">Max loss</th><th data-k="rr" class="num">Reward / risk</th>
         <th data-k="pop" class="num">Chance of profit</th><th data-k="ev" class="num">Expected P/L</th><th data-k="conf">Conflicts</th></tr></thead><tbody id="scRows"></tbody></table></div>
       <p class="fine">Defined-risk strategies only (the most you can lose is known), every listed expiration, quantity 1, every leg with a
-        live bid and ask. Chance of profit and expected P/L assume the price at expiration is lognormal at the at-the-money implied
-        volatility of that expiration, with no drift. Because the market prices out-of-the-money options (puts especially) above that
-        flat volatility, selling them tends to rank well: treat the ranking as a starting point. Prices are at the mid; Natural is
+        live bid and ask. Chance of profit and expected P/L use the distribution of the price at expiration that the
+        market's own prices imply, with no drift: each strike at its own implied volatility (the smile: puts below the price, calls
+        above it), so out-of-the-money strikes count at what the market charges for them. Expected P/L is then close to zero at the
+        mid: what's left is mostly bid/ask noise, so treat the ranking as a starting point. Prices are at the mid; Natural is
         the net at the natural price (buy at the ask, sell at the bid) and Spread is what that costs over the mid, per contract. Spread % and Max spread
         compare each leg's bid/ask width with its mid, averaged over the legs. Reward/risk marked * caps the reward at a 10% move in the underlying per trading session, up or down, compounded to
         expiration (unlimited profit, or a best case beyond that range); Max profit stays uncapped. Outlook compares the average P/L at expiration after moves up of half to two standard deviations (at that implied volatility) with the same moves down: bullish or bearish when one side beats the other by at least a third of how much the moves change the P/L, otherwise neutral if it does best with no move, volatile if a big move helps. Min and Max DTE also limit which expirations a scan downloads. Filters and the two checkboxes apply right away, without a
