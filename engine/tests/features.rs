@@ -271,7 +271,7 @@ fn unusable_quotes_fall_back() {
 }
 
 #[test]
-fn closed_market_uses_last_trade_ivs_and_their_smile() {
+fn closed_market_uses_last_trade_ivs_and_a_fit_through_neighbors() {
     // made-up chain: the stock trades at 100.5 all afternoon, two puts trade at known IVs, quotes are wide
     let bar_t = |m: u32| format!("2026-11-20T{:02}:{:02}:00Z", 19 + m / 60, m % 60);
     let bars = json!({"XYZ": (0..60).map(|m| json!({"t": bar_t(m), "c": 100.5})).collect::<Vec<_>>()});
@@ -288,14 +288,17 @@ fn closed_market_uses_last_trade_ivs_and_their_smile() {
     assert!((iv("XYZ261123P00105000").unwrap().0 - 0.5).abs() < 1e-3 && iv("XYZ261123P00105000").unwrap().1 == "last trade");
     assert!((iv("XYZ261123P00097500").unwrap().0 - 0.6).abs() < 1e-3);
     let mid = iv("XYZ261123P00100000").unwrap();
-    assert!((mid.0 - (0.6 - 0.1 / 3.0)).abs() < 1e-3 && mid.1 == "smile of last trades");
-    assert!(iv("XYZ261123P00090000").is_none());   // traded only before the latest session, outside the traded strikes
+    // a line in ln(strike) through the two traded strikes (close to straight in the strike this near)
+    assert!((mid.0 - (0.6 - 0.1 / 3.0)).abs() < 3e-3 && mid.1 == "neighbor strikes' last trades", "{:?}", mid);
+    // traded only before the latest session, beyond the traded strikes: held within the neighbors' IVs
+    let far = iv("XYZ261123P00090000").unwrap();
+    assert!((far.0 - 0.6).abs() < 1e-9, "{:?}", far);
     let wide = json!({"latestQuote": {"bp": 1.0, "ap": 4.0}, "impliedVolatility": 2.0});
     let lm = rp::calibrate("XYZ261123P00105000", &wide, &m.underlyings["XYZ"], &m, None).unwrap();
     assert!(lm.iv_source == "last trade" && (lm.iv - 0.5).abs() < 1e-3);
     let mv = rp::model_value(&m, "XYZ261123P00105000").unwrap();
     assert!((mv - rp::bs(101.0, 105.0, rp::years(&m.asof, date_ymd(2026, 11, 23)), lm.iv, 'P')).abs() < 1e-9);
-    assert!(rp::model_value(&m, "XYZ261123P00090000").is_none());
+    assert!(rp::model_value(&m, "XYZ261123P00090000").is_some());
     // the same contract with the market open keeps the usual rule
     m.is_open = true;
     assert_eq!(rp::calibrate("XYZ261123P00105000", &wide, &m.underlyings["XYZ"], &m, None).unwrap().iv_source, "Alpaca IV");

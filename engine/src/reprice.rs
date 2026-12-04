@@ -376,8 +376,8 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
 /// Each contract's IV from its last trade in the latest session, solved at the
 /// stock's price in that trade's minute (``bars``: underlying -> regular-hours 1-minute closes of the latest
 /// session, [{t, c}]; ``trades``: contract -> {p, t}, every strike of the held and ordered expirations).
-/// A contract that didn't trade then takes the smile of the strikes that did (out-of-the-money side; straight
-/// lines between traded strikes); outside the traded strikes it gets nothing and keeps the usual rule.
+/// A contract that didn't trade then takes an IV fitted through up to 3 strikes that did on either side (out-of-
+/// the-money side, ``fit_iv``); with no traded strike in its expiration it gets nothing and keeps the usual rule.
 pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String]) -> HashMap<String, (f64, &'static str)> {
     let mut out = HashMap::new();
     let Some(tr) = jv::obj(Some(trades)) else { return out };
@@ -431,14 +431,74 @@ pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String])
                 v.map(|v| (k, v))
             })
             .collect();
-        if sm.len() < 2 || c.strike < sm[0].0 || c.strike > sm[sm.len() - 1].0 {
-            continue;
+        if let Some(v) = fit_iv(&sm, spot, c.strike) {
+            out.insert(sym.clone(), (v, "neighbor strikes' last trades"));
         }
-        let j = sm.partition_point(|x| x.0 < c.strike).max(1);
-        let ((a, va), (b, vb)) = (sm[j - 1], sm[j]);
-        out.insert(sym.clone(), (va + (vb - va) * (c.strike - a) / (b - a), "smile of last trades"));
     }
     out
+}
+
+/// IV at strike ``k`` for a contract with none of its own, from a smile ``sm`` ((strike, iv) in strike order):
+/// the smile's own value at ``k`` when it has one, else a least-squares parabola in ln(strike / spot) through
+/// up to 3 strikes below and 3 above (a line through 2, the one IV of 1). With neighbors on one side only, the
+/// value is held within their lowest and highest IVs. Same rule as the web app's ``fitIv``.
+pub fn fit_iv(sm: &[(f64, f64)], spot: f64, k: f64) -> Option<f64> {
+    if let Some(p) = sm.iter().find(|p| (p.0 - k).abs() < 1e-6) {
+        return Some(p.1);
+    }
+    let below: Vec<(f64, f64)> = sm.iter().filter(|p| p.0 < k).copied().collect();
+    let above: Vec<(f64, f64)> = sm.iter().filter(|p| p.0 > k).take(3).copied().collect();
+    let below = &below[below.len().saturating_sub(3)..];
+    let pts: Vec<(f64, f64)> = below.iter().chain(above.iter()).copied().collect();
+    if pts.is_empty() || !(spot > 0.0) {
+        return None;
+    }
+    let xs: Vec<f64> = pts.iter().map(|p| (p.0 / spot).ln()).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    let x0 = (k / spot).ln();
+    let mut iv = if pts.len() == 1 {
+        ys[0]
+    } else {
+        let n = if pts.len() >= 3 { 3 } else { 2 };
+        let mut a = vec![vec![0.0; n + 1]; n];
+        for (x, y) in xs.iter().zip(&ys) {
+            let pw = [1.0, *x, x * x];
+            for r in 0..n {
+                for c in 0..n {
+                    a[r][c] += pw[r] * pw[c];
+                }
+                a[r][n] += pw[r] * y;
+            }
+        }
+        let mut singular = false;
+        for c in 0..n {
+            let p = (c..n).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(c);
+            a.swap(c, p);
+            if a[c][c].abs() < 1e-14 {
+                singular = true;
+                break;
+            }
+            for r in 0..n {
+                if r != c {
+                    let f = a[r][c] / a[c][c];
+                    for j in c..=n {
+                        a[r][j] -= f * a[c][j];
+                    }
+                }
+            }
+        }
+        if singular {
+            ys.iter().sum::<f64>() / ys.len() as f64
+        } else {
+            let co: Vec<f64> = (0..n).map(|i| a[i][n] / a[i][i]).collect();
+            co[0] + co[1] * x0 + if n == 3 { co[2] * x0 * x0 } else { 0.0 }
+        }
+    };
+    if below.is_empty() || above.is_empty() {
+        let (lo, hi) = ys.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+        iv = iv.clamp(lo, hi);
+    }
+    (iv > 0.0).then_some(iv)
 }
 
 /// A contract's model price: Black-Scholes at the stock's latest price, now, with the IV of its last trade in
@@ -490,6 +550,18 @@ mod tests {
         let mon = from_ny(util::date_ymd(2026, 11, 23), 9, 30, 0);
         let td = trading_days(&fri, &mon);
         assert!((td - (8.0 / 24.0 + 9.5 / 24.0)).abs() < 1e-9, "{}", td);
+    }
+    #[test]
+    fn neighbor_fit() {
+        let sm = [(95.0, 0.36), (97.5, 0.34), (100.0, 0.33), (102.5, 0.335), (105.0, 0.345)];
+        let mid = fit_iv(&sm, 100.0, 98.75).unwrap();
+        assert!(mid > 0.33 && mid < 0.34, "{}", mid);
+        assert_eq!(fit_iv(&sm, 100.0, 100.0), Some(0.33));
+        // past the last strike: held within the neighbors' range
+        let lo = fit_iv(&sm, 100.0, 90.0).unwrap();
+        assert!(lo <= 0.36 + 1e-12 && lo >= 0.33, "{}", lo);
+        assert_eq!(fit_iv(&[(100.0, 0.3)], 100.0, 90.0), Some(0.3));
+        assert_eq!(fit_iv(&[], 100.0, 90.0), None);
     }
     #[test]
     fn pricing_setting() {

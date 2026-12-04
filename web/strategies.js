@@ -66,6 +66,40 @@ export function volAt(sm, x) {
   }
   return sm[sm.length - 1][1];
 }
+/** IV at strike k for a contract with none of its own, from a smile `sm` ([strike, iv] in strike order): the
+ *  smile's own value at k when it has one, else a least-squares parabola in log(strike / spot) through up to 3
+ *  strikes below and 3 above (a line through 2, the one IV of 1). With neighbors on one side only, the value
+ *  is held within their lowest and highest IVs. { iv, lo, hi } (the strikes used), or null with none. */
+export function fitIv(sm, spot, k) {
+  const at = sm.find((p) => Math.abs(p[0] - k) < 1e-6);
+  if (at) return { iv: at[1], lo: k, hi: k };
+  const below = sm.filter((p) => p[0] < k).slice(-3), above = sm.filter((p) => p[0] > k).slice(0, 3);
+  const pts = [...below, ...above];
+  if (!pts.length || !(spot > 0)) return null;
+  const xs = pts.map((p) => Math.log(p[0] / spot)), ys = pts.map((p) => p[1]), x0 = Math.log(k / spot);
+  let iv;
+  if (pts.length === 1) iv = ys[0];
+  else {
+    // normal equations of y = a + b x (+ c x^2 with 3 or more points)
+    const deg = pts.length >= 3 ? 2 : 1, n = deg + 1;
+    const A = Array.from({ length: n }, () => Array(n + 1).fill(0));
+    for (let i = 0; i < xs.length; i++) {
+      const pw = [1, xs[i], xs[i] * xs[i]];
+      for (let r = 0; r < n; r++) { for (let c = 0; c < n; c++) A[r][c] += pw[r] * pw[c]; A[r][n] += pw[r] * ys[i]; }
+    }
+    for (let c = 0; c < n; c++) {      // Gauss-Jordan with partial pivoting
+      let p = c;
+      for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+      [A[c], A[p]] = [A[p], A[c]];
+      if (Math.abs(A[c][c]) < 1e-14) return { iv: ys.reduce((a, b) => a + b, 0) / ys.length, lo: pts[0][0], hi: pts[pts.length - 1][0] };
+      for (let r = 0; r < n; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let j = c; j <= n; j++) A[r][j] -= f * A[c][j]; }
+    }
+    const co = A.map((row, i) => row[n] / row[i]);
+    iv = co[0] + co[1] * x0 + (deg === 2 ? co[2] * x0 * x0 : 0);
+  }
+  if (!below.length || !above.length) iv = Math.min(Math.max(iv, Math.min(...ys)), Math.max(...ys));
+  return iv > 0 ? { iv, lo: pts[0][0], hi: pts[pts.length - 1][0] } : null;
+}
 /** P(S_T < x) under the distribution the smile prices in (no drift): the slope of the put price in the strike,
  *  N(−d2) plus vega times the smile's slope there. The slope is taken over a quarter of a standard move either
  *  side, so noise between neighboring strikes doesn't swing it. */
@@ -169,8 +203,9 @@ export function expClose(exp) {
 /** Model value of every contract of one expiration (`quotes` gains model, miv, msrc): Black-Scholes at the
  *  stock price `spot` now, with the volatility its last trade implies when that trade was in the latest
  *  session `mb.session` (solved at the stock's price in that trade's minute, from `mb.bars`, [time, close]
- *  in order, or at `spot` for a trade nearer now than the last bar). A contract that didn't trade then takes the volatility the smile of the ones that did gives
- *  its strike, between the lowest and highest traded strikes; beyond them it has no model value. */
+ *  in order, or at `spot` for a trade nearer now than the last bar). A contract that didn't trade then takes the
+ *  volatility fitted through up to 3 traded strikes either side of it (fitIv); with no traded strike in the
+ *  expiration it has no model value. */
 export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
   const lastBar = mb?.bars?.length ? mb.bars[mb.bars.length - 1][0] : null;
   const ks = [...new Set([...chain.C.keys(), ...chain.P.keys()])].sort((a, b) => a - b);
@@ -197,13 +232,19 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
   };
   const sm = smile(ks.map((k) => [k, chain.C.has(k) ? tiv('C', k) : null, chain.P.has(k) ? tiv('P', k) : null]), spot);
   const T = Math.max(close - now, 6e4) / (365 * 864e5);
+  // the IVs shown: Alpaca's, else the one the last trade implies; a contract with neither gets an estimate
+  // from its neighbors (fitIv), in eiv (eivLo, eivHi: the strikes used)
+  const q = (t, k) => quotes[chain[t].get(k)];
+  const shown = smile(ks.map((k) => [k, q('C', k)?.iv || q('C', k)?.tiv || null, q('P', k)?.iv || q('P', k)?.tiv || null]), spot);
   for (const t of ['C', 'P']) for (const [k, sym] of chain[t]) {
     const x = quotes[sym];
     if (!x) continue;
-    const inside = sm.length > 1 && k >= sm[0][0] && k <= sm[sm.length - 1][0];
-    x.miv = x.tiv || (inside ? volAt(sm, k) : null);
-    x.msrc = x.tiv ? 'trade' : x.miv ? 'smile' : null;
+    const f = x.tiv ? null : fitIv(sm, spot, k);
+    x.miv = x.tiv || f?.iv || null;
+    x.msrc = x.tiv ? 'trade' : x.miv ? 'neighbors' : null;
     x.model = x.miv ? bs(spot, k, T, x.miv, t, 0) : null;
+    const e = x.iv || x.tiv ? null : fitIv(shown, spot, k);
+    x.eiv = e?.iv || null; x.eivLo = e?.lo ?? null; x.eivHi = e?.hi ?? null;
   }
 }
 /** The header's Pricing setting: what a strategy not traded yet is priced at, for every figure computed from
@@ -920,7 +961,7 @@ export function initStrategies(loadScript, acct) {
     if (l.t === 'S') return { bid: st.spot, ask: st.spot, iv: null, sym: st.und };
     const sym = symOf(l.t, l.strike);
     const q = (sym && st.quotes[sym]) || {};
-    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, sym, model: q.model ?? null, last: q.last ?? null };
+    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, eiv: q.iv ? null : (q.tiv || q.eiv || null), est: !q.iv && !q.tiv && !!q.eiv, eivLo: q.eivLo, eivHi: q.eivHi, sym, model: q.model ?? null, last: q.last ?? null };
   }
   const midOf = (q) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : null);
   // net premium of the option legs per unit (per share; debit positive): at the mid, at the natural price
@@ -980,7 +1021,9 @@ export function initStrategies(loadScript, acct) {
       const q = legQuote(l);
       const what = l.t === 'S' ? `${Math.abs(l.r) * 100} shares` : `${Math.abs(l.r)} ${l.t === 'C' ? 'call' : 'put'}${Math.abs(l.r) > 1 ? 's' : ''}`;
       const tr = el('tr', {}, el('td', { class: l.r > 0 ? 'buy' : 'sell', text: l.r > 0 ? 'Buy' : 'Sell' }), el('td', { text: what }), el('td'),
-        el('td', { class: 'num', text: px(q.bid), 'data-v': q.bid ?? '' }), el('td', { class: 'num', text: px(q.ask), 'data-v': q.ask ?? '' }), el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' }),
+        el('td', { class: 'num', text: px(q.bid), 'data-v': q.bid ?? '' }), el('td', { class: 'num', text: px(q.ask), 'data-v': q.ask ?? '' }), q.iv || !q.eiv ? el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' })
+          : q.est ? el('td', { class: 'num', title: q.eivLo === q.eivHi ? `Estimated from the ${q.eivLo} strike` : `Estimated from strikes ${q.eivLo}–${q.eivHi}`, text: (q.eiv * 100).toFixed(1) + '%*' })
+          : el('td', { class: 'num', title: 'From its last trade', text: (q.eiv * 100).toFixed(1) + '%' }),
         el('td', { class: 'num', text: lastTxt(q.last) }));
       if (l.t === 'S') tr.children[2].textContent = '–';
       else {
