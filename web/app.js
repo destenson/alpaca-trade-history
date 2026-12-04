@@ -254,8 +254,8 @@ class Alpaca {
   cancelOrder(id) { return this.send('DELETE', `/v2/orders/${encodeURIComponent(id)}`); }
   getOrder(id) { return this.send('GET', `/v2/orders/${encodeURIComponent(id)}?nested=true`); }
   placeOrder(body) { return this.send('POST', '/v2/orders', body); }
-  // the latest closed orders, newest submitted first (Alpaca's "after" filters on when an order was
-  // submitted, not when it was cancelled, so it can't select recent cancels)
+  // the latest closed orders, newest submitted first, or only those submitted after `after` (Alpaca's "after"
+  // filters on when an order was submitted, not when it was cancelled)
   closedOrders(after) {
     return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc', after });
   }
@@ -2355,6 +2355,26 @@ $('ordGo').addEventListener('click', async () => {
 
 // ------------------------------------------------------------------- recently cancelled orders: Re-place
 const legSig = (o) => (o.legs?.length ? o.legs : [o]).map((l) => `${l.symbol}:${l.side}:${l.ratio_qty || 1}`).sort().join(',') + '×' + o.qty;
+// Closed orders cancelled since `since`. Alpaca's "after" filters on when an order was submitted, so the first call
+// of a page takes the latest 500 closed orders; later calls take only those submitted since a day before the last
+// call, plus the orders open at the last call that aren't open now, one by one (an order placed earlier and
+// cancelled since was open then), and keep what the earlier calls found. Kept in this page only, never saved.
+let cancelSeen = null;   // { at, open: [ids open at the last call], found: Map id -> cancelled order }
+async function cancelledSince(api, open, since) {
+  const now = Date.now(), prev = cancelSeen;
+  const gone = prev ? prev.open.filter((id) => !open.some((o) => o.id === id)) : [];
+  let list;
+  if (!prev || gone.length > 20) list = (await api.closedOrders()) || [];
+  else {
+    list = (await api.closedOrders(new Date(prev.at - 864e5).toISOString())) || [];
+    for (const id of gone) { try { list.push(await api.getOrder(id)); } catch (_) { /* best effort */ } }
+  }
+  const found = new Map(prev && !(gone.length > 20) ? prev.found : []);
+  for (const o of list) if (o && o.id && o.canceled_at) found.set(o.id, o);
+  for (const [id, o] of found) if (!(Date.parse(o.canceled_at || '') >= since) || open.some((x) => x.id === id)) found.delete(id);
+  cancelSeen = { at: now, open: open.map((o) => o.id), found };
+  return [...found.values()];
+}
 async function recentCancels(api, open) {
   try {
     // cancelled in the last day, whenever it was placed; newest cancel first
@@ -2362,7 +2382,7 @@ async function recentCancels(api, open) {
     // an order whose cancel Alpaca holds until the market opens ("pending_cancel") is listed too: it can't
     // fill, and it isn't in the report's open orders
     const pending = open.filter((o) => o.status === 'pending_cancel');
-    const closed = [...pending, ...((await api.closedOrders()) || []).filter((o) => Date.parse(o.canceled_at || '') >= since)
+    const closed = [...pending, ...(await cancelledSince(api, open, since))
       .sort((a, b) => Date.parse(b.canceled_at) - Date.parse(a.canceled_at))];
     const openSigs = new Set(open.filter((o) => o.status !== 'pending_cancel').map(legSig));
     const seen = new Set(), out = [];
