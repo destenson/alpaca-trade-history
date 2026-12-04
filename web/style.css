@@ -170,11 +170,11 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat .slegs td.buy { color: var(--accent); font-weight: 600; }
 #strat .slegs td.sell { color: var(--err); font-weight: 600; }
 #strat .slegs input { padding: 4px 6px; font-size: 13px; width: 90px; }
-#strat .sstats { margin-top: 14px; }
+#strat .sstats { margin-top: 14px; overflow-x: auto; }
 #strat .sstat { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 #strat .sstat th, #strat .sstat td { padding: 5px 6px 5px 0; border-bottom: 1px solid var(--grid); background: none; text-align: left; vertical-align: top; }
 #strat .sstat thead th { position: static; font-size: 12px; font-weight: 500; color: var(--muted); }
-#strat .sstat tbody th { font-weight: 500; color: var(--ink-2); }
+#strat .sstat tbody th { font-weight: 500; color: var(--ink-2); white-space: normal; }
 #strat .sstat .num { text-align: right; }
 #strat .sstat td { font-weight: 600; }
 #strat .sstat .lim { color: var(--ink); background: color-mix(in srgb, var(--accent) 8%, transparent); }

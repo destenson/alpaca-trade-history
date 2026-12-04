@@ -88,11 +88,12 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div class="sside">
         <p id="sEditing" class="sediting" hidden><span></span> <button type="button" id="sEditStop" class="linkbtn">Stop editing</button></p>
         <h3 id="sName"></h3>
-        <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">IV</th></tr></thead><tbody id="sLegs"></tbody></table>
+        <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">IV</th><th class="num" title="The contract's last trade: price and when">Last</th></tr></thead><tbody id="sLegs"></tbody></table>
         <div id="sStats" class="sstats"></div>
         <div class="sorder">
           <label class="slimit" title="Your limit price for the whole strategy, per spread. Follows the mid until you change it">Your limit<span class="sinline"><input id="sLimit" type="number" step="0.01" min="0" inputmode="decimal" autocomplete="off"><span id="sLimitSide" class="muted"></span></span></label>
           <button type="button" id="sLimitMid" title="Set the limit back to the mid, and follow it">Mid</button>
+          <button type="button" id="sLimitModel" title="Set the limit to the model value: Black-Scholes at the stock's latest price with the volatility each leg's last trade implies">Model</button>
           <button type="button" id="sOrder" class="primary" disabled>Place order…</button>
           <span id="sNote" class="muted"></span>
         </div>

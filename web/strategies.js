@@ -105,9 +105,10 @@ export function expClose(exp) {
 /** Model value of every contract of one expiration (`quotes` gains model, miv, msrc): Black-Scholes at the
  *  stock price `spot` now, with the volatility its last trade implies when that trade was in the latest
  *  session `mb.session` (solved at the stock's price in that trade's minute, from `mb.bars`, [time, close]
- *  in order). A contract that didn't trade then takes the volatility the smile of the ones that did gives
+ *  in order, or at `spot` for a trade nearer now than the last bar). A contract that didn't trade then takes the volatility the smile of the ones that did gives
  *  its strike, between the lowest and highest traded strikes; beyond them it has no model value. */
 export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
+  const lastBar = mb?.bars?.length ? mb.bars[mb.bars.length - 1][0] : null;
   const ks = [...new Set([...chain.C.keys(), ...chain.P.keys()])].sort((a, b) => a - b);
   const exp = (() => { for (const t of ['C', 'P']) for (const sym of chain[t].values()) { const m = OCC.exec(sym); if (m) return `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`; } return null; })();
   if (!exp) return;
@@ -124,7 +125,8 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
     x.tiv = null;
     const tt = Date.parse(x.last?.t || '');
     if (!(x.last?.p > 0) || !Number.isFinite(tt) || !mb?.session || nyDay(tt) !== mb.session) return null;
-    const s0 = stockAt(tt);
+    // a trade after the last bar (SIP bars end 16 minutes ago on free plans): the latest price when it's nearer in time
+    const s0 = lastBar !== null && tt > lastBar + 6e4 && now - tt < tt - lastBar ? spot : stockAt(tt);
     if (!s0) return null;
     x.tiv = impliedVol(x.last.p, s0, k, Math.max(close - tt, 6e4) / (365 * 864e5), t);
     return x.tiv;
@@ -616,7 +618,7 @@ export function initStrategies(loadScript, acct) {
     if (exp !== st.exp) {
       const seq = ++st.loading;
       status(`Loading ${st.und} quotes for ${expLabel(exp)}…`);
-      try { st.quotes = await loadQuotes(st.und, exp); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
+      try { st.quotes = await withModel(exp, await loadQuotes(st.und, exp)); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
       if (seq !== st.loading) return;
       st.exp = exp; $('sExp').value = exp;
       status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}`);
@@ -683,11 +685,18 @@ export function initStrategies(loadScript, acct) {
       if (seq === st.loading) status(`Could not load ${und}: ${e.message || e}`, true);
     }
   }
+  // quotes of one expiration with each contract's model value (see modelExp)
+  async function withModel(exp, q) {
+    let mb = null;
+    try { mb = await loadMinuteBars(st.und); } catch (_) { /* no model values */ }
+    if (st.chain?.[exp] && st.spot) modelExp(st.chain[exp], q, st.spot, mb);
+    return q;
+  }
   async function loadExp(reset) {
     const seq = ++st.loading;
     status(`Loading ${st.und} quotes for ${expLabel(st.exp)}…`);
     try {
-      const q = await loadQuotes(st.und, st.exp);
+      const q = await withModel(st.exp, await loadQuotes(st.und, st.exp));
       if (seq !== st.loading) return;
       st.quotes = q;
       const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
@@ -797,23 +806,24 @@ export function initStrategies(loadScript, acct) {
     if (l.t === 'S') return { bid: st.spot, ask: st.spot, iv: null, sym: st.und };
     const sym = symOf(l.t, l.strike);
     const q = (sym && st.quotes[sym]) || {};
-    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, sym };
+    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, sym, model: q.model ?? null, last: q.last ?? null };
   }
   const midOf = (q) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : null);
   // net premium of the option legs per unit (per share; debit positive): at the mid, and at the natural
   // price (pay the ask, take the bid)
   // (far: the other side of every leg, the best price the market shows)
   function nets(legs = st.legs) {
-    let mid = 0, nat = 0, far = 0;
+    let mid = 0, nat = 0, far = 0, model = 0;
     for (const l of legs) {
       if (l.t === 'S') continue;
       const q = legQuote(l);
       const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask;
       mid = mid === null || m === null ? null : mid + l.r * m;
+      model = model === null || !(q.model > 0) ? null : model + l.r * q.model;
       nat = nat === null || n == null ? null : nat + l.r * n;
       far = far === null || f == null ? null : far + l.r * f;
     }
-    return { mid, nat, far };
+    return { mid, nat, far, model };
   }
   // the strategy's price as an order is written: per spread (or per contract for one leg), as a positive
   // debit or credit
@@ -853,7 +863,8 @@ export function initStrategies(loadScript, acct) {
       const q = legQuote(l);
       const what = l.t === 'S' ? `${Math.abs(l.r) * 100} shares` : `${Math.abs(l.r)} ${l.t === 'C' ? 'call' : 'put'}${Math.abs(l.r) > 1 ? 's' : ''}`;
       const tr = el('tr', {}, el('td', { class: l.r > 0 ? 'buy' : 'sell', text: l.r > 0 ? 'Buy' : 'Sell' }), el('td', { text: what }), el('td'),
-        el('td', { class: 'num', text: px(q.bid), 'data-v': q.bid ?? '' }), el('td', { class: 'num', text: px(q.ask), 'data-v': q.ask ?? '' }), el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' }));
+        el('td', { class: 'num', text: px(q.bid), 'data-v': q.bid ?? '' }), el('td', { class: 'num', text: px(q.ask), 'data-v': q.ask ?? '' }), el('td', { class: 'num', text: q.iv ? (q.iv * 100).toFixed(1) + '%' : '–' }),
+        el('td', { class: 'num', text: lastTxt(q.last) }));
       if (l.t === 'S') tr.children[2].textContent = '–';
       else {
         const sel = el('select', { 'aria-label': `Strike, leg ${i + 1}` });
@@ -869,6 +880,15 @@ export function initStrategies(loadScript, acct) {
       return tr;
     });
     $('sLegs').replaceChildren(...rows);
+  }
+  // a contract's last trade: price · when (weekday and time this week, else the date)
+  function lastTxt(x) {
+    const t = Date.parse(x?.t || '');
+    if (!(x?.p > 0) || !Number.isFinite(t)) return '–';
+    const d = new Date(t), when = Date.now() - t < 6 * 864e5
+      ? d.toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+      : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `${x.p.toFixed(2)} · ${when}`;
   }
   // new quotes for the same legs: change the numbers in place (leaves an open strike dropdown alone),
   // green or red for a move up or down
@@ -915,12 +935,15 @@ export function initStrategies(loadScript, acct) {
     const optLegs = optLegsOf();
     const missing = st.chain ? optLegs.filter((l) => { const q = legQuote(l); return q.bid == null || q.ask == null; }) : [];
     const lim = limitOf(n);
-    const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat), lim: st.limit !== null && n.mid !== null && Math.abs(lim - n.mid) > 1e-9 ? tradeAt(lim) : null };
+    const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat), model: n.model === null ? null : tradeAt(n.model), lim: st.limit !== null && n.mid !== null && Math.abs(lim - n.mid) > 1e-9 ? tradeAt(lim) : null };
     st.view = { at };
-    // every figure at your limit (when it isn't the mid), at the mid, and at the natural price
+    // every figure at your limit (when it isn't the mid), at the mid, at the natural price and at the model value
     const limName = st.limitName || 'your limit';
-    const cols = [...(at.lim ? [[limName, lim, at.lim]] : []), ['mid', n.mid, at.mid], ['natural', n.nat, at.nat]]
-      .map(([name, net, t]) => ({ name, net, s: t && analyze(t.legs, t.c) }));
+    // model: Black-Scholes at the stock's latest price with the volatility each leg's last trade implies (see modelExp)
+    // (a limit at the model value is marked in the model column rather than repeated in a column of its own)
+    const limIsModel = !!at.lim && n.model !== null && Math.abs(lim - n.model) < 0.005;
+    const cols = [...(at.lim && !limIsModel ? [[limName, lim, at.lim]] : []), ['mid', n.mid, at.mid], ['natural', n.nat, at.nat], ['model', n.model, at.model, limIsModel]]
+      .map(([name, net, t, hl]) => ({ name, net, s: t && analyze(t.legs, t.c), hl: hl || name === limName }));
     // with your open position in this name (not when the builder already shows that position)
     const held = st.showPos && st.mode !== 'pos' ? heldLegs() : [];
     const prim = at.lim || at.mid;
@@ -945,9 +968,9 @@ export function initStrategies(loadScript, acct) {
     // what it can cost): usually a very wide or stale quote
     const hopeless = cols.filter((x) => !x.pos && x.s && x.s.maxP !== null && x.s.maxP <= 0.5);
     $('sStats').replaceChildren(...(!rows.length ? [] : [el('table', { class: 'sstat' },
-      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.name === limName ? ' lim' : ''), text: x.name })))),
+      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.hl ? ' lim' : ''), text: x.name })))),
       el('tbody', {}, ...rows.map(([k, vs, cls]) => el('tr', {}, el('th', { text: k }),
-        ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].name === limName ? ' lim' : ''), text: v })))))),
+        ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].hl ? ' lim' : ''), text: v })))))),
     ]));
     const inp = $('sLimit');
     const shownLim = st.chain && lim !== null ? shown(lim, n) : null;
@@ -955,6 +978,7 @@ export function initStrategies(loadScript, acct) {
     inp.disabled = shownLim === null;
     $('sLimitSide').textContent = shownLim === null ? '' : `${limDir(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? ' (mid)' : ''}`;
     $('sLimitMid').disabled = st.limit === null;
+    $('sLimitModel').disabled = !st.chain || n.model === null || (st.limit !== null && Math.abs(st.limit - n.model) < 0.005);
     $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
     const name = nameOf(st.pick, st.side);
     const wide = st.chain && n.nat !== null && n.far !== null && Math.abs(n.nat - n.far) > Math.max(0.5 * Math.abs(n.mid ?? 0), 0.5);
@@ -1409,10 +1433,8 @@ export function initStrategies(loadScript, acct) {
     sc.qcache = {};                           // fresh quotes on every scan
     let rows = [], done = 0, closed = false, mb = null;
     try { closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: price at the mid */ }
-    if (closed) {
-      try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
-      try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ }
-    }
+    try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
+    if (closed) { try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ } }
     let modeled = 0, quoted = 0;
     const keepTop = () => { if (rows.length > SCAN_POOL * 2) { rows.sort((a, b) => b.ev - a.ev); rows.length = SCAN_POOL; } };
     try {
@@ -1422,10 +1444,8 @@ export function initStrategies(loadScript, acct) {
         const quotes = await loadQuotes(und, exp);
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
-        if (closed) {
-          modelExp(st.chain[exp], quotes, spot, mb);
-          for (const x of Object.values(quotes)) if (x.bid > 0 && x.ask > 0) { quoted++; if (x.model > 0) modeled++; }
-        }
+        modelExp(st.chain[exp], quotes, spot, mb);
+        if (closed) for (const x of Object.values(quotes)) if (x.bid > 0 && x.ask > 0) { quoted++; if (x.model > 0) modeled++; }
         rows.push(...scanExp(exp, quotes, spot, closed));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
@@ -1589,6 +1609,7 @@ export function initStrategies(loadScript, acct) {
   $('sLimit').addEventListener('change', setLimitFromInput);
   $('sLimit').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('sLimit').blur(); setLimitFromInput(); } });
   $('sLimitMid').addEventListener('click', () => { const n = nets(); if (n.mid !== null) st.limit = n.mid; update(); });
+  $('sLimitModel').addEventListener('click', () => { const n = nets(); if (n.model !== null) st.limit = Math.round(n.model * 100) / 100; update(); });
   box.addEventListener('pointerdown', (e) => { if (e.target.closest('.js-plotly-plot')) dragging = true; });
   addEventListener('pointerup', () => { if (dragging) { dragging = false; } }, true);
   const redraw = () => { if (drawn) update(); };
