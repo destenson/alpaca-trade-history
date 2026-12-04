@@ -1978,6 +1978,17 @@ function newLimit() {
   return ordCur.mleg && $('ordSide').value === 'credit' ? -r : r;
 }
 for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { setOrdMode(); $('ordErr').hidden = true; syncProfit(); regtSync(); });
+// A change made once the review is showing counts as reviewed: the review is redone with it (after the
+// typing pauses), so the button stays at Confirm instead of asking for another Review click
+let reReviewTimer = 0;
+$('ordDlg').addEventListener('input', (e) => {
+  const c = ordCur;
+  if (!c?.reviewed || e.target.id === 'ordPick') return;
+  clearTimeout(reReviewTimer);
+  reReviewTimer = setTimeout(() => {
+    if (ordCur === c && c.reviewed && !c.killing && $('ordConfirm').hidden && !$('ordGo').disabled && $('ordDlg').open) $('ordGo').click();
+  }, e.target.tagName === 'SELECT' || e.target.type === 'checkbox' ? 0 : 500);
+});
 // the Reg T warning follows the limit and quantity as they are typed (once the popup's quotes are in)
 function regtSync() {
   const c = ordCur;
@@ -2186,6 +2197,7 @@ $('ordGo').addEventListener('click', async () => {
         'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
       : `Replace the order's limit ${what}${tifChg}. Alpaca cancels the old order and places the new one at once.`) + bpNote;
     $('ordConfirm').hidden = false;
+    c.reviewed = true;
     $('ordGo').textContent = c.conflicts?.length ? 'Confirm cancel & re-place' : c.place ? 'Confirm: place order' : c.recreate ? 'Confirm cancel & re-place' : 'Confirm change';
     return;
   }
