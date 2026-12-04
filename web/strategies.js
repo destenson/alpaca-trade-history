@@ -1172,7 +1172,9 @@ export function initStrategies(loadScript, acct) {
     // what it can cost): usually a very wide or stale quote
     const hopeless = cols.filter((x) => !x.pos && x.s && x.s.maxP !== null && x.s.maxP <= 0.5);
     $('sStats').replaceChildren(...(!rows.length ? [] : [el('table', { class: 'sstat' },
-      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.hl ? ' lim' : ''), text: x.name })))),
+      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.hl ? ' lim' : ''), text: x.name,
+        // a limit still following the entry price (nobody set it) moves with the header's Pricing
+        ...(x.hl && !x.pos && st.limit !== null && st.limit === st.limitAuto ? { title: "Your limit follows the entry price. Depends on the header's Pricing: switching Mid / Model changes it." } : {}) })))),
       el('tbody', {}, ...rows.map(([k, vs, cls]) => el('tr', {}, el('th', { text: k }),
         ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].hl ? ' lim' : ''), text: v })))))),
     ]));

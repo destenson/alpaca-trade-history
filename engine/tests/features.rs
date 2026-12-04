@@ -517,7 +517,7 @@ fn stock_lots_pair_with_options() {
     assert_eq!(name_group(&[&s, &unit("X261218C00055000", -1.0, -150.0, -150.0)]), "Covered call");
     assert_eq!(name_group(&[&s, &unit("X261218P00045000", 1.0, 90.0, 90.0)]), "Protective put");
     let rows = [OptRow { symbol: "X261218C00055000".into(), qty: -2.0, cost_basis: -300.0, market_value: -250.0 }];
-    let (units, odd, split) = build_units(&rows, 250.0, 12500.0, 12000.0, &json!({}));
+    let (units, odd, split) = build_units(&rows, 250.0, 12500.0, 12000.0, &json!({}), None);
     assert!(split && units.iter().filter(|u| u.symbol == STOCK).count() == 2 && odd.unwrap().qty == 50.0);
     let (rs, whole) = readings(&units, 50.0, date_ymd(2026, 11, 20), None);
     assert!(rs.iter().any(|r| r.label() == "Covered call + Covered call"));
@@ -531,7 +531,7 @@ fn stock_lots_pair_with_options() {
 #[test]
 fn round_lots_kept_when_too_many_units_to_split() {
     let rows = [OptRow { symbol: "X261218C00055000".into(), qty: -9.0, cost_basis: -900.0, market_value: -800.0 }];
-    let (units, odd, split) = build_units(&rows, 950.0, 47500.0, 47000.0, &json!({}));
+    let (units, odd, split) = build_units(&rows, 950.0, 47500.0, 47000.0, &json!({}), None);
     let st: Vec<f64> = units.iter().filter(|u| u.symbol == STOCK).map(|u| u.qty).collect();
     assert!(!split && st == vec![900.0] && odd.unwrap().qty == 50.0);
 }

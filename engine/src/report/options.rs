@@ -169,7 +169,7 @@ impl<'a> Report<'a> {
             let mut tb = Tbl::new(&["Underlying", "Positions", "Start", "Total P&L", "Path"]);
             if !self.share {
                 tb.cols.insert(4, "Unrealized".to_string());
-                tb = tb.f("Total P&L", super::fm(true, 2)).f("Unrealized", super::fm(true, 2));
+                tb = tb.f("Total P&L", super::fm(true, 2)).f("Unrealized", super::fm(true, 2)).priced(self.priced_cols(&["Total P&L", "Unrealized"]));
             }
             for rows in by.values() {
                 let p: f64 = rows.iter().map(|r| r.pnl).sum();
@@ -205,7 +205,8 @@ impl<'a> Report<'a> {
             .f("P&L at natural", super::fm(true, 2))
             .tip("Days", "Calendar days held: from opening to closing, or to now while still open.")
             .f("P&L if filled", super::fm(true, 2))
-            .f("Return on risk", super::fp(true, 0));
+            .f("Return on risk", super::fp(true, 0))
+            .priced(self.priced_cols(&["P&L", "Return on risk"]));
         let mut rows: Vec<&ComboRow> = c.iter().collect();
         rows.sort_by(|x, y| y.open_time.cmp(&x.open_time));
         let closers = if self.share { HashMap::new() } else { self.close_targets() };
@@ -683,7 +684,7 @@ impl<'a> Report<'a> {
             .iter()
             .map(|r| OptRow { symbol: r.symbol.clone(), qty: r.qty, cost_basis: a.held_cost(&r.symbol), market_value: if r.market_value.is_nan() { 0.0 } else { r.market_value } })
             .collect();
-        let (units, odd, split) = build_units(&rows, shares, share_cost, share_value, &a.bundle.option_snapshots);
+        let (units, odd, split) = build_units(&rows, shares, share_cost, share_value, &a.bundle.option_snapshots, self.market());
         let mut by_combo: IndexMap<String, Vec<String>> = IndexMap::new();
         for r in g {
             for lot in a.ledger.open_lots.get(&r.symbol).map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -906,6 +907,7 @@ impl<'a> Report<'a> {
                 "annotations": [{"x": spot, "yref": "paper", "y": 1, "text": format!("spot ${}", util::commas(spot, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
                 380, "", "", "", false);
             let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L at natural", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
+                .priced(self.priced_cols(&["Value", "Unrealized"]))
                 .f("Cost", super::fm(true, 2))
                 .f("Value", super::fm(true, 2))
                 .f("Unrealized", super::fm(true, 2))
@@ -1086,6 +1088,7 @@ impl<'a> Report<'a> {
                     "annotations": [{"x": spot, "yref": "paper", "y": 1, "text": format!("spot ${}", util::commas(spot, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
                     380, "", "", "", false);
                 let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L at natural", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
+                .priced(self.priced_cols(&["Value", "Unrealized"]))
                     .f("Cost", super::fm(true, 2))
                     .f("Value", super::fm(true, 2))
                     .f("Unrealized", super::fm(true, 2))

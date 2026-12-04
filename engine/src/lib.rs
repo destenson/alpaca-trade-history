@@ -21,6 +21,10 @@ pub mod report;
 pub mod share;
 pub mod util;
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use chrono::{Duration, NaiveDate};
 use serde_json::{json, Value};
 
@@ -64,15 +68,37 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
     }
 }
 
+/// What the last call worked out from its account data, kept for the next call while that data is the same (the
+/// web app keeps one engine running, so switching Pricing or redrawing does only the work that depends on it):
+/// the analysis at quote mids, the one at model values (with the values it was run with), and the shareable report
+/// (at mids, so the same at either Pricing; for the minute it was generated in).
+struct Cache {
+    key: u64,
+    a: Rc<analysis::Analysis>,
+    model: Option<(Vec<(String, u64)>, Rc<analysis::Analysis>)>,
+    share: Option<(String, String)>,
+}
+
+thread_local! {
+    static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+}
+
 /// ``now``: the current instant; ``tz_offset_min``: the viewer's offset from UTC in minutes (east
 /// positive) for the "generated" stamp.
 pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_offset_min: i64) -> Result<String, String> {
-    let d: Value = serde_json::from_str(bundle_json).map_err(|e| format!("bad bundle JSON: {}", e))?;
-    let opts: Value = serde_json::from_str(if options_json.trim().is_empty() { "{}" } else { options_json }).map_err(|e| format!("bad options JSON: {}", e))?;
-    let b = bundle_from_json(&d);
-    if b.activities.is_empty() {
-        return Err("This account has no activity yet - nothing to analyze.".into());
+    let mut opts: Value = serde_json::from_str(if options_json.trim().is_empty() { "{}" } else { options_json }).map_err(|e| format!("bad options JSON: {}", e))?;
+    let pricing = reprice::Pricing::parse(&jv::opt_s(&opts, "pricing").unwrap_or_default());
+    // the account data and every option but Pricing: what the analysis depends on
+    if let Some(o) = opts.as_object_mut() {
+        o.remove("pricing");
     }
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bundle_json.hash(&mut h);
+        opts.to_string().hash(&mut h);
+        h.finish()
+    };
+    let mut cache = CACHE.with(|c| c.borrow_mut().take()).filter(|c| c.key == key);
     let mut benchmarks: Vec<String> = jv::arr(opts.get("benchmarks")).iter().filter_map(|v| v.as_str().map(String::from)).collect();
     if benchmarks.is_empty() {
         benchmarks = vec!["SPY".into(), "QQQ".into()];
@@ -80,12 +106,25 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let window = jv::f(&opts, "combo_window").unwrap_or(120.0);
     let start = jv::opt_s(&opts, "start").and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok());
     let notional = jv::f(&opts, "notional").unwrap_or(10_000.0);
-    let a = analysis::run(b, &benchmarks, window, start, 0.0);
+    let a = match &cache {
+        Some(c) => c.a.clone(),
+        None => {
+            let d: Value = serde_json::from_str(bundle_json).map_err(|e| format!("bad bundle JSON: {}", e))?;
+            let b = bundle_from_json(&d);
+            if b.activities.is_empty() {
+                return Err("This account has no activity yet - nothing to analyze.".into());
+            }
+            let a = Rc::new(analysis::run(b, &benchmarks, window, start, 0.0));
+            cache = Some(Cache { key, a: a.clone(), model: None, share: None });
+            a
+        }
+    };
+    let c = cache.as_mut().unwrap();
     let local = now.naive_utc() + Duration::minutes(tz_offset_min);
     let generated = local.format("%Y-%m-%d %H:%M").to_string();
-    let pricing = reprice::Pricing::parse(&jv::opt_s(&opts, "pricing").unwrap_or_default());
     // the full report values open option positions as the Pricing setting says: at their model values when it
-    // picks the model (the analysis is run again with them), else at quote mids; the shareable one stays at mids
+    // picks the model (the analysis is run again with them, once for the same values), else at quote mids; the
+    // shareable one stays at mids
     let value_at = {
         let mut rep = report::Report::new(&a, now, generated.clone());
         rep.pricing = pricing;
@@ -94,16 +133,32 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let am = if value_at.is_empty() {
         None
     } else {
-        let mut b = a.bundle.clone();
-        b.value_at = value_at;
-        Some(analysis::run(b, &benchmarks, window, start, 0.0))
+        let mut sig: Vec<(String, u64)> = value_at.iter().map(|(k, v)| (k.clone(), v.to_bits())).collect();
+        sig.sort();
+        match &c.model {
+            Some((s, m)) if *s == sig => Some(m.clone()),
+            _ => {
+                let mut b = a.bundle.clone();
+                b.value_at = value_at;
+                let m = Rc::new(analysis::run(b, &benchmarks, window, start, 0.0));
+                c.model = Some((sig, m.clone()));
+                Some(m)
+            }
+        }
     };
-    let af = am.as_ref().unwrap_or(&a);
+    let af: &analysis::Analysis = am.as_deref().unwrap_or(&a);
     let mut rep = report::Report::new(af, now, generated.clone());
     rep.pricing = pricing;
     let full = rep.to_html();
-    let sh = share::make_shareable(&a, notional);
-    let shared = report::Report::new(&sh, now, generated).to_html();
+    let shared = match &c.share {
+        Some((g, h)) if *g == generated => h.clone(),
+        _ => {
+            let sh = share::make_shareable(&a, notional);
+            let h = report::Report::new(&sh, now, generated.clone()).to_html();
+            c.share = Some((generated, h.clone()));
+            h
+        }
+    };
     let summary = af.stats.as_ref().map(|s| {
         json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(af.unrealized()),
                "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
@@ -113,7 +168,9 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let due_today = fullypaid::by_day(&a.ledger.events, &a.bundle.positions).into_iter().find(|d| d.date == Some(today)).map(|d| d.required()).unwrap_or(0.0);
     let (open_need, _, _) = fullypaid::open_order_need(&a.bundle.orders, &a.bundle.option_snapshots, &a.open_positions, &a.bundle.positions);
     let fully_paid = json!({"due_today": report::jf(due_today), "open_need": report::jf(open_need)});
-    Ok(json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid}).to_string())
+    let out = json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid}).to_string();
+    CACHE.with(|cc| *cc.borrow_mut() = cache);
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------------- wasm interface

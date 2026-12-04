@@ -1,8 +1,13 @@
 // Runs the analysis engine (WebAssembly) off the page's main thread, so a rebuild never blocks scrolling.
 // Each message: { id, mod (compiled WebAssembly.Module), bundleJson, optsJson, now, tz } -> { id, out } or { id, error }.
+// One engine instance is kept between runs (a new one after a failure): it keeps what it worked out from the last
+// account data, so a run on the same data (switching Pricing) only redraws. (The page loads the engine once, and
+// each message carries a copy of it, so the first one is kept.)
+let inst = null;
 self.onmessage = async ({ data: { id, mod, bundleJson, optsJson, now, tz } }) => {
   try {
-    const { exports: x } = await WebAssembly.instantiate(mod, {});   // a fresh instance (and heap) per run
+    if (!inst) inst = (await WebAssembly.instantiate(mod, {})).exports;
+    const x = inst;
     const enc = new TextEncoder();
     const put = (str) => {
       const b = enc.encode(str);
@@ -17,8 +22,10 @@ self.onmessage = async ({ data: { id, mod, bundleJson, optsJson, now, tz } }) =>
       x.aa_run(bp, bl, op, ol, now, tz);
     } catch (e) {   // a panic in the engine aborts the call; it left its message behind
       const msg = read(x.aa_panic_ptr(), x.aa_panic_len());
+      inst = null;
       throw new Error('The analysis engine failed' + (msg ? `: ${msg}` : ` (${e.message})`));
     }
+    x.aa_free(bp, bl); x.aa_free(op, ol);
     const out = JSON.parse(read(x.aa_out_ptr(), x.aa_out_len()));
     if (out.error) throw new Error(out.error);
     self.postMessage({ id, out });

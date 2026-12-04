@@ -510,6 +510,12 @@ pub fn model_value(market: &Market, sym: &str) -> Option<f64> {
     Some(bs(s, c.strike, years(&market.asof, c.expiry), *iv, c.right))
 }
 
+/// A contract's implied volatility as the Pricing setting says: its last trade's (``Market::trade_iv``, the one its
+/// model price uses) when pricing at the model and it has one, else Alpaca's (from the quote).
+pub fn pricing_iv(market: Option<&Market>, sym: &str, snap: &Value) -> Option<f64> {
+    market.filter(|m| m.use_model()).and_then(|m| m.trade_iv.get(sym)).map(|x| x.0).or_else(|| jv::f(snap, "impliedVolatility"))
+}
+
 pub fn underlying_ivs(snapshots: &Value) -> HashMap<String, f64> {
     let mut acc: HashMap<String, Vec<f64>> = HashMap::new();
     if let Some(o) = jv::obj(Some(snapshots)) {
@@ -577,6 +583,20 @@ mod tests {
         m.pricing = Pricing::parse("model");
         m.is_open = true;
         assert!(m.use_model());
+    }
+    #[test]
+    fn iv_follows_pricing() {
+        let now = from_ny(util::date_ymd(2026, 11, 23), 12, 0, 0);
+        let mut m = market_state(Some(&serde_json::json!({"is_open": true})), None, &[], &HashMap::new(), &HashMap::new(), &now);
+        m.trade_iv.insert("XYZ261218P00095000".into(), (0.42, "last trade"));
+        let snap = serde_json::json!({"impliedVolatility": 0.30});
+        m.pricing = Pricing::Mid;
+        assert_eq!(pricing_iv(Some(&m), "XYZ261218P00095000", &snap), Some(0.30));
+        m.pricing = Pricing::Model;
+        assert_eq!(pricing_iv(Some(&m), "XYZ261218P00095000", &snap), Some(0.42));
+        // no last trade: the quote's IV either way
+        assert_eq!(pricing_iv(Some(&m), "XYZ261218P00090000", &snap), Some(0.30));
+        assert_eq!(pricing_iv(None, "XYZ261218P00095000", &snap), Some(0.30));
     }
 }
 

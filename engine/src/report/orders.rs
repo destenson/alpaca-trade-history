@@ -317,7 +317,7 @@ impl<'a> Report<'a> {
                 "xaxis2": {"overlaying": "x", "side": "top", "range": [0, 1], "tickformat": ".0%", "showgrid": false, "title": {"text": "chance"}},
                 "legend": {"orientation": "h", "y": -0.12, "yanchor": "top"}, "showlegend": true}),
                 (34 * priced.len() as i64 + 120).max(280), "", "Risk and reward if each order fills",
-                "At your limit price, held to expiration, fees excluded. Undefined-risk sides are left off the bars (see the table). Top axis, market-implied estimates rather than forecasts: ◆ chance of profit at expiration (from the legs' implied vol, lognormal, no drift); ○ chance the order fills (before it expires; this session for DAY orders). ★ on the dollar axis: expected profit, a rough guide = chance of filling × chance of profit × max profit.", true));
+                "At your limit price, held to expiration, fees excluded. Undefined-risk sides are left off the bars (see the table). Top axis, market-implied estimates rather than forecasts: ◆ chance of profit at expiration (from the legs' implied vol, lognormal, no drift; at the model, their last trades' IV); ○ chance the order fills (before it expires; this session for DAY orders). ★ on the dollar axis: expected profit, a rough guide = chance of filling × chance of profit × max profit.", true));
         }
 
         // ---- tables: what you pay (entry) and what you can make (if filled); a few columns in both
@@ -335,14 +335,16 @@ impl<'a> Report<'a> {
             .f("Margin required", super::fm(false, 2))
             .tip("Margin required", "What this order would require under Reg T at the close of the session it fills in: its bought legs that open positions in full (long options have no loan value), at the price each would fill at when the order fills at your limit (each leg starts at its mid, and the gap to your limit is shared out in proportion to each leg's bid/ask spread). These add up to the Overview tab's Reg T for open orders.")
             .f(&edge_col, super::fm(true, 2))
-            .f("Edge vs est.", super::fm(true, 2));
+            .f("Edge vs est.", super::fm(true, 2))
+            .priced(self.priced_cols(&[&edge_col, est_col, "Edge vs est."]));
         let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", "Natural", "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])
             .f("Max profit", super::flim())
             .f("Max loss", super::flim_loss())
             .f("Reward/risk", |c: &Cell| rr_text(c.f(), 2))
             .f("Prob. profit", super::fp(false, 0))
             .f("Fill", super::fp(false, 0))
-            .f("Exp. profit", super::flim());
+            .f("Exp. profit", super::flim())
+            .priced(self.priced_cols(&["Prob. profit", "Fill", "Exp. profit"]));
         let held: HashMap<&str, f64> = a.open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
         for (k, o) in opening.iter().enumerate() {
             let em = match (o.entry_now, o.net) {
@@ -401,7 +403,7 @@ impl<'a> Report<'a> {
             table(&entry, "t_orders", &[edge_col.as_str(), "Edge vs est."])
         ));
         parts.push(format!(
-            "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (lognormal at the legs' IV, no drift). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide. {}{}</p>{}</figure>",
+            "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (lognormal at the legs' IV, no drift; at the model, the IV of each leg's last trade, as the header's Pricing says). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide. {}{}</p>{}</figure>",
             if opening.iter().any(|o| o.no_market) { "A dotted underline on a strategy means a note: hover it. " } else { "" },
             legs_note,
             table(&payoff, "t_payoff", &[])
@@ -438,7 +440,7 @@ impl<'a> Report<'a> {
         for h in hz.iter().chain(["Before expiry"].iter()) {
             ft = ft.f(h, pf);
         }
-        ft = ft.f("Exp. profit", super::flim());
+        ft = ft.f("Exp. profit", super::flim()).priced(self.priced_cols(&[est_col, "Before expiry", "Exp. profit"])).priced(self.priced_cols(&hz));
         for (k, o) in opening.iter().enumerate() {
             if o.unpriced() {
                 let mut row = vec![Cell::I(k as i64 + 1), Cell::s(&o.underlying), strat(o), Cell::s(o.legs_label()), dte_cell(o), Cell::s(o.tif.to_uppercase()),
@@ -884,8 +886,10 @@ impl<'a> Report<'a> {
         }
         let orders = O::parse_orders(&a.bundle.orders);
         let cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Cost basis", "Unrealized", "P&L at natural", "%"];
+        let priced: Vec<&str> = self.priced_cols(&["Price", "Value", "Unrealized", "%"]).to_vec();
         let mk = || {
             Tbl::new(&cols)
+                .priced(&priced)
                 .f("Qty", |c| match c {
                     Cell::S(t) => t.clone(),
                     c if c.f().is_nan() => String::new(),
@@ -1102,6 +1106,7 @@ impl<'a> Report<'a> {
         O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), today, market.as_ref());
         let pos_of = |sym: &str| a.open_positions.iter().find(|p| p.symbol == sym && p.qty != 0.0);
         let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", "Mid (quoted)", "Natural", "Cost basis", "Unrealized", "P&L at natural", "P&L if filled"])
+            .priced(self.priced_cols(&["Unrealized"]))
             .f("Cost basis", super::fm(false, 2))
             .f("Unrealized", super::fm(true, 2))
             .f("P&L at natural", super::fm(true, 2))

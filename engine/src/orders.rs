@@ -301,13 +301,13 @@ pub fn order_units(po: &PendingOrder) -> Vec<Unit> {
     us
 }
 
-pub fn position_units(open_positions: &[OpenPos], und: &str, snapshots: &Value, today: NaiveDate) -> Vec<Unit> {
+pub fn position_units(open_positions: &[OpenPos], und: &str, snapshots: &Value, today: NaiveDate, market: Option<&Market>) -> Vec<Unit> {
     let mut us = Vec::new();
     for r in open_positions {
         let mv = if r.market_value.is_nan() { 0.0 } else { r.market_value };
         if r.is_option && underlying_of(&r.symbol) == und && parse_occ(&r.symbol).map(|c| c.expiry >= today).unwrap_or(false) {
             let snap = snapshots.get(&r.symbol).unwrap_or(jv::empty_obj());
-            us.push(Unit { symbol: r.symbol.clone(), qty: r.qty, cost: r.cost_basis, value: mv, greeks: Greeks::default(), iv: jv::f(snap, "impliedVolatility") });
+            us.push(Unit { symbol: r.symbol.clone(), qty: r.qty, cost: r.cost_basis, value: mv, greeks: Greeks::default(), iv: rp::pricing_iv(market, &r.symbol, snap) });
         } else if !r.is_option && r.symbol == und {
             let q = r.qty;
             let lot_q = (100.0 * (q.abs() / 100.0).floor()).copysign(q);
@@ -467,7 +467,7 @@ pub fn evaluate(
         po.strategy = order_name(&ur);
         po.expiry = po.legs.iter().filter_map(|l| parse_occ(&l.symbol).map(|c| c.expiry)).min();
         let (Some(spot), Some(_)) = (po.spot.filter(|s| *s != 0.0), po.net) else { continue };
-        let pos = position_units(open_positions, &po.underlying, snapshots, today);
+        let pos = position_units(open_positions, &po.underlying, snapshots, today, market);
         let allu: Vec<&Unit> = units.iter().chain(pos.iter()).collect();
         let (xs, risk_xs) = grid(&allu, spot);
         let g = eval_group(&ur, &po.strategy, spot, today, &xs, &risk_xs);
@@ -475,19 +475,21 @@ pub fn evaluate(
         po.max_loss = g.max_loss;
         po.breakevens = g.breakevens.clone();
         po.zones = g.zones.clone();
+        // the legs' IVs as the Pricing setting says (rp::pricing_iv): their last trades' at the model, else Alpaca's
+        let piv = |sym: &str| rp::pricing_iv(market, sym, snapshots.get(sym).unwrap_or(jv::empty_obj())).filter(|v| *v != 0.0 && !v.is_nan());
         let mut ivs: Vec<f64> = po
             .legs
             .iter()
-            .filter(|l| l.iv.map(|v| v != 0.0).unwrap_or(false) && l.is_option() && parse_occ(&l.symbol).map(|c| Some(c.expiry) == po.expiry).unwrap_or(false))
-            .map(|l| l.iv.unwrap())
+            .filter(|l| l.is_option() && parse_occ(&l.symbol).map(|c| Some(c.expiry) == po.expiry).unwrap_or(false))
+            .filter_map(|l| piv(&l.symbol))
             .collect();
         if ivs.is_empty() {
             let mut near: Vec<(f64, NaiveDate)> = Vec::new();
             if let Some(o) = jv::obj(Some(snapshots)) {
-                for (k, v) in o {
+                for k in o.keys() {
                     if let Some(c) = parse_occ(k) {
                         if c.underlying == po.underlying {
-                            if let Some(iv) = jv::ff(v, "impliedVolatility").filter(|x| *x != 0.0) {
+                            if let Some(iv) = piv(k) {
                                 near.push((iv, c.expiry));
                             }
                         }
@@ -555,7 +557,7 @@ pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: 
     }
     let spot = os[0].spot.unwrap();
     let units: Vec<Unit> = os.iter().flat_map(|o| order_units(o)).collect();
-    let pos = position_units(open_positions, &os[0].underlying, snapshots, today);
+    let pos = position_units(open_positions, &os[0].underlying, snapshots, today, market);
     let ur: Vec<&Unit> = units.iter().collect();
     let allu: Vec<&Unit> = units.iter().chain(pos.iter()).collect();
     let (xs, risk_xs) = grid(&allu, spot);

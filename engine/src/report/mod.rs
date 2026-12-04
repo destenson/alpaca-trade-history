@@ -114,11 +114,13 @@ pub struct Tbl<'a> {
     pub sort_keys: std::collections::HashMap<(usize, String), f64>,
     /// Header hover tips for this table only, in place of the glossary's (see `Tbl::tip`)
     pub tips: std::collections::HashMap<String, String>,
+    /// Columns whose values depend on the header's Pricing: their header tip says so (see `Tbl::priced`)
+    pub priced: Vec<String>,
 }
 
 impl<'a> Tbl<'a> {
     pub fn new(cols: &[&str]) -> Tbl<'a> {
-        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default() }
+        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default(), priced: vec![] }
     }
     /// A badge (HTML, e.g. `exp_badge`) after column `col` of the last row pushed; empty = none.
     pub fn badge(&mut self, col: &str, html: String) {
@@ -138,7 +140,12 @@ impl<'a> Tbl<'a> {
         self
     }
     pub fn with_cols(cols: Vec<String>) -> Tbl<'a> {
-        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default() }
+        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default(), priced: vec![] }
+    }
+    /// Columns whose values depend on the header's Pricing (Mid or Model): their header tip ends saying so.
+    pub fn priced(mut self, cols: &[&str]) -> Self {
+        self.priced.extend(cols.iter().map(|c| c.to_string()));
+        self
     }
     pub fn f(mut self, col: &str, f: impl Fn(&Cell) -> String + 'a) -> Self {
         self.fmt.push((col.to_string(), Box::new(f)));
@@ -364,6 +371,9 @@ pub fn cur(escaped: &str) -> String {
     escaped.replace('$', "<span class=\"cur\">$</span>")
 }
 
+/// The end of the header tip of a column whose values depend on the header's Pricing (see `Tbl::priced`).
+pub const PRICED_TIP: &str = "Depends on the header's Pricing: switching Mid / Model changes it.";
+
 pub fn tip_attr(label: &str) -> String {
     match tip(label) {
         Some(t) => format!(" data-tip=\"{}\" tabindex=\"0\"", esc(t)),
@@ -375,7 +385,20 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
     if t.rows.is_empty() {
         return "<p class=\"empty\">No rows.</p>".into();
     }
-    let th: String = t.cols.iter().enumerate().map(|(i, c)| format!("<th data-k=\"{}\"{}>{}</th>", i, t.tips.get(c).map(|x| format!(" data-tip=\"{}\" tabindex=\"0\"", esc(x))).unwrap_or_else(|| tip_attr(c)), esc(c))).collect();
+    let th: String = t
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let own = t.tips.get(c).map(|x| x.as_str()).or_else(|| tip(c));
+            let tip = match (own, t.priced.contains(c)) {
+                (Some(x), true) => Some(format!("{}{} {}", x.trim_end(), if x.trim_end().ends_with('.') { "" } else { "." }, PRICED_TIP)),
+                (None, true) => Some(PRICED_TIP.to_string()),
+                (x, false) => x.map(String::from),
+            };
+            format!("<th data-k=\"{}\"{}>{}</th>", i, tip.map(|x| format!(" data-tip=\"{}\" tabindex=\"0\"", esc(&x))).unwrap_or_default(), esc(c))
+        })
+        .collect();
     let mut body = String::new();
     let mut gid: Vec<String> = Vec::new();
     for (ri, r) in t.rows.iter().enumerate() {
@@ -799,6 +822,11 @@ impl<'a> Report<'a> {
             self.rp_views = vec![];
         }
         self.market.as_ref()
+    }
+
+    /// `cols` for `Tbl::priced`: none in the shareable report, which has no Pricing setting (it stays at mids).
+    pub fn priced_cols<'c>(&self, cols: &'c [&'c str]) -> &'c [&'c str] {
+        if self.share { &[] } else { cols }
     }
 
     /// How open option positions are valued in this report, for the notes that say so: at the header Pricing's

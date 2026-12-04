@@ -364,7 +364,7 @@ pub struct OptRow {
 }
 
 /// Units of one contract / 100 shares when that keeps the count small. Returns (units, odd lot, split).
-pub fn build_units(rows: &[OptRow], shares: f64, share_cost: f64, share_value: f64, snapshots: &Value) -> (Vec<Unit>, Option<Unit>, bool) {
+pub fn build_units(rows: &[OptRow], shares: f64, share_cost: f64, share_value: f64, snapshots: &Value, market: Option<&crate::reprice::Market>) -> (Vec<Unit>, Option<Unit>, bool) {
     let total: f64 = rows.iter().map(|r| r.qty.abs()).sum::<f64>() + (shares.abs() / 100.0).floor();
     let split = total <= MAX_UNITS as f64;
     let mut units = Vec::new();
@@ -392,7 +392,7 @@ pub fn build_units(rows: &[OptRow], shares: f64, share_cost: f64, share_value: f
                 cost: r.cost_basis / n as f64,
                 value: r.market_value / n as f64,
                 greeks,
-                iv: jv::f(snap, "impliedVolatility"),
+                iv: crate::reprice::pricing_iv(market, &r.symbol, snap),
             });
         }
     }

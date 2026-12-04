@@ -875,8 +875,11 @@ async function runEngine(mod, bundleJson, optsJson) {
   }
   return runEngineHere(mod, bundleJson, optsJson);
 }
+// one instance kept between runs, as in the worker (a new one after a failure)
+let hereInst = null, hereMod = null;
 async function runEngineHere(mod, bundleJson, optsJson) {
-  const { exports: x } = await WebAssembly.instantiate(mod, {});   // a fresh instance (and heap) per run
+  if (!hereInst || hereMod !== mod) { hereInst = (await WebAssembly.instantiate(mod, {})).exports; hereMod = mod; }
+  const x = hereInst;
   const enc = new TextEncoder();
   const put = (str) => {
     const b = enc.encode(str);
@@ -891,8 +894,10 @@ async function runEngineHere(mod, bundleJson, optsJson) {
     x.aa_run(bp, bl, op, ol, Date.now(), -new Date().getTimezoneOffset());
   } catch (e) {   // a panic in the engine aborts the call; it left its message behind
     const msg = read(x.aa_panic_ptr(), x.aa_panic_len());
+    hereInst = null;
     throw new Error('The analysis engine failed' + (msg ? `: ${msg}` : ` (${e.message})`));
   }
+  x.aa_free(bp, bl); x.aa_free(op, ol);
   const out = JSON.parse(read(x.aa_out_ptr(), x.aa_out_len()));
   if (out.error) throw new Error(out.error);
   return out;
@@ -1090,7 +1095,7 @@ async function liveTick() {
     if (sig === lastSig || refreshing) return;
     const mod = await loadEngine();
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null }));
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode }));
     await whenStill();
     if (refreshing || $('ordDlg').open || rpEdited() || lastBundle.activities !== b.activities) return;   // something else took over meanwhile
     lastBundle = b; lastSig = sig; lastOrders = orders; lastPositions = positions;
@@ -1139,7 +1144,7 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   step(`Rebuilding ${bundle.activities.length} activities into lots, strategies and charts…`);
   await new Promise((r) => setTimeout(r, 30));  // let the progress text paint
   const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode };
-  const out = await runEngine(mod, JSON.stringify(bundle), JSON.stringify(opts));
+  const out = await runEngine(mod, bundleJson(bundle), JSON.stringify(opts));
   lastBundle = bundle;
   return out;
 }
@@ -1267,7 +1272,7 @@ pricingSel.addEventListener('change', async (e) => {
   if (!lastBundle || refreshing) return;       // a refresh under way picks it up itself
   try {
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(await loadEngine(), JSON.stringify(lastBundle), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode }));
+    const out = await runEngine(await loadEngine(), bundleJson(lastBundle), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode }));
     if (pricing.mode === v) applyResult(out);
   } catch (err) { console.error(err); }
 });
