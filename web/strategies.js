@@ -348,6 +348,26 @@ export function initStrategies(loadScript, acct) {
     return st.mbars;
   }
 
+  // the stock's realized volatility over its last 20 trading days: daily closes, squared log returns averaged
+  // (no drift), annualized with 252 sessions; null with fewer than 20 returns. Kept for an hour per underlying.
+  async function loadRealizedVol(und) {
+    if (st.rvol?.und === und && Date.now() - st.rvol.at < 3600e3) return st.rvol.v;
+    const api = acct.api();
+    const start = new Date(Date.now() - 45 * 864e5).toISOString(), end = new Date(Date.now() - 16 * 6e4).toISOString();
+    let r;
+    try { r = await api.get(`${acct.data}/v2/stocks/bars`, { symbols: und, timeframe: '1Day', start, end, limit: 1000 }); }
+    catch (_) { r = await api.get(`${acct.data}/v2/stocks/bars`, { symbols: und, timeframe: '1Day', start, limit: 1000, feed: 'iex' }); }
+    const c = (r?.bars?.[und] || []).map((b) => +b.c).filter((v) => v > 0).slice(-21);
+    let v = null;
+    if (c.length === 21) {
+      let ss = 0;
+      for (let i = 1; i < c.length; i++) ss += Math.log(c[i] / c[i - 1]) ** 2;
+      v = Math.sqrt(ss / 20 * 252);
+    }
+    st.rvol = { und, at: Date.now(), v };
+    return v;
+  }
+
   // ------------------------------------------------------------------ chooser
   const nameOf = (s, side) => s.names[side === 'buy' ? 0 : 1];
   const an = (name) => `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name.toLowerCase()}`;
@@ -1335,7 +1355,7 @@ export function initStrategies(loadScript, acct) {
   // `closed`: the market is closed, so each contract is priced at its model value (its last trade in the
   // latest session, at the stock's price now) instead of the mid of a quote that can be very wide by now,
   // and the smile is the one those trades imply; the mid where a contract has no model value
-  function scanExp(exp, quotes, spot, closed) {
+  function scanExp(exp, quotes, spot, closed, rv) {
     const chain = st.chain[exp];
     // time to the expiration's close, to the minute (whole days are off by up to half a day: a lot for a short expiration)
     const T = Math.max((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5, 0.5) / 365;
@@ -1346,7 +1366,8 @@ export function initStrategies(loadScript, acct) {
     if (!all.length) return [];
     const atm = nearest(all, spot);
     const ivOf = (x) => (closed ? x?.miv || x?.iv : x?.iv);
-    const pxOf = (x) => (closed && x.model > 0 ? x.model : (x.bid + x.ask) / 2);
+    // the model value kept within the leg's bid/ask: no fill happens outside it, so Net stays between the naturals
+    const pxOf = (x) => (closed && x.model > 0 ? Math.min(Math.max(x.model, x.bid), x.ask) : (x.bid + x.ask) / 2);
     const iv = ivOf(q('C', atm)) || ivOf(q('P', atm));
     if (!iv) return [];
     const sig = iv * Math.sqrt(T);
@@ -1375,10 +1396,11 @@ export function initStrategies(loadScript, acct) {
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
           // priced at the mid (the model value when closed); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
           // width as a share of its mid, for the Natural, Spread and Max spread figures
-          let net = 0, nat = 0, exp0 = 0, wide = 0;
+          let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0;
           const legs = s0.legs.map((l, i) => {
             const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
             net += r * pxOf(x); nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
+            if (rv) expRv += r * bs(spot, ksets[i], T, rv, l.t, 0);
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
           });
@@ -1411,7 +1433,7 @@ export function initStrategies(loadScript, acct) {
             if (pnlAt(legs, m, -net * 100) > 0) pop += F[i + 1] - F[i];
           }
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
-            rr: capP / -a.maxL, rrCap: capped, pop, beMove, ev: (exp0 - net) * 100,
+            rr: capP / -a.maxL, rrCap: capped, pop, beMove, ev: (exp0 - net) * 100, evIv: (exp0 - net) * 100, evRv: rv ? (expRv - net) * 100 : null,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
       }
@@ -1439,7 +1461,17 @@ export function initStrategies(loadScript, acct) {
     try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
     if (closed) { try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ } }
     let modeled = 0, quoted = 0;
-    const keepTop = () => { if (rows.length > SCAN_POOL * 2) { rows.sort((a, b) => b.ev - a.ev); rows.length = SCAN_POOL; } };
+    let rv = null;
+    try { rv = await loadRealizedVol(und); } catch (_) { rv = null; }
+    // the pool: the best SCAN_POOL by expected P/L at implied volatility, and the best by it at realized volatility
+    const topOf = (rs) => {
+      const a = [...rs].sort((x, y) => y.evIv - x.evIv).slice(0, SCAN_POOL);
+      if (!rv) return a;
+      const keep = new Set(a);
+      for (const r of [...rs].sort((x, y) => y.evRv - x.evRv).slice(0, SCAN_POOL)) keep.add(r);
+      return [...keep];
+    };
+    const keepTop = () => { if (rows.length > SCAN_POOL * 3) rows = topOf(rows); };
     try {
       for (const exp of exps) {
         if (run !== sc.run || und !== st.und) return;
@@ -1449,14 +1481,16 @@ export function initStrategies(loadScript, acct) {
         if (run !== sc.run) return;
         modelExp(st.chain[exp], quotes, spot, mb);
         if (closed) for (const x of Object.values(quotes)) if (x.bid > 0 && x.ask > 0) { quoted++; if (x.model > 0) modeled++; }
-        rows.push(...scanExp(exp, quotes, spot, closed));
+        rows.push(...scanExp(exp, quotes, spot, closed, rv));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
       }
-      rows.sort((a, b) => b.ev - a.ev);
-      if (rows.length > SCAN_POOL) rows.length = SCAN_POOL;
-      rows.forEach((r, i) => { r.rank = i + 1; });   // the fixed rank: by expected P/L
+      rows = topOf(rows);
+      // the fixed ranks: by expected P/L at implied volatility, and at realized volatility
+      rows.sort((a, b) => b.evRv - a.evRv).forEach((r, i) => { r.rankRv = rv ? i + 1 : null; });
+      rows.sort((a, b) => b.evIv - a.evIv).forEach((r, i) => { r.rankIv = i + 1; r.rank = r.rankIv; });
       sc.rows = rows;
+      sc.rv = rv;
       const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
       sc.about = closed
         ? `${und} over ${exps.length} expirations, market closed: priced at the model value from each contract's last trade in the ${mb?.session ? `${new Date(mb.session + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })} ` : ''}session at ${und} $${spot.toFixed(2)} (${modeled.toLocaleString()} of ${quoted.toLocaleString()} quoted contracts; the mid for the rest), as of ${at}`
@@ -1491,6 +1525,9 @@ export function initStrategies(loadScript, acct) {
   function renderScan() {
     const tbl = $('scRows').closest('table');
     const lim = scanLimits();
+    // Combinations: priced at realized volatility swaps in that expected P/L and its rank
+    const combo = $('scCombo').value, byRv = combo === 'rv' && !!sc.rv;
+    for (const r of sc.rows) { r.rank = byRv ? r.rankRv : r.rankIv; r.ev = byRv ? r.evRv : r.evIv; }
     const k = sc.key, d = sc.dir;
     const val = (r) => (k === 'exp' ? r.exp : k === 'name' || k === 'strikes' || k === 'outlook' ? r[k] : k === 'maxL' ? r.maxL : k === 'conf' ? r.conf : r[k] ?? Infinity);
     const mine = mineMap();
@@ -1498,6 +1535,23 @@ export function initStrategies(loadScript, acct) {
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
     let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxBe == null || r.beMove <= lim.maxBe + 1e-9) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook));
+    // best on every count: within each expiration, drop a candidate another one matches or beats on reward/risk,
+    // breakeven move, max loss and spread, and beats on at least one
+    if (combo === 'best') {
+      const byExp = new Map();
+      for (const r of pool) { if (!byExp.has(r.exp)) byExp.set(r.exp, []); byExp.get(r.exp).push(r); }
+      const beats = (a, b) => a.rr >= b.rr - 1e-9 && a.beMove <= b.beMove + 1e-9 && a.maxL >= b.maxL - 1e-9 && a.spr <= b.spr + 1e-9
+        && (a.rr > b.rr + 1e-9 || a.beMove < b.beMove - 1e-9 || a.maxL > b.maxL + 1e-9 || a.spr < b.spr - 1e-9);
+      const best = new Set();
+      for (const rs of byExp.values()) {
+        // highest reward/risk first: only a candidate at least that high can beat one, and the ones kept so far
+        // are enough to check (anything a dropped one beats, the candidate that beat it also beats)
+        rs.sort((a, b) => b.rr - a.rr || a.beMove - b.beMove || b.maxL - a.maxL || a.spr - b.spr);
+        const front = [];
+        for (const r of rs) if (!front.some((f) => beats(f, r))) { front.push(r); best.add(r); }
+      }
+      pool = pool.filter((r) => best.has(r));
+    }
     // conflicts with your account: buying a contract you have a sell order on (or selling one you have a buy
     // order on) is a wash Alpaca refuses; trading against a contract you hold closes it instead of opening
     for (const r of pool) {
@@ -1531,7 +1585,7 @@ export function initStrategies(loadScript, acct) {
     if (sc.about) {
       $('scStatus').textContent = !sc.rows.length ? 'No defined-risk candidates with live quotes.'
         : !rows.length ? `Nothing of ${sc.rows.length.toLocaleString()} candidates matches these filters (${sc.about}).`
-        : `${!showOver ? `${rows.length < kept.length ? `Top ${rows.length} of ` : ''}${kept.length.toLocaleString()} with no wash between them, from ` : rows.length < pool.length ? `Top ${rows.length} of ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
+        : `${byRv ? `Expected P/L and # at ${st.und}'s 20-day realized volatility, ${(sc.rv * 100).toFixed(0)}%. ` : combo === 'rv' ? `No realized volatility for ${st.und}: expected P/L at implied volatility. ` : ''}${!showOver ? `${rows.length < kept.length ? `Top ${rows.length} of ` : ''}${kept.length.toLocaleString()} with no wash between them, from ` : rows.length < pool.length ? `Top ${rows.length} of ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
     }
     for (const th of tbl.querySelectorAll('th')) {
       if (th.dataset.k === k) th.setAttribute('aria-sort', d > 0 ? 'ascending' : 'descending'); else th.removeAttribute('aria-sort');
@@ -1576,7 +1630,7 @@ export function initStrategies(loadScript, acct) {
   $('scRun').addEventListener('click', runScan);
   // Max spread and Max natural: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   for (const id of ['scMaxSpr', 'scMaxNat']) $(id).addEventListener('input', (e) => { if (!e.inputType && $(id).value !== '' && Number($(id).value) <= 0) $(id).value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scCombo', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
