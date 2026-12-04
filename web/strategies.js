@@ -137,10 +137,10 @@ const inExt = (ms) => { const m = nyMin(ms); return m >= EXT_OPEN && m < EXT_CLO
 /** Low and high of each New York day's extended-hours session (4:00-20:00) over the last week, per symbol,
  *  from 5-minute bars: {symbol: {day: [low, high]}}. Free plans can't query the latest 15 minutes of SIP
  *  data, so SIP ends 16 minutes ago; if SIP is refused, the IEX feed up to now. */
-export async function sessionHiLo(api, data, symbols) {
+export async function sessionHiLo(api, data, symbols, since = null) {
   const out = {};
   if (!symbols.length) return out;
-  const start = new Date(Date.now() - 7 * 864e5).toISOString();
+  const start = new Date(since ?? Date.now() - 7 * 864e5).toISOString();
   const pull = async (feed, end) => {
     const got = {};
     const params = { symbols: symbols.join(','), timeframe: '5Min', start, end: end.toISOString(), limit: 10000, feed };
@@ -392,7 +392,15 @@ export function initStrategies(loadScript, acct) {
     return out;
   }
   // every listed, tradable standard contract (100 shares) for the underlying, by expiration
+  const contractsByUnd = new Map();     // und -> { day, byExp }: the listed contracts, kept for the day
   async function loadContracts(und) {
+    const kept = contractsByUnd.get(und);
+    if (kept?.day === todayISO()) return kept.byExp;
+    const byExp = await fetchContracts(und);
+    contractsByUnd.set(und, { day: todayISO(), byExp });
+    return byExp;
+  }
+  async function fetchContracts(und) {
     const api = acct.api();
     if (!api) throw new Error('no account keys in this tab: refresh the report first');
     const rows = await getAll(`${api.base}/v2/options/contracts`, { underlying_symbols: und, status: 'active',
@@ -497,8 +505,13 @@ export function initStrategies(loadScript, acct) {
   async function loadMinuteBars(und) {
     const c = st.mbars;
     if (c && c.und === und && Date.now() - c.at < 60e3) return c;
+    // the bars don't change while the market is closed once the session's last minutes are in (free plans see
+    // them 16 minutes late); otherwise only the minutes since the last download are asked for
+    const until = await closedUntil();
+    if (c && c.und === und && until && c.until === until) return c;
+    const more = c && c.und === und && c.bars.length;
     const api = acct.api();
-    const start = new Date(Date.now() - 6 * 864e5).toISOString();
+    const start = new Date(more ? c.at - 20 * 6e4 : Date.now() - 6 * 864e5).toISOString();
     const pull = async (feed, end) => {
       const out = [];
       let token;
@@ -514,9 +527,12 @@ export function initStrategies(loadScript, acct) {
     // free plans can't query the last 15 minutes of SIP data: end 16 minutes ago, else the IEX feed to now
     try { raw = await pull(undefined, new Date(Date.now() - 16 * 6e4).toISOString()); }
     catch (_) { raw = await pull('iex', new Date().toISOString()).catch(() => []); }
-    const bars = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && nyMin(t) >= 570 && nyMin(t) < 960).sort((a, b) => a[0] - b[0]);
+    const fresh = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && nyMin(t) >= 570 && nyMin(t) < 960);
+    const bars = [...new Map([...(more ? c.bars : []), ...fresh]).entries()].sort((a, b) => a[0] - b[0]);
     const session = bars.length ? nyDay(bars[bars.length - 1][0]) : null;
-    st.mbars = { und, at: Date.now(), session, bars: bars.filter(([t]) => nyDay(t) === session) };
+    const m = nyMin(Date.now());
+    const settled = until && !((m >= 960 && m < 980) || (m >= 780 && m < 800));
+    st.mbars = { und, at: Date.now(), session, until: settled ? until : null, bars: bars.filter(([t]) => nyDay(t) === session) };
     return st.mbars;
   }
 

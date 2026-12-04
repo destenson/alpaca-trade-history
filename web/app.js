@@ -531,8 +531,11 @@ async function addFairValueData(api, b, prev, barStart) {
   const stocks = tradedUnderlyings(b.activities);
   const raw = { ...(prev?.raw_bars || {}) };
   const rawTried = new Set(prev?.raw_bars ? prev.rawTried || [] : []);
+  // daily bars downloaded 30 minutes or more after the close don't change until the next session: only new
+  // symbols and contracts are downloaded until the market opens again
+  const settled = prev?.fv_until && b.clock && !b.clock.is_open && b.clock.next_open === prev.fv_until && Date.now() < Date.parse(prev.fv_until);
   const fresh = stocks.filter((s) => !rawTried.has(s));
-  const inc = stocks.filter((s) => rawTried.has(s) && raw[s]?.length);
+  const inc = settled ? [] : stocks.filter((s) => rawTried.has(s) && raw[s]?.length);
   if (fresh.length || inc.length) step(`Downloading unadjusted daily prices (${stocks.length} symbols)…`);
   if (fresh.length) Object.assign(raw, await api.dailyBars(fresh, barStart, 'raw'));
   if (inc.length) Object.assign(raw, mergeBars(raw, await dailyBarsSince(api, inc, (s) => raw[s].at(-1)?.t, barStart, 'raw')).bars);
@@ -548,6 +551,7 @@ async function addFairValueData(api, b, prev, barStart) {
   for (const [sym, d] of Object.entries(first)) {
     if (done.has(sym) && !held.has(sym)) continue;
     const last = opt[sym]?.at(-1)?.t;
+    if (settled && opt[sym]) continue;
     starts[sym] = last ? back5(last) : `${d}T00:00:00Z`;
   }
   const n = Object.keys(starts).length;
@@ -564,7 +568,8 @@ async function addFairValueData(api, b, prev, barStart) {
   }
   b.raw_bars = raw;
   b.option_bars = opt;
-  return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done] };
+  return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done],
+    fv_until: settled ? prev.fv_until : closingQuotesFrom(b.clock, Date.now(), 30) };
 }
 
 // The data for each option leg's model price (Black-Scholes at the stock's latest price with the IV of the
@@ -601,7 +606,8 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
   if (!open) step('Market closed: loading the options\' last trades and the stock prices at those times…');
   let bars = same ? p.bars : {}, complete = same ? p.complete : false, barsAt = same ? p.barsAt : 0;
   if (needBars) {
-    const start = iso(new Date(now - (open ? 1 : 6) * 864e5));
+    // after the first download, only the minutes since the last one (less the 16 minutes free plans can't see yet)
+    const start = iso(new Date(same && barsAt ? barsAt - 20 * 6e4 : now - (open ? 1 : 6) * 864e5));
     const pullBars = async (feed, end) => {
       const out = {};
       const params = { symbols: unds.join(','), timeframe: '1Min', start, end: iso(end), limit: 10000, feed };
@@ -616,9 +622,12 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
     let raw = {}, end = new Date(now - 16 * 6e4);
     try { raw = await pullBars(undefined, end); }
     catch (_) { end = new Date(); try { raw = await pullBars('iex', end); } catch (_) { raw = {}; } }
+    const had = bars;
     bars = {};
     complete = !open;
-    for (const [sym, rows] of Object.entries(raw)) {
+    for (const sym of new Set([...Object.keys(had), ...Object.keys(raw)])) {
+      const byT = new Map([...(had[sym] || []), ...(raw[sym] || [])].map((b) => [Date.parse(b.t), b]));
+      const rows = [...byT.values()];
       const reg = rows.map((b) => [Date.parse(b.t), +b.c]).filter(([t, c]) => Number.isFinite(t) && c > 0 && nyMinOf(t) >= 570 && nyMinOf(t) < 960).sort((a, b) => a[0] - b[0]);
       if (!reg.length) continue;
       const session = nyDayOf(reg[reg.length - 1][0]);
@@ -659,10 +668,10 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
 // The next open that option quotes downloaded now stay unchanged until: set while the market is closed, except
 // in the 15 minutes after a close (the indicative feed runs 15 minutes late, and some index ETFs' options trade
 // to 16:15). null while the market is open or the clock is unknown.
-function closingQuotesFrom(clock, now = Date.now()) {
+function closingQuotesFrom(clock, now = Date.now(), settle = 15) {
   if (!clock || clock.is_open || !clock.next_open) return null;
   const m = nyMinOf(now);
-  if ((m >= 16 * 60 && m < 16 * 60 + 15) || (m >= 13 * 60 && m < 13 * 60 + 15)) return null;   // regular and early closes
+  if ((m >= 16 * 60 && m < 16 * 60 + settle) || (m >= 13 * 60 && m < 13 * 60 + settle)) return null;   // regular and early closes
   return clock.next_open;
 }
 // The saved option quotes are the closing quotes of the session the market is still closed after.
@@ -695,16 +704,31 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   // stock order symbols with no price history (never traded), for the Orders tab's Price now
   const orderStocks = orders.filter((o) => o.symbol && !OCC.test(o.symbol) && !(o.legs || []).some((l) => OCC.test(l.symbol || '')) && !bars[o.symbol]).map((o) => o.symbol);
   const missing = [...new Set([...unds.filter((s) => !bars[s]), ...orderUnds, ...orderStocks])];
-  const prices = missing.length ? await api.latestPrices(missing) : {};
+  // From Friday 20:00 to Sunday 20:00 New York time no stock trades: prices downloaded once that quiet spell has
+  // begun (5 minutes in) are kept until it ends, and only symbols not seen yet are downloaded
+  const now = Date.now();
+  const quiet = !stockSessionLive(new Date(now)) && prev?.stocks_quiet_at && now - prev.stocks_quiet_at < 2 * 864e5 ? prev : null;
+  const havePx = quiet?.prices || {};
+  const needPx = missing.filter((s) => !(s in havePx));
+  const prices = { ...Object.fromEntries(missing.filter((s) => s in havePx).map((s) => [s, havePx[s]])),
+    ...(needPx.length ? await api.latestPrices(needPx) : {}) };
   let stock_snapshots = {};
+  const haveSnap = quiet?.stock_snapshots || {};
+  const needSnap = rpUnds.filter((u) => !haveSnap.default?.[u]);
   if (rpUnds.length) {
+    const pick = (book) => Object.fromEntries(rpUnds.filter((u) => book?.[u]).map((u) => [u, book[u]]));
+    stock_snapshots = { default: pick(haveSnap.default) };
+    if (haveSnap.overnight) stock_snapshots.overnight = pick(haveSnap.overnight);
+  }
+  if (needSnap.length) {
     step('Checking after-hours and overnight prices for option underlyings…');
-    stock_snapshots = { default: await api.stockSnapshots(rpUnds) };
-    const night = await api.stockSnapshots(rpUnds, 'overnight');
-    if (Object.keys(night).length) stock_snapshots.overnight = night;
+    Object.assign(stock_snapshots.default, await api.stockSnapshots(needSnap));
+    const night = await api.stockSnapshots(needSnap, 'overnight');
+    if (Object.keys(night).length) stock_snapshots.overnight = { ...(stock_snapshots.overnight || {}), ...night };
   }
   const last_trades = await lastTradeData(api, clock, openOpts, prev, option_snapshots);
-  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades, option_quotes_final: final || closingQuotesFrom(clock) };
+  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades, option_quotes_final: final || closingQuotesFrom(clock),
+    stocks_quiet_at: quiet ? quiet.stocks_quiet_at : !stockSessionLive(new Date(now - 5 * 6e4)) && !stockSessionLive(new Date(now)) ? now : null };
   await addDayRanges(api, out, prev, rpUnds);
   return out;
 }
@@ -719,7 +743,22 @@ async function addDayRanges(api, b, prev, unds) {
   const settled = p && nyDayOf(p.at) === nyDayOf(now) && (nyMinOf(p.at) >= 20 * 60 + 16 || (nyMinOf(p.at) < 4 * 60 && nyMinOf(now) < 4 * 60));
   let hl = p;
   if (unds.length && !(p && p.key === key && (settled || now - p.at < 60e3))) {
-    try { hl = { key, at: now, data: await sessionHiLo(api, DATA, unds) }; } catch (_) { hl = p; }
+    try {
+      // after the first download, only the bars since the last one (less the 16 minutes free plans can't see yet),
+      // widening each day's saved range
+      const more = p?.key === key && p.data;
+      const got = await sessionHiLo(api, DATA, unds, more ? p.at - 20 * 6e4 : null);
+      const data = more ? structuredClone(p.data) : got;
+      if (more) {
+        for (const [sym, days] of Object.entries(got)) {
+          const d = (data[sym] ||= {});
+          for (const [day, [lo, hi]] of Object.entries(days)) d[day] = d[day] ? [Math.min(d[day][0], lo), Math.max(d[day][1], hi)] : [lo, hi];
+        }
+        const cut = nyDayOf(now - 8 * 864e5);
+        for (const d of Object.values(data)) for (const day of Object.keys(d)) if (day < cut) delete d[day];
+      }
+      hl = { key, at: now, data };
+    } catch (_) { hl = p; }
   }
   b.session_hilo = hl || null;
   b.day_range = {};
@@ -864,7 +903,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
 
 // Multi-leg orders' leg order id -> the order's id, so the engine can tie a multi-leg order's leg fills (each
 // carries its leg's own order id) to the one order that placed them. Kept with the saved history: the first
-// download takes the latest 500 closed orders, later ones only those submitted since a day before the last
+// download takes the latest 500 closed orders, later ones only those submitted since shortly before the last
 // download, plus the open orders (one placed earlier that fills later was open at an earlier download).
 // Best effort: when Alpaca can't be reached, the map stays as it was and fills are grouped as before.
 async function legParents(api, cache, openOrders) {
@@ -877,7 +916,7 @@ async function legParents(api, cache, openOrders) {
   let at = prev?.mleg_parents_at || 0;
   try {
     const now = Date.now();
-    add(await api.closedOrders(prev ? new Date(prev.mleg_parents_at - 864e5).toISOString() : undefined));
+    add(await api.closedOrders(prev ? new Date(prev.mleg_parents_at - 5 * 6e4).toISOString() : undefined));
     at = now;
   } catch (_) { /* keep what we had */ }
   return at ? { mleg_parents: map, mleg_parents_at: at } : { mleg_parents: map };
@@ -1126,6 +1165,7 @@ function bundleJson(b) {
     for (const k of LIVE_KEYS) delete rest[k];
     delete rest.session_hilo;     // only the app uses it (for day_range)
     delete rest.option_quotes_final;
+    delete rest.stocks_quiet_at;
     histJson = { acts: b.activities, bars: b.bars, text: JSON.stringify(rest) };
   }
   const live = JSON.stringify(Object.fromEntries(LIVE_KEYS.map((k) => [k, b[k] ?? null])));
@@ -2417,7 +2457,7 @@ $('ordGo').addEventListener('click', async () => {
 // ------------------------------------------------------------------- recently cancelled orders: Re-place
 const legSig = (o) => (o.legs?.length ? o.legs : [o]).map((l) => `${l.symbol}:${l.side}:${l.ratio_qty || 1}`).sort().join(',') + '×' + o.qty;
 // Closed orders cancelled since `since`. Alpaca's "after" filters on when an order was submitted, so the first call
-// of a page takes the latest 500 closed orders; later calls take only those submitted since a day before the last
+// of a page takes the latest 500 closed orders; later calls take only those submitted since shortly before the last
 // call, plus the orders open at the last call that aren't open now, one by one (an order placed earlier and
 // cancelled since was open then), and keep what the earlier calls found. Kept in this page only, never saved.
 let cancelSeen = null;   // { at, open: [ids open at the last call], found: Map id -> cancelled order }
@@ -2427,7 +2467,7 @@ async function cancelledSince(api, open, since) {
   let list;
   if (!prev || gone.length > 20) list = (await api.closedOrders()) || [];
   else {
-    list = (await api.closedOrders(new Date(prev.at - 864e5).toISOString())) || [];
+    list = (await api.closedOrders(new Date(prev.at - 5 * 6e4).toISOString())) || [];
     for (const id of gone) { try { list.push(await api.getOrder(id)); } catch (_) { /* best effort */ } }
   }
   const found = new Map(prev && !(gone.length > 20) ? prev.found : []);
