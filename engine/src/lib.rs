@@ -65,6 +65,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         last_trades: obj_or_empty("last_trades"),
         day_range: obj_or_empty("day_range"),
         value_at: Default::default(),
+        filled_orders: arr("filled_orders"),
     }
 }
 

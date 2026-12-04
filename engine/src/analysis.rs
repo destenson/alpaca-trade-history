@@ -37,6 +37,9 @@ pub struct Bundle {
     /// option contract -> the price its open position is valued at instead of the quote mid (the Pricing setting's
     /// model values, kept within the bid/ask; filled in by ``build_reports``, empty = value at mids)
     pub value_at: HashMap<String, f64>,
+    /// recently filled and other closed orders (nested), not saved with the history: they tie a multi-leg order's
+    /// leg fills (each leg has its own order id) to the one order that placed them
+    pub filled_orders: Vec<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +272,25 @@ impl Analysis {
 pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {
     let mut events = normalize(&bundle.activities);
     allocate_fees(&mut events, &daily_fee_fallback(&bundle));
+    // a multi-leg order's legs are one strategy even when their fills aren't stamped at the same instant
+    let mut parent: HashMap<String, String> = HashMap::new();
+    for o in bundle.orders.iter().chain(&bundle.filled_orders) {
+        if jv::s(o, "order_class") != "mleg" {
+            continue;
+        }
+        let id = jv::s(o, "id");
+        for l in jv::arr(o.get("legs")) {
+            let lid = jv::s(l, "id");
+            if !id.is_empty() && !lid.is_empty() {
+                parent.insert(lid, id.clone());
+            }
+        }
+    }
+    for e in events.iter_mut().filter(|e| e.kind == Kind::Trade) {
+        if let Some(p) = e.order_id.as_ref().and_then(|o| parent.get(o)) {
+            e.order_id = Some(p.clone());
+        }
+    }
     let ledger = build_ledger(events, combo_window_s);
     let mut trades = ledger.closed_df();
     let eq_start = equity_start(&bundle, &ledger);

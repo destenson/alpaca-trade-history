@@ -147,6 +147,8 @@ async function loadCache(creds) {
   }
 }
 async function saveCache(creds, data) {
+  const { filled_orders: _, ...keep } = data;   // fetched fresh on every download, never stored
+  data = keep;
   try {
     const key = await cacheKey(true);
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -714,7 +716,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
       throw e;
     }
     if (posKey(positions) === posKey(cache.positions || [])) {
-      const b = { ...cache, positions, orders };
+      const b = { ...cache, positions, orders, filled_orders: await filledOrders(api) };
       // order legs or benchmarks not seen before: fetch just those
       const newOpts = [...orderOptionSymbols(orders)].filter((s) => !b.option_snapshots[s]);
       b.option_snapshots = { ...(b.option_snapshots || {}) };
@@ -812,11 +814,17 @@ async function fetchBundle(creds, benchmarks, force = false) {
   step('Downloading open orders…');
   const orders = pre ? pre.orders : await api.openOrders();
   const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(activities), bars, cache);
-  const bundle = { account, activities, portfolio_history, positions, bars, orders, ...snaps };
+  const bundle = { account, activities, portfolio_history, positions, bars, orders, filled_orders: await filledOrders(api), ...snaps };
   await addIntraday(api, bundle);
   const fv = await addFairValueData(api, bundle, cache, barStart);
   await saveCache(creds, { ...bundle, ...fv, barStart, barsFullAt, barsTried, savedAt: now });
   return { bundle, meta: { mode: cache ? 'update' : 'full', calls: api.calls, newActs: newActs.length } };
+}
+
+// The latest filled (and other closed) orders: the engine ties a multi-leg order's leg fills, which each carry
+// their leg's own order id, to the one order that placed them. Best effort: without them fills are grouped as before.
+async function filledOrders(api) {
+  try { return (await api.closedOrders()) || []; } catch (_) { return []; }
 }
 
 // ------------------------------------------------------------------------------ engine
