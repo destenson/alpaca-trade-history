@@ -801,20 +801,30 @@ impl<'a> Report<'a> {
         self.market.as_ref()
     }
 
-    /// Model prices: each option contract with a last trade in the latest session (``rp::model_value``), and
-    /// each option underlying at its latest price.
-    pub fn model_prices(&mut self) -> std::collections::HashMap<String, f64> {
+    /// How open option positions are valued in this report, for the notes that say so: at the header Pricing's
+    /// model values (``position_values``, which the analysis was run with) or at quote mids.
+    pub fn valued_at(&self) -> &'static str {
+        if self.a.bundle.value_at.is_empty() { "at the quote mid" } else { "at the model value (the header's Pricing), kept within the bid/ask" }
+    }
+    pub fn valued_at_short(&self) -> &'static str {
+        if self.a.bundle.value_at.is_empty() { "at quote mids" } else { "at model values" }
+    }
+
+    /// What each open option position is valued at under the Pricing setting, when that is the model: its model
+    /// value (``rp::model_value``) kept within its bid/ask, like the entry prices. Empty when pricing at the mid.
+    pub fn position_values(&mut self) -> std::collections::HashMap<String, f64> {
         let mut out = std::collections::HashMap::new();
-        let Some(m) = self.market().cloned() else { return out };
-        for sym in m.trade_iv.keys() {
-            if let Some(v) = rp::model_value(&m, sym) {
-                out.insert(sym.clone(), v);
-            }
-        }
-        for (u, x) in &m.underlyings {
-            if let Some(s) = x.spot.filter(|s| *s > 0.0) {
-                out.insert(u.clone(), s);
-            }
+        let Some(m) = self.market().filter(|m| m.use_model()).cloned() else { return out };
+        let snaps = &self.a.bundle.option_snapshots;
+        for p in self.a.open_positions.iter().filter(|p| p.is_option) {
+            let Some(v) = rp::model_value(&m, &p.symbol) else { continue };
+            let q = snaps.get(&p.symbol).and_then(|s| s.get("latestQuote"));
+            let (bid, ask) = (q.and_then(|q| crate::jv::fpos(q, "bp")), q.and_then(|q| crate::jv::fpos(q, "ap")));
+            let v = match (bid, ask) {
+                (Some(b), Some(a)) if a >= b => v.clamp(b, a),
+                _ => v,
+            };
+            out.insert(p.symbol.clone(), v);
         }
         out
     }

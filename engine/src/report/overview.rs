@@ -55,7 +55,7 @@ impl<'a> Report<'a> {
             if !self.share {
                 // what the open positions are up or down now, beside the total it is part of
                 let n = a.open_positions.iter().filter(|p| p.qty != 0.0).count();
-                tiles.insert(2, ("Unrealized P&L".into(), money(a.unrealized(), true, 0), format!("{} open position{} at quote mids", n, if n == 1 { "" } else { "s" })));
+                tiles.insert(2, ("Unrealized P&L".into(), money(a.unrealized(), true, 0), format!("{} open position{} {}", n, if n == 1 { "" } else { "s" }, self.valued_at_short())));
                 // what today's purchases and open orders require at the close under Reg T, as on the Reg T tab
                 tiles.extend(self.regt_tiles().into_iter().take(2));
             }

@@ -246,3 +246,23 @@ fn strategies_follow_orders_not_timing() {
     assert_eq!(l.combos[2].legs.len(), 1);
     assert_eq!(l.combos[3].legs.len(), 2);
 }
+
+/// An open option position is valued at the price the Pricing setting picks (`value_at`), else at the quote mid.
+#[test]
+fn open_option_valued_at_pricing_price() {
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2026-11-02", "net_amount": "10000"}),
+        fill("2026-11-20T15:00:00Z", "XYZ261218P00095000", "buy", 1.0, 2.00, Some("a")),
+    ];
+    let b = json!({"activities": acts,
+                   "positions": [{"symbol": "XYZ261218P00095000", "asset_class": "us_option", "qty": "1", "avg_entry_price": "2.00",
+                                  "current_price": "1.00", "market_value": "100", "cost_basis": "200"}],
+                   "option_snapshots": {"XYZ261218P00095000": {"latestQuote": {"bp": 1.0, "ap": 3.0}}}});
+    let a = alpaca_engine::analysis::run(alpaca_engine::bundle_from_json(&b), &[], 120.0, None, 0.0);
+    assert!(approx(a.unrealized(), 0.0), "{}", a.unrealized());
+    let mut bundle = alpaca_engine::bundle_from_json(&b);
+    bundle.value_at.insert("XYZ261218P00095000".into(), 1.5);
+    let a = alpaca_engine::analysis::run(bundle, &[], 120.0, None, 0.0);
+    assert!(approx(a.unrealized(), -50.0), "{}", a.unrealized());
+    assert!(approx(a.combos.iter().find(|r| r.is_open).unwrap().unrealized_pnl, -50.0));
+}

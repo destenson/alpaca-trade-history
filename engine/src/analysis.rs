@@ -34,6 +34,9 @@ pub struct Bundle {
     pub last_trades: Value,
     /// underlying -> [low, high] over the last day (latest extended-hours session, plus the current one while it trades)
     pub day_range: Value,
+    /// option contract -> the price its open position is valued at instead of the quote mid (the Pricing setting's
+    /// model values, kept within the bid/ask; filled in by ``build_reports``, empty = value at mids)
+    pub value_at: HashMap<String, f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -393,6 +396,8 @@ fn open_positions(b: &Bundle, ledger: &Ledger, marks: &HashMap<String, f64>) -> 
                 let (bp, ap) = (jv::f(q, "bp").filter(|x| *x > 0.0)?, jv::f(q, "ap").filter(|x| *x > 0.0)?);
                 (ap >= bp).then_some((bp + ap) / 2.0)
             });
+            // or at its model value, when the Pricing setting says so
+            let mid = c.as_ref().and_then(|_| b.value_at.get(&sym).copied()).or(mid);
             let px = mid.or_else(|| jv::f(p, "current_price")).unwrap_or(NAN);
             let mv = match mid {
                 Some(m) => qty * m * mult,

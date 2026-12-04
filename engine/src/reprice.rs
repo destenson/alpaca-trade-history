@@ -334,7 +334,7 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
     let qt = ts(&jv::s(q, "t")).unwrap_or(market.asof);
     let mut iv = None;
     let mut src = "";
-    if let Some((v, s)) = market.trade_iv.get(symbol).filter(|_| !market.is_open) {
+    if let Some((v, s)) = market.trade_iv.get(symbol).filter(|_| market.use_model()) {
         iv = Some(*v);
         src = s;
     }

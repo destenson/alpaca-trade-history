@@ -684,23 +684,31 @@ export function initStrategies(loadScript, acct) {
     const groups = st.showPos && st.und ? positionGroups(st.und) : [];
     $('sPos').hidden = !groups.length;
     $('sPosList').replaceChildren(...groups.map((x) => {
-      // closing it now: sell what's long at the bid, buy back what's short at the ask (natural), or the mid
+      // closing it now: sell what's long at the bid, buy back what's short at the ask (natural), or at the entry
+      // price (entryPx: the mid or the model value, as the header's Pricing says), which also values it
       const opt = x.legs.filter((l) => l.t !== 'S');
-      let mid = 0, nat = 0;
+      let mid = 0, nat = 0, ent = 0, legsVal = 0, nModel = 0;
       for (const l of opt) {
         const q = st.quotes[l.symbol];
-        if (!q || q.bid == null || q.ask == null || mid === null) { mid = nat = null; continue; }
-        mid -= l.r * (q.bid + q.ask) / 2; nat -= l.r * (l.r > 0 ? q.bid : q.ask);
+        if (!q || q.bid == null || q.ask == null || mid === null) { mid = nat = ent = legsVal = null; continue; }
+        const e = entryPx(q, st.closed);
+        if (useModel(st.closed) && modelPx(q)) nModel++;
+        mid -= l.r * (q.bid + q.ask) / 2; nat -= l.r * (l.r > 0 ? q.bid : q.ask); ent -= l.r * e;
+        legsVal += l.n * e * 100;
       }
-      x.close = { mid, nat };
+      x.close = { mid, nat, ent, value: legsVal };
+      const entName = !nModel ? 'mid' : nModel === opt.length ? 'model' : 'model/mid';
       const m = matchStrategy(x.legs);
       const name = m ? (m.pick.id === 'custom' ? 'Custom' : nameOf(m.pick, m.side)) : 'Custom';
-      const upl = Number.isFinite(x.upl) ? x.upl : null;
+      // valued at the entry prices once every leg is quoted (Alpaca's marks until then)
+      const optBroker = opt.reduce((a, l) => a + l.value, 0);
+      const value = legsVal === null || !opt.length ? x.value : x.value - optBroker + legsVal;
+      const upl = Number.isFinite(x.upl) ? x.upl + (value - x.value) : null;
       const li = el('li', {}, el('div', { class: 'soline' },
         el('b', { text: `${name} · ${legTxtP(x.legs)} · ${expLabel(x.exp)} · ×${x.qty}` }, ...[dteBadge(x.exp)].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
-        el('span', { class: 'muted' }, `cost ${usd(x.basis, 0)} · value ${usd(x.value, 0)} · `,
+        el('span', { class: 'muted' }, `cost ${usd(x.basis, 0)} · value ${usd(value, 0)} · `,
           el('span', { class: upl === null ? '' : upl >= 0 ? 'gain' : 'loss', text: `P/L ${upl === null ? '–' : (upl >= 0 ? '+' : '') + usd(upl, 0)}` }),
-          ` · close now: mid ${dcTxt(mid)}, natural ${dcTxt(nat)}${x.stock ? ' (options only)' : ''}`)));
+          ` · close now: ${entName} ${dcTxt(ent)}, natural ${dcTxt(nat)}${x.stock ? ' (options only)' : ''}`)));
       const can = opt.length >= 1 && opt.length <= 4;
       const b = (text, title, fn) => { const e = el('button', { type: 'button', text, title }); e.disabled = !can; e.addEventListener('click', fn); return e; };
       li.append(b('Load', 'Show this position in the builder, at its cost', () => loadPosition(x, 'pos')),
@@ -720,10 +728,12 @@ export function initStrategies(loadScript, acct) {
     const opt = x.legs.filter((l) => l.t !== 'S');
     const single = opt.length === 1;
     const per = (v) => (v === null ? null : v / (single ? Math.abs(opt[0].r) : 1));
-    const mid = per(x.close?.mid ?? null), nat = per(x.close?.nat ?? null);
-    const basis = opt.reduce((a, l) => a + l.basis, 0), value = opt.reduce((a, l) => a + l.value, 0);
+    const mid = per(x.close?.mid ?? null), nat = per(x.close?.nat ?? null), ent = per(x.close?.ent ?? null);
+    const basis = opt.reduce((a, l) => a + l.basis, 0);
+    // valued at the entry prices (the header's Pricing) when every leg is quoted, else at Alpaca's marks
+    const value = x.close?.value ?? opt.reduce((a, l) => a + l.value, 0);
     const extra = {};
-    if (mid !== null) { extra.mid = single ? Math.abs(mid) : mid; extra.natural = single ? Math.abs(nat) : nat; extra.prefill = Math.round((single ? Math.abs(mid) : mid) * 100) / 100; }
+    if (mid !== null) { extra.mid = single ? Math.abs(mid) : mid; extra.natural = single ? Math.abs(nat) : nat; extra.prefill = Math.round((single ? Math.abs(ent) : ent) * 100) / 100; }
     acct.close(opt.map((l) => ({ symbol: l.symbol, qty: l.n })), basis, value,
       `${x.und} close · ${legTxtP(opt)} · ${expLabel(x.exp)}${x.stock ? ' (the shares stay)' : ''}`, extra);
   }
@@ -1878,6 +1888,7 @@ export function initStrategies(loadScript, acct) {
      *  limit that was only following the entry price follows the new one. */
     repriced() {
       repriceScan();
+      if (st.showPos) renderPositions(false);
       if (!st.chain) return;
       const n = nets();
       if (st.limitAuto !== null && st.limitAuto !== undefined && st.limit === st.limitAuto && n.entry !== null) st.limit = st.limitAuto = n.entry;

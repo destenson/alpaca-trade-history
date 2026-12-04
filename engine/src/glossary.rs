@@ -3,7 +3,7 @@
 pub fn tip(label: &str) -> Option<&'static str> {
     let l = crate::util::unescape(label);
     Some(match l.as_str() {
-        "Equity" => "Account value at each day's close, rebuilt from your activity: cash plus shares at the close and option contracts at their closing trade, or at a Black-Scholes estimate from their last trade on days they didn't trade. The latest day uses live prices (option quote mids).",
+        "Equity" => "Account value at each day's close, rebuilt from your activity: cash plus shares at the close and option contracts at their closing trade, or at a Black-Scholes estimate from their last trade on days they didn't trade. The latest day uses live prices (options at the quote mid or the model value, as the header's Pricing says).",
         "Total P&L" => "Equity minus net deposits: everything the account has gained or lost, realized or not.",
         "P&L" => "Profit or loss in dollars, fees included.",
         "Realized P&L" => "Profit or loss locked in by closing positions (fees included). Open positions don't count.",
@@ -41,9 +41,8 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Broker avg" => "Alpaca's average entry price (excludes fees) for comparison.",
         "Cost basis" => "What the open position cost, fees included. Red = paid; blue = credit received (shorts).",
         "P&L at natural" => "What closing now at the natural price would make (or lose) against the cost basis, before fees: longs sell at the bid, shorts buy back at the ask. – without a two-sided quote, and for closed positions.",
-        "P&L at model" => "What closing now at each contract's model price would make (or lose) against the cost basis, before fees: Black-Scholes at the stock's latest price with the volatility the contract's last trade in the latest session implies (at the stock's price in that minute), or the volatility of the strikes around it that traded then. – when a contract has neither, and for closed positions.",
         "P&L if filled" => "What closing at the open closing order's limit would make (or lose) against the cost basis, before fees. – when no open order closes exactly these legs.",
-        "Unrealized" => "Current value minus cost basis. Options are valued at the quote mid (Alpaca's own marks can sit at the closing side of wide quotes), and a strategy's value is kept within what its payoff allows.",
+        "Unrealized" => "Current value minus cost basis. Options are valued as the header's Pricing says: at the quote mid, or at the model value kept within the bid/ask (Alpaca's own marks can sit at the closing side of wide quotes), and a strategy's value is kept within what its payoff allows.",
         "%" => "Unrealized P&L as a percentage of the cost basis.",
         "Price" => "Last price from Alpaca.",
         "Value" => "Current market value. Red for short positions (what it would cost to buy them back).",

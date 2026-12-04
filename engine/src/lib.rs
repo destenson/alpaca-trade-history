@@ -60,6 +60,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         clock: opt("clock"),
         last_trades: obj_or_empty("last_trades"),
         day_range: obj_or_empty("day_range"),
+        value_at: Default::default(),
     }
 }
 
@@ -83,13 +84,28 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let local = now.naive_utc() + Duration::minutes(tz_offset_min);
     let generated = local.format("%Y-%m-%d %H:%M").to_string();
     let pricing = reprice::Pricing::parse(&jv::opt_s(&opts, "pricing").unwrap_or_default());
-    let mut rep = report::Report::new(&a, now, generated.clone());
+    // the full report values open option positions as the Pricing setting says: at their model values when it
+    // picks the model (the analysis is run again with them), else at quote mids; the shareable one stays at mids
+    let value_at = {
+        let mut rep = report::Report::new(&a, now, generated.clone());
+        rep.pricing = pricing;
+        rep.position_values()
+    };
+    let am = if value_at.is_empty() {
+        None
+    } else {
+        let mut b = a.bundle.clone();
+        b.value_at = value_at;
+        Some(analysis::run(b, &benchmarks, window, start, 0.0))
+    };
+    let af = am.as_ref().unwrap_or(&a);
+    let mut rep = report::Report::new(af, now, generated.clone());
     rep.pricing = pricing;
     let full = rep.to_html();
     let sh = share::make_shareable(&a, notional);
     let shared = report::Report::new(&sh, now, generated).to_html();
-    let summary = a.stats.as_ref().map(|s| {
-        json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(a.unrealized()),
+    let summary = af.stats.as_ref().map(|s| {
+        json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(af.unrealized()),
                "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
     });
     // what today's purchases and open orders require at today's close, for the order popup's Reg T warning
