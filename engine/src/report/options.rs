@@ -247,7 +247,10 @@ impl<'a> Report<'a> {
                     Some((id, refs, _)) => Cell::OrderF(r.pnl, id.clone(), refs.clone()),
                     None => Cell::F(r.pnl),
                 },
-                if natural.is_nan() { Cell::N } else { Cell::F(natural) },
+                {
+                    let legs: Vec<(String, f64)> = held_by.get(&r.combo_id).map(|h| h.iter().map(|(s, q)| (s.clone(), *q)).collect()).unwrap_or_default();
+                    natural_cell(self.a, &r.underlying, &legs, natural, &self.now)
+                },
                 // realized so far + closing the rest at the open closing order's limit
                 match closers.get(&r.combo_id) {
                     Some((id, refs, Some(f))) => {
@@ -936,7 +939,7 @@ impl<'a> Report<'a> {
                         }
                         None => Cell::F(grp.value - gb),
                     },
-                    Cell::F(natural_units(a, und, &grp.units) - gb),
+                    natural_cell(a, und, &grp.units.iter().map(|u| (u.symbol.clone(), u.qty)).collect::<Vec<_>>(), natural_units(a, und, &grp.units) - gb, &self.now),
                     // the open order that closes exactly these legs, if it fills at its limit
                     match legs_of(&grp.units).filter(|_| !self.share) {
                         Some(l) => match closer(&l, gb, f64::NAN, &orders, "0") {
@@ -1109,7 +1112,7 @@ impl<'a> Report<'a> {
                     Cell::F(gb),
                     Cell::F(grp.value),
                     unreal_cell,
-                    Cell::F(natural_units(a, und, &grp.units) - gb),
+                    natural_cell(a, und, &grp.units.iter().map(|u| (u.symbol.clone(), u.qty)).collect::<Vec<_>>(), natural_units(a, und, &grp.units) - gb, &self.now),
                     close_cell,
                     Cell::F(grp.max_gain),
                     Cell::F(grp.max_loss),
@@ -1340,7 +1343,7 @@ impl<'a> Report<'a> {
                 Cell::s(r.outcome),
                 Cell::F(util::secs(&r.open_time, &self.now) / 86400.0),
                 if id.is_empty() { Cell::F(pnl) } else { Cell::OrderF(pnl, id.clone(), refs.clone()) },
-                if natural.is_nan() { Cell::N } else { Cell::F(natural) },
+                natural_cell(a, &r.underlying, &qty, natural, &self.now),
                 match fill {
                     Some((f, _)) => {
                         let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
@@ -1414,18 +1417,56 @@ fn gcd(a: u64, b: u64) -> u64 {
 /// A held position's price at the natural: what closing it gets now (a long sells at the bid, a short buys at
 /// the ask), from the option or stock quote. NaN without a two-sided quote.
 pub(super) fn natural_px(a: &crate::analysis::Analysis, sym: &str, qty: f64) -> f64 {
+    let q = latest_quote(a, sym);
+    let side = |k: &str| q.and_then(|q| crate::jv::f(q, k)).filter(|x| *x > 0.0);
+    match (side("bp"), side("ap")) {
+        (Some(bp), Some(ap)) if ap >= bp => if qty > 0.0 { bp } else { ap },
+        _ => f64::NAN,
+    }
+}
+
+/// The latest quote of an option contract or a stock.
+fn latest_quote<'b>(a: &'b crate::analysis::Analysis, sym: &str) -> Option<&'b Value> {
     let snap = if crate::occ::parse_occ(sym).is_some() {
         a.bundle.option_snapshots.get(sym)
     } else {
         let s = &a.bundle.stock_snapshots;
         s.get("default").filter(|v| v.is_object()).or_else(|| s.get("")).and_then(|b| b.get(sym))
     };
-    let q = snap.and_then(|s| s.get("latestQuote"));
-    let side = |k: &str| q.and_then(|q| crate::jv::f(q, k)).filter(|x| *x > 0.0);
-    match (side("bp"), side("ap")) {
-        (Some(bp), Some(ap)) if ap >= bp => if qty > 0.0 { bp } else { ap },
-        _ => f64::NAN,
+    snap.and_then(|s| s.get("latestQuote"))
+}
+
+/// A P&L at natural cell, its tooltip listing each leg's quote (bid and ask with their sizes, and the quote's
+/// time): the natural adds up separate leg quotes, which isn't a price for the whole order. `legs` are option
+/// symbols (or `STOCK` for shares of `und`) with signed quantities.
+pub(super) fn natural_cell(a: &crate::analysis::Analysis, und: &str, legs: &[(String, f64)], v: f64, now: &util::Ts) -> Cell {
+    if v.is_nan() {
+        return Cell::N;
     }
+    let today = util::ny_date(now);
+    let mut held: IndexMap<&str, f64> = IndexMap::new();
+    for (s, q) in legs {
+        *held.entry(s.as_str()).or_insert(0.0) += q;
+    }
+    let lines: Vec<String> = held
+        .iter()
+        .filter(|(_, q)| q.abs() > 1e-9)
+        .map(|(s, q)| {
+            let stock = *s == crate::interpret::STOCK;
+            let sym = if stock { und } else { *s };
+            let name = if stock { format!("{} sh", und) } else { crate::analysis::leg_label(s) };
+            let quote = latest_quote(a, sym);
+            let px = |k: &str| quote.and_then(|x| crate::jv::f(x, k)).filter(|x| *x > 0.0).map(|x| format!("${:.2}", x)).unwrap_or_else(|| "none".into());
+            let sz = |k: &str| quote.and_then(|x| crate::jv::f(x, k)).map(|x| format!(" ×{}", util::g(x))).unwrap_or_default();
+            let at = quote.and_then(|x| crate::reprice::ts(&crate::jv::s(x, "t"))).map(|t| {
+                let l = util::to_ny(&t);
+                let day = if l.date() == today { String::new() } else { format!("{} ", l.format("%a %m/%d")) };
+                format!(", {}{} ET", day, l.format("%-I:%M:%S %p"))
+            });
+            format!("{}{} {}: bid {}{}, ask {}{}{}", if *q > 0.0 { "+" } else { "" }, util::g(*q), name, px("bp"), sz("bs"), px("ap"), sz("as"), at.unwrap_or_default())
+        })
+        .collect();
+    Cell::FTip(v, format!("Each leg at its own latest quote (longs at the bid, shorts at the ask). Separate quotes, possibly from different moments: not a price for the whole order, which fills only when the whole position trades at its limit. {}", lines.join("; ")))
 }
 
 /// What a group's units (option contracts and shares of `und`) are worth closed at the natural.
