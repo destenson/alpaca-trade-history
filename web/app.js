@@ -147,8 +147,6 @@ async function loadCache(creds) {
   }
 }
 async function saveCache(creds, data) {
-  const { filled_orders: _, ...keep } = data;   // fetched fresh on every download, never stored
-  data = keep;
   try {
     const key = await cacheKey(true);
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -258,8 +256,8 @@ class Alpaca {
   placeOrder(body) { return this.send('POST', '/v2/orders', body); }
   // the latest closed orders, newest submitted first (Alpaca's "after" filters on when an order was
   // submitted, not when it was cancelled, so it can't select recent cancels)
-  closedOrders() {
-    return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc' });
+  closedOrders(after) {
+    return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc', after });
   }
   positions() { return this.get(`${this.base}/v2/positions`); }
   clock() { return this.get(`${this.base}/v2/clock`); }
@@ -716,7 +714,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
       throw e;
     }
     if (posKey(positions) === posKey(cache.positions || [])) {
-      const b = { ...cache, positions, orders, filled_orders: await filledOrders(api) };
+      const b = { ...cache, positions, orders, ...await legParents(api, cache, orders) };
       // order legs or benchmarks not seen before: fetch just those
       const newOpts = [...orderOptionSymbols(orders)].filter((s) => !b.option_snapshots[s]);
       b.option_snapshots = { ...(b.option_snapshots || {}) };
@@ -814,17 +812,32 @@ async function fetchBundle(creds, benchmarks, force = false) {
   step('Downloading open orders…');
   const orders = pre ? pre.orders : await api.openOrders();
   const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(activities), bars, cache);
-  const bundle = { account, activities, portfolio_history, positions, bars, orders, filled_orders: await filledOrders(api), ...snaps };
+  const bundle = { account, activities, portfolio_history, positions, bars, orders, ...await legParents(api, cache, orders), ...snaps };
   await addIntraday(api, bundle);
   const fv = await addFairValueData(api, bundle, cache, barStart);
   await saveCache(creds, { ...bundle, ...fv, barStart, barsFullAt, barsTried, savedAt: now });
   return { bundle, meta: { mode: cache ? 'update' : 'full', calls: api.calls, newActs: newActs.length } };
 }
 
-// The latest filled (and other closed) orders: the engine ties a multi-leg order's leg fills, which each carry
-// their leg's own order id, to the one order that placed them. Best effort: without them fills are grouped as before.
-async function filledOrders(api) {
-  try { return (await api.closedOrders()) || []; } catch (_) { return []; }
+// Multi-leg orders' leg order id -> the order's id, so the engine can tie a multi-leg order's leg fills (each
+// carries its leg's own order id) to the one order that placed them. Kept with the saved history: the first
+// download takes the latest 500 closed orders, later ones only those submitted since a day before the last
+// download, plus the open orders (one placed earlier that fills later was open at an earlier download).
+// Best effort: when Alpaca can't be reached, the map stays as it was and fills are grouped as before.
+async function legParents(api, cache, openOrders) {
+  const prev = cache?.mleg_parents && cache.mleg_parents_at ? cache : null;
+  const map = { ...(prev?.mleg_parents || {}) };
+  const add = (list) => {
+    for (const o of list || []) if (o.order_class === 'mleg' && o.id) for (const l of o.legs || []) if (l.id) map[l.id] = o.id;
+  };
+  add(openOrders);
+  let at = prev?.mleg_parents_at || 0;
+  try {
+    const now = Date.now();
+    add(await api.closedOrders(prev ? new Date(prev.mleg_parents_at - 864e5).toISOString() : undefined));
+    at = now;
+  } catch (_) { /* keep what we had */ }
+  return at ? { mleg_parents: map, mleg_parents_at: at } : { mleg_parents: map };
 }
 
 // ------------------------------------------------------------------------------ engine

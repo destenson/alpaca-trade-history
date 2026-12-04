@@ -65,7 +65,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         last_trades: obj_or_empty("last_trades"),
         day_range: obj_or_empty("day_range"),
         value_at: Default::default(),
-        filled_orders: arr("filled_orders"),
+        mleg_parents: d.get("mleg_parents").and_then(|m| m.as_object()).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default(),
     }
 }
 

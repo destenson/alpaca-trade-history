@@ -37,9 +37,9 @@ pub struct Bundle {
     /// option contract -> the price its open position is valued at instead of the quote mid (the Pricing setting's
     /// model values, kept within the bid/ask; filled in by ``build_reports``, empty = value at mids)
     pub value_at: HashMap<String, f64>,
-    /// recently filled and other closed orders (nested), not saved with the history: they tie a multi-leg order's
-    /// leg fills (each leg has its own order id) to the one order that placed them
-    pub filled_orders: Vec<Value>,
+    /// multi-leg orders' leg order id -> the order's id (the web app keeps it from closed and open orders): ties a
+    /// multi-leg order's leg fills (each leg has its own order id) to the one order that placed them
+    pub mleg_parents: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -273,8 +273,8 @@ pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Op
     let mut events = normalize(&bundle.activities);
     allocate_fees(&mut events, &daily_fee_fallback(&bundle));
     // a multi-leg order's legs are one strategy even when their fills aren't stamped at the same instant
-    let mut parent: HashMap<String, String> = HashMap::new();
-    for o in bundle.orders.iter().chain(&bundle.filled_orders) {
+    let mut parent: HashMap<String, String> = bundle.mleg_parents.clone();
+    for o in &bundle.orders {
         if jv::s(o, "order_class") != "mleg" {
             continue;
         }
