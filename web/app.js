@@ -1613,7 +1613,7 @@ function openOrderDialog(d, place = false) {
     $('ordRefs').textContent = `⚠ Already being closed by another open order: ${ordCur.overlap}. Alpaca may refuse a second ` +
       'closing order for the same contracts; change or cancel that one instead (Positions tab).';
   }
-  if (NOT_REPLACEABLE[o.status] && !ordCur.recreate) {
+  if (NOT_REPLACEABLE[o.status] && !ordCur.recreate && !place) {
     $('ordErr').textContent = `Alpaca can't change an order while it is ${NOT_REPLACEABLE[o.status]}. Try again in a moment.`;
     $('ordErr').hidden = false;
   }
@@ -1955,37 +1955,68 @@ $('ordGo').addEventListener('click', async () => {
     return;
   }
   $('ordGo').textContent = 'Cancelling…';
+  // From here the old order is (being) cancelled: every outcome that leaves no order keeps the popup open
+  // with the reason, and the cancelled order is listed under "Cancelled in the last day" for Re-place.
+  const stuck = async (msg) => {
+    console.warn('cancel & re-place:', msg);
+    showOrdErr(msg);
+    $('ordGo').disabled = true; $('ordGo').textContent = 'Not placed';
+    $('refreshStatus').classList.add('err'); $('refreshStatus').textContent = `· ${c.und}: ${msg}`;
+    try { lastCancelled = await recentCancels(api, (await api.openOrders()) || []); renderCancelled(); } catch (_) { /* best effort */ }
+  };
+  // wait for the cancel to be confirmed before placing the new order (an order at the exchange can take a
+  // while to cancel, most of all outside market hours): up to two minutes, then report it
   let st = '';
-  for (let i = 0; i < 20; i++) {         // wait for the cancel to be confirmed before placing the new order
+  for (let i = 0, t0 = Date.now(); Date.now() - t0 < 120e3; i++) {
     try { st = (await api.getOrder(c.id))?.status || ''; } catch (_) { st = ''; }
     if (['canceled', 'filled', 'expired', 'rejected'].includes(st)) break;
-    await new Promise((r) => setTimeout(r, 500));
+    if (i >= 6) $('ordGo').textContent = `Waiting for Alpaca to confirm the cancel (${st || '…'})…`;
+    await new Promise((r) => setTimeout(r, i < 10 ? 500 : 2000));
   }
   if (st === 'filled') { await afterOrderChange(`· ${c.und} order filled before it could be cancelled; nothing new was placed`, true); return; }
-  if (st !== 'canceled' && st !== 'expired') {
-    await afterOrderChange(`· ${c.und} cancel requested but not confirmed (status ${st || 'unknown'}); nothing new was placed. Check the order in Alpaca`, true);
+  if (st !== 'canceled' && st !== 'expired' && st !== 'rejected') {
+    await stuck(`Alpaca accepted the cancel but hasn't confirmed it after two minutes (status ${st || 'unknown'}), so the new order wasn't placed yet, to avoid two orders at once. Once it shows as cancelled, place it again from "Cancelled in the last day" below the report.`);
     return;
   }
+  // Alpaca can briefly refuse a new order right after a cancel (e.g. buying power not yet released): an
+  // explicit rejection means nothing was placed, so it is tried again a few times; a network error is not
+  // retried (the order may have reached Alpaca)
+  const placeRetry = async (body) => {
+    let err;
+    for (let i = 0; i < 4; i++) {
+      try { return await api.placeOrder(body); } catch (e) {
+        err = e;
+        console.warn('cancel & re-place: place attempt', i + 1, 'refused:', e.message);
+        if (e.network || !(e.status >= 400 && e.status < 500)) break;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+    throw err;
+  };
   $('ordGo').textContent = 'Placing…';
   try {
     const nb = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
     if (c.qtyChanged) nb.qty = String(c.qty);
-    const res = await api.placeOrder(nb);
+    const res = await placeRetry(nb);
     await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
   } catch (e) {
+    if (e.network) {
+      await stuck(`The old order was cancelled, and the new one may or may not have reached Alpaca (${e.message}). Check the open orders before placing it again.`);
+      return;
+    }
     // put the original order back at its old price
     $('ordGo').textContent = 'Restoring…';
     try {
       const old = c.stopLeg ? { stop: +c.stopLeg.stop_price, limit: c.stopLeg.limit_price != null ? +c.stopLeg.limit_price : null } : null;
       if (c.swap) {
-        await api.placeOrder(orderBody(c.swap, +c.swap.limit_price));
+        await placeRetry(orderBody(c.swap, +c.swap.limit_price));
         await afterOrderChange(`· ${c.und}: Alpaca rejected the changed order (${e.message}); the original order was placed again at ${dc(swapLim(c.swap), true)}`, true);
         return;
       }
-      await api.placeOrder(c.isOco && old ? ocoBody(c.order, c.lim, old) : orderBody(c.order, c.lim));
-      await afterOrderChange(`· ${c.und}: Alpaca rejected the new price (${e.message}); the original order was placed again at ${dc(c.lim, c.mleg)}`, true);
+      await placeRetry(c.isOco && old ? ocoBody(c.order, c.lim, old) : orderBody(c.order, c.lim));
+      await afterOrderChange(`· ${c.und}: Alpaca rejected the new order (${e.message}); the original order was placed again at ${dc(c.lim, c.mleg)}`, true);
     } catch (e2) {
-      await afterOrderChange(`· ${c.und}: the old order was cancelled, Alpaca rejected the new one (${e.message}) and placing the original again failed too (${e2.message}). You have no order for it now`, true);
+      await stuck(`The old order was cancelled, but Alpaca rejected the new one (${e.message}) and placing the original again failed too (${e2.message}). You have no order for it now: it is listed under "Cancelled in the last day" below the report.`);
     }
   }
 });
@@ -1996,13 +2027,16 @@ async function recentCancels(api, open) {
   try {
     // cancelled in the last day, whenever it was placed; newest cancel first
     const since = Date.now() - 24 * 3600e3;
-    const closed = ((await api.closedOrders()) || []).filter((o) => Date.parse(o.canceled_at || '') >= since)
-      .sort((a, b) => Date.parse(b.canceled_at) - Date.parse(a.canceled_at));
-    const openSigs = new Set(open.map(legSig));
+    // an order whose cancel Alpaca holds until the market opens ("pending_cancel") is listed too: it can't
+    // fill, and it isn't in the report's open orders
+    const pending = open.filter((o) => o.status === 'pending_cancel');
+    const closed = [...pending, ...((await api.closedOrders()) || []).filter((o) => Date.parse(o.canceled_at || '') >= since)
+      .sort((a, b) => Date.parse(b.canceled_at) - Date.parse(a.canceled_at))];
+    const openSigs = new Set(open.filter((o) => o.status !== 'pending_cancel').map(legSig));
     const seen = new Set(), out = [];
     for (const o of closed) {
       const legs = o.legs?.length ? o.legs : [o];
-      if (o.status !== 'canceled' || o.type !== 'limit' || o.limit_price == null || +o.filled_qty > 0) continue;
+      if ((o.status !== 'canceled' && o.status !== 'pending_cancel') || o.type !== 'limit' || o.limit_price == null || +o.filled_qty > 0) continue;
       if (!legs.every((l) => OCC.test(l.symbol || ''))) continue;      // option orders only
       const sig = legSig(o);
       if (openSigs.has(sig) || seen.has(sig)) continue;                 // already placed again (or newer copy)
@@ -2022,7 +2056,7 @@ function renderCancelled() {
     const mleg = o.order_class === 'mleg';
     const lim = +o.limit_price;
     const span = document.createElement('li');
-    span.textContent = `${und} ${o.qty}× ${legText(o)} at ${dc(mleg ? lim : (o.side === 'sell' ? -lim : lim), true)} ${(o.time_in_force || '').toUpperCase()} `;
+    span.textContent = `${und} ${o.qty}× ${legText(o)} at ${dc(mleg ? lim : (o.side === 'sell' ? -lim : lim), true)} ${(o.time_in_force || '').toUpperCase()}${o.status === 'pending_cancel' ? ' (cancel pending until the open)' : ''} `;
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'linkbtn'; b.textContent = 'Re-place…';
     b.onclick = () => openOrderDialog({ id: o.id, ref: {} }, true);
