@@ -223,7 +223,12 @@ impl<'a> Report<'a> {
                 }
             }
         }
+        let splits = self.closer_splits();
         for r in rows {
+            if let Some(parts) = splits.get(&r.combo_id).filter(|_| r.is_open) {
+                self.push_split_rows(&mut tb, r, parts, &mark);
+                continue;
+            }
             let natural = match held_by.get(&r.combo_id).filter(|_| r.is_open) {
                 Some(h) => r.pnl + h.iter().filter(|(_, q)| q.abs() > 1e-9).map(|(s, q)| q * (natural_px(self.a, s, *q) - mark.get(s.as_str()).copied().unwrap_or(f64::NAN)) * 100.0).sum::<f64>(),
                 None => f64::NAN,
@@ -269,7 +274,7 @@ impl<'a> Report<'a> {
                 tb.sort_key("Legs", self.dte_signed(e) as f64);
             }
         }
-        let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's row to see it in its underlying's card below, or its P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit.";
+        let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's row to see it in its underlying's card below, or its P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit. An open strategy whose legs are closed by separate open closing orders shows one row per closing order (and one for any legs none of them closes).";
         if self.share {
             tb.drop_cols(&["Net premium", "Max risk", "P&L", "P&L at natural", "P&L if filled"]);
             sub = "Return on risk = P&L ÷ max risk at entry. Per-position dollar amounts are omitted in the shared view.";
@@ -1183,6 +1188,165 @@ impl<'a> Report<'a> {
             }
         }
         out
+    }
+}
+
+impl<'a> Report<'a> {
+    /// Open strategies whose held legs are closed by more than one open closing order, or only partly by one: the
+    /// legs each of those orders closes, in order, then the legs no order closes (if any). An order that closes the
+    /// same contracts as several strategies is shared out between them, oldest strategy first; an order only counts
+    /// for legs it closes (every leg of it sells what's held long or buys back what's held short).
+    fn closer_splits(&self) -> HashMap<usize, Vec<IndexMap<String, f64>>> {
+        let a = self.a;
+        let mut held: BTreeMap<usize, IndexMap<String, f64>> = BTreeMap::new();
+        let open_time = |cid: usize| a.ledger.combos.get(cid.wrapping_sub(1)).map(|c| c.open_time);
+        for (sym, lots) in &a.ledger.open_lots {
+            if crate::occ::parse_occ(sym).is_none() {
+                continue;
+            }
+            for l in lots {
+                if let Some(cid) = l.combo_id {
+                    *held.entry(cid).or_default().entry(sym.clone()).or_insert(0.0) += l.qty;
+                }
+            }
+        }
+        // each strategy's legs in the order it opened them
+        for (cid, h) in held.iter_mut() {
+            if let Some(c) = a.ledger.combos.get(cid.wrapping_sub(1)) {
+                let mut o: IndexMap<String, f64> = c.legs.keys().filter_map(|s| h.get(s).map(|q| (s.clone(), *q))).collect();
+                for (s, q) in h.iter() {
+                    o.entry(s.clone()).or_insert(*q);
+                }
+                *h = o;
+            }
+            h.retain(|_, q| q.abs() > 1e-9);
+        }
+        let mut cids: Vec<usize> = held.keys().copied().collect();
+        cids.sort_by_key(|c| (open_time(*c), *c));
+        let mut orders: Vec<O::PendingOrder> = O::parse_orders(&a.bundle.orders).into_iter().filter(|o| o.is_option && o.legs.iter().all(|l| l.is_option())).collect();
+        orders.sort_by(|x, y| x.submitted.cmp(&y.submitted).then(x.id.cmp(&y.id)));
+        let mut left = held.clone();
+        let mut groups: HashMap<usize, Vec<IndexMap<String, f64>>> = HashMap::new();
+        for o in &orders {
+            // the order must close what's held: every leg on the other side of an open position
+            let closes = o.legs.iter().all(|l| {
+                let q = l.ratio * o.units;
+                l.intent != "open" && left.values().any(|h| h.get(&l.symbol).is_some_and(|hq| hq * q < 0.0))
+            });
+            if !closes {
+                continue;
+            }
+            let mut need: Vec<(String, f64)> = o.legs.iter().map(|l| (l.symbol.clone(), -l.ratio * o.units)).collect();
+            for cid in &cids {
+                let h = left.get_mut(cid).unwrap();
+                let mut g: IndexMap<String, f64> = IndexMap::new();
+                for (sym, q) in need.iter_mut() {
+                    if let Some(hq) = h.get_mut(sym.as_str()).filter(|hq| **hq * *q > 0.0) {
+                        let take = hq.abs().min(q.abs()) * q.signum();
+                        if take.abs() > 1e-9 {
+                            *hq -= take;
+                            *q -= take;
+                            g.insert(sym.clone(), take);
+                        }
+                    }
+                }
+                if !g.is_empty() {
+                    let order: Vec<&String> = held[cid].keys().collect();
+                    g.sort_by(|k1, _, k2, _| order.iter().position(|s| *s == k1).cmp(&order.iter().position(|s| *s == k2)));
+                    groups.entry(*cid).or_default().push(g);
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        for (cid, mut gs) in groups {
+            let rest: IndexMap<String, f64> = left[&cid].iter().filter(|(_, q)| q.abs() > 1e-9).map(|(s, q)| (s.clone(), *q)).collect();
+            if gs.len() < 2 && rest.is_empty() {
+                continue;
+            }
+            if !rest.is_empty() {
+                gs.push(rest);
+            }
+            out.insert(cid, gs);
+        }
+        out
+    }
+
+    /// The rows of an open strategy split by its closing orders (see `closer_splits`), in place of its one row.
+    /// Each part shows its own legs' entry premium, risk and P&L; the last part (the legs no order closes, or else
+    /// the last order's) also carries what the strategy's already-closed legs made, so the rows add up to the
+    /// strategy's own.
+    fn push_split_rows(&self, tb: &mut Tbl, r: &ComboRow, parts: &[IndexMap<String, f64>], mark: &HashMap<&str, f64>) {
+        let a = self.a;
+        let Some(c0) = a.ledger.combos.get(r.combo_id.wrapping_sub(1)) else { return };
+        // per contract held by the strategy: (qty, cost) of its lots
+        let mut lots: HashMap<&str, (f64, f64, f64)> = HashMap::new();
+        for (sym, ls) in &a.ledger.open_lots {
+            for l in ls.iter().filter(|l| l.combo_id == Some(r.combo_id)) {
+                let e = lots.entry(sym.as_str()).or_insert((0.0, 0.0, l.multiplier));
+                e.0 += l.qty;
+                e.1 += l.qty * l.price * l.multiplier;
+            }
+        }
+        let cost = |s: &str, q: f64| lots.get(s).map(|(lq, lc, _)| if lq.abs() > 1e-9 { lc / lq * q } else { 0.0 }).unwrap_or(0.0);
+        let mult = |s: &str| lots.get(s).map(|x| x.2).unwrap_or(100.0);
+        let px = |s: &str| mark.get(s).copied().unwrap_or(f64::NAN);
+        let orders = O::parse_orders(&a.bundle.orders);
+        let held_now: std::collections::HashSet<&str> = a.open_positions.iter().filter(|p| p.qty != 0.0).map(|p| p.symbol.as_str()).collect();
+        let open_d = util::ny_date(&r.open_time);
+        let n = parts.len();
+        let (mut other_cash, mut other_pnl) = (0.0, 0.0);
+        for (i, g) in parts.iter().enumerate() {
+            let last = i + 1 == n;
+            let own_cost: f64 = g.iter().map(|(s, q)| cost(s, *q)).sum();
+            let value: f64 = g.iter().map(|(s, q)| q * px(s) * mult(s)).sum();
+            let own_pnl = value - own_cost;
+            // the carrying row: the strategy's figures less the other rows'
+            let cash = if last { r.net_premium - other_cash } else { -own_cost };
+            let pnl = if last { r.pnl - other_pnl } else { own_pnl };
+            let extra = pnl - own_pnl;
+            other_cash += cash;
+            other_pnl += pnl;
+            let mut c = c0.clone();
+            c.legs = g.clone();
+            c.open_cash = cash;
+            c.strategy = crate::ledger::classify(&c);
+            let mr = crate::ledger::max_risk(&c);
+            let legs_txt = g.iter().map(|(s, q)| format!("{}{} {}", if *q > 0.0 { "+" } else { "" }, util::g(*q), crate::analysis::leg_label(s))).collect::<Vec<_>>().join(", ");
+            let exps: Vec<NaiveDate> = g.keys().filter_map(|s| crate::occ::parse_occ(s).map(|k| k.expiry)).collect();
+            let natural = pnl + g.iter().map(|(s, q)| q * (natural_px(a, s, *q) - px(s)) * 100.0).sum::<f64>();
+            let qty: Vec<(String, f64)> = g.iter().map(|(s, q)| (s.clone(), *q)).collect();
+            let (id, refs, fill) = if self.share { (String::new(), String::new(), None) } else { closer(&qty, own_cost - extra, value, &orders, &format!("{}{}", r.combo_id, i)) };
+            tb.push(vec![
+                Cell::s(iso(&r.open_time)),
+                Cell::s(&r.underlying),
+                Cell::s(&c.strategy),
+                Cell::s(&legs_txt),
+                Cell::I(exps.iter().min().map(|e| (*e - open_d).num_days()).unwrap_or(r.dte)),
+                Cell::F(cash),
+                Cell::F(mr),
+                Cell::s(r.outcome),
+                Cell::F(util::secs(&r.open_time, &self.now) / 86400.0),
+                if id.is_empty() { Cell::F(pnl) } else { Cell::OrderF(pnl, id.clone(), refs.clone()) },
+                if natural.is_nan() { Cell::N } else { Cell::F(natural) },
+                match fill {
+                    Some((f, _)) => {
+                        let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
+                        v["target"] = Value::Null;
+                        v["profit"] = json!(true);
+                        Cell::OrderF(f, id.clone(), v.to_string())
+                    }
+                    None => Cell::N,
+                },
+                Cell::F(if mr > 0.0 { pnl / mr } else { f64::NAN }),
+            ]);
+            let syms: Vec<&str> = g.keys().map(|s| s.as_str()).collect();
+            tb.badge("Legs", self.exp_badge(&syms));
+            let still: Vec<&str> = syms.iter().copied().filter(|s| held_now.contains(*s)).collect();
+            let soonest = |ss: &[&str]| ss.iter().filter_map(|s| crate::occ::parse_occ(s).map(|c| c.expiry)).min();
+            if let Some(e) = soonest(&still).or_else(|| soonest(&syms)) {
+                tb.sort_key("Legs", self.dte_signed(e) as f64);
+            }
+        }
     }
 }
 
