@@ -1951,10 +1951,13 @@ export function initStrategies(loadScript, acct) {
       })();
       return true;
     },
-    /** The header's Pricing changed (pricing.mode): the scan and the builder again, with no new download. A
-     *  limit that was only following the entry price follows the new one. */
-    repriced() {
-      repriceScan();
+    /** The header's Pricing changed (pricing.mode, from `prev`): the scan and the builder again, with no new
+     *  download. A limit that was only following the entry price follows the new one. */
+    repriced(prev) {
+      // nothing to redo where the method stays the same (Auto and Model while the market is closed)
+      const same = (closed) => PRICINGS.includes(prev) && (prev === 'model' || (prev === 'auto' && !!closed)) === useModel(closed);
+      if (!same(sc.inputs?.closed)) repriceScan();
+      if (same(st.closed)) return;
       if (st.showPos) renderPositions(false);
       if (!st.chain) return;
       const n = nets();

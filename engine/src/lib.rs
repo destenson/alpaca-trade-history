@@ -122,34 +122,59 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let c = cache.as_mut().unwrap();
     let local = now.naive_utc() + Duration::minutes(tz_offset_min);
     let generated = local.format("%Y-%m-%d %H:%M").to_string();
-    // the full report values open option positions as the Pricing setting says: at their model values when it
-    // picks the model (the analysis is run again with them, once for the same values), else at quote mids; the
-    // shareable one stays at mids
-    let value_at = {
-        let mut rep = report::Report::new(&a, now, generated.clone());
-        rep.pricing = pricing;
-        rep.position_values()
-    };
-    let am = if value_at.is_empty() {
-        None
-    } else {
-        let mut sig: Vec<(String, u64)> = value_at.iter().map(|(k, v)| (k.clone(), v.to_bits())).collect();
-        sig.sort();
-        match &c.model {
-            Some((s, m)) if *s == sig => Some(m.clone()),
-            _ => {
-                let mut b = a.bundle.clone();
-                b.value_at = value_at;
-                let m = Rc::new(analysis::run(b, &benchmarks, window, start, 0.0));
-                c.model = Some((sig, m.clone()));
-                Some(m)
+    // the full report at each Pricing (the app switches between them with no new run): open option positions at
+    // quote mids, and at their model values (the analysis is run again with them, once for the same values); the
+    // shareable one stays at mids. Auto is one of the two: the model while the market is closed.
+    let mut render = |p: reprice::Pricing| -> (String, Option<Value>, bool) {
+        let (value_at, model) = {
+            let mut rep = report::Report::new(&a, now, generated.clone());
+            rep.pricing = p;
+            let v = rep.position_values();
+            (v, rep.market().map(|m| m.use_model()).unwrap_or(false))
+        };
+        let am = if value_at.is_empty() {
+            None
+        } else {
+            let mut sig: Vec<(String, u64)> = value_at.iter().map(|(k, v)| (k.clone(), v.to_bits())).collect();
+            sig.sort();
+            match &c.model {
+                Some((s, m)) if *s == sig => Some(m.clone()),
+                _ => {
+                    let mut b = a.bundle.clone();
+                    b.value_at = value_at;
+                    let m = Rc::new(analysis::run(b, &benchmarks, window, start, 0.0));
+                    c.model = Some((sig, m.clone()));
+                    Some(m)
+                }
             }
-        }
+        };
+        let af: &analysis::Analysis = am.as_deref().unwrap_or(&a);
+        let mut rep = report::Report::new(af, now, generated.clone());
+        rep.pricing = p;
+        let full = rep.to_html();
+        let summary = af.stats.as_ref().map(|s| {
+            json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(af.unrealized()),
+                   "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
+        });
+        (full, summary, model)
     };
-    let af: &analysis::Analysis = am.as_deref().unwrap_or(&a);
-    let mut rep = report::Report::new(af, now, generated.clone());
-    rep.pricing = pricing;
-    let full = rep.to_html();
+    let (full_mid, sum_mid, _) = render(reprice::Pricing::Mid);
+    let (full_model, sum_model, _) = render(reprice::Pricing::Model);
+    // what Auto picks now: the model while the market is closed
+    let auto_model = {
+        let mut rep = report::Report::new(&a, now, generated.clone());
+        rep.pricing = reprice::Pricing::Auto;
+        rep.market().map(|m| m.use_model()).unwrap_or(false)
+    };
+    let use_model = match pricing {
+        reprice::Pricing::Mid => false,
+        reprice::Pricing::Model => true,
+        reprice::Pricing::Auto => auto_model,
+    };
+    // the report at the Pricing asked for, and the other one for switching to (Auto is one of the two)
+    let ((full, summary), (alt_full, alt_summary)) = if use_model { ((full_model, sum_model), (full_mid, sum_mid)) } else { ((full_mid, sum_mid), (full_model, sum_model)) };
+    let side = |m: bool| if m { "model" } else { "mid" };
+    let alt = json!({"pricing": side(!use_model), "full": alt_full, "summary": alt_summary});
     let shared = match &c.share {
         Some((g, h)) if *g == generated => h.clone(),
         _ => {
@@ -159,10 +184,6 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
             h
         }
     };
-    let summary = af.stats.as_ref().map(|s| {
-        json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(af.unrealized()),
-               "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
-    });
     // what today's purchases and open orders require at today's close, for the order popup's Reg T warning
     let today = util::ny_date(&now);
     let due_today = fullypaid::by_day(&a.ledger.events, &a.bundle.positions).into_iter().find(|d| d.date == Some(today)).map(|d| d.required()).unwrap_or(0.0);
@@ -171,7 +192,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     // the option contracts held now, by the order that opened them, for the Strategy explorer's open positions
     let open_groups: Vec<Value> = a.open_groups().into_iter().map(|(id, und, legs)| json!({"id": id, "und": und,
         "legs": legs.into_iter().map(|(s, q, c)| json!({"symbol": s, "qty": q, "cost": report::jf(c)})).collect::<Vec<_>>()})).collect();
-    let out = json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups}).to_string();
+    let out = json!({"full": full, "share": shared, "summary": summary, "pricing": side(use_model), "auto": side(auto_model), "alt": alt, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups}).to_string();
     CACHE.with(|cc| *cc.borrow_mut() = cache);
     Ok(out)
 }

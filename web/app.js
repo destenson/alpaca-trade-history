@@ -1149,10 +1149,17 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   return out;
 }
 
+// The engine sends the full report at both Pricing settings (mid and model; Auto is one of them): which one
+// the header's Pricing picks now
+const pricedKey = (out) => (pricing.mode === 'auto' ? out.auto : pricing.mode);
 function applyResult(out) {
+  if (out.alt && !out.byPricing) out.byPricing = { [out.pricing]: { full: out.full, summary: out.summary }, [out.alt.pricing]: { full: out.alt.full, summary: out.alt.summary } };
+  const k = out.byPricing ? pricedKey(out) : null;
+  if (k && out.byPricing[k]) { out.full = out.byPricing[k].full; out.summary = out.byPricing[k].summary; out.pricing = k; }
   reports = out;
   renderCancelled();
   render(reports[currentView]);
+  preparseAlt();
   const s = out.summary;
   $('summary').innerHTML = s
     ? `<b>${fmtMoney(s.equity)}</b> equity · P&amp;L <b>${fmtMoney(s.pnl, true)}</b> · unrealized <b>${fmtMoney(s.unrealized, true)}</b> · time-weighted <b>${fmtPct(s.twr)}</b> · max drawdown <b>${fmtPct(s.max_dd)}</b>`
@@ -1263,18 +1270,17 @@ $('themeBtn').addEventListener('click', () => setTheme(effectiveTheme() === 'dar
 const pricingL = $('pricingTpl').content.firstElementChild.cloneNode(true);
 const pricingSel = pricingL.querySelector('select');
 pricingSel.value = pricing.mode;
-pricingSel.addEventListener('change', async (e) => {
+pricingSel.addEventListener('change', (e) => {
   const v = e.target.value;
   if (!PRICINGS.includes(v)) return;
+  const prev = pricing.mode;
   pricing.mode = v;
   try { localStorage.setItem(PRICING_KEY, v); } catch (_) { /* storage unavailable */ }
-  strategies.repriced();
-  if (!lastBundle || refreshing) return;       // a refresh under way picks it up itself
-  try {
-    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(await loadEngine(), bundleJson(lastBundle), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode }));
-    if (pricing.mode === v) applyResult(out);
-  } catch (err) { console.error(err); }
+  strategies.repriced(prev);
+  // the report at the other method is already worked out: show it, with no new run; nothing at all when the
+  // method stays the same (Auto and Model while the market is closed)
+  if (!reports?.byPricing || pricedKey(reports) === reports.pricing) return;
+  applyResult(reports);
 });
 // charts the viewer switched to log scale (ids only), restored into every report
 const LOG_STORE = 'alpaca-analyzer.logcharts';
@@ -1357,9 +1363,19 @@ function closeTarget(legs, basis, value, label, extra = {}) {
   return { id: 'new:0', ref };
 }
 let renderSeq = 0;
+// The report at the other Pricing, parsed ahead while the page is idle, so switching to it doesn't wait for that
+let preparsed = null;     // { html, doc }
+function preparseAlt() {
+  const k = reports?.byPricing && (reports.pricing === 'model' ? 'mid' : 'model');
+  const html = k && reports.byPricing[k]?.full;
+  if (!html || preparsed?.html === html) return;
+  const idle = window.requestIdleCallback || ((f) => setTimeout(f, 200));
+  idle(() => { if (reports?.byPricing?.[k]?.full === html) preparsed = { html, doc: new DOMParser().parseFromString(html, 'text/html') }; });
+}
 async function render(html) {
   const seq = ++renderSeq;
-  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const doc = preparsed?.html === html ? preparsed.doc : new DOMParser().parseFromString(html, 'text/html');
+  if (preparsed?.html === html) preparsed = null;   // its nodes move into the page
   const lib = doc.querySelector('script[src]');
   if (lib) await loadScript(lib.getAttribute('src'), lib.getAttribute('integrity')).catch((e) => console.error(e));
   if (seq !== renderSeq) return;                    // a newer report arrived meanwhile
