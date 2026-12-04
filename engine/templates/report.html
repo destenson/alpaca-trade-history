@@ -60,6 +60,12 @@ nav a:hover { color: var(--ink); }
 nav a.on { color: var(--ink); border-bottom-color: var(--accent); }
 nav button { margin-left: auto; background: none; border: 1px solid var(--ring); color: var(--ink-2);
   border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; align-self: center; }
+/* the web app's Pricing dropdown, put beside the Theme button (only in the app), styled like it */
+nav label.pricing { margin-left: auto; display: flex; align-items: center; gap: 6px; align-self: center;
+  color: var(--ink-2); font-size: 12px; font-weight: 500; white-space: nowrap; }
+nav label.pricing + button { margin-left: 8px; }
+nav label.pricing select { font: inherit; font-size: 12px; color: var(--ink); background: var(--page);
+  border: 1px solid var(--ring); border-radius: 6px; padding: 3px 6px; cursor: pointer; }
 main { padding: 16px 24px 48px; }
 section.tab { display: none; }
 section.tab.on { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }

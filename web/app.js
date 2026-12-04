@@ -1254,8 +1254,11 @@ $('themeBtn').addEventListener('click', () => setTheme(effectiveTheme() === 'dar
 // ------------------------------------------------------------------------------- pricing
 // The header's Pricing (mid, model, or auto: the model while the market is closed): the explorer and the
 // report again at once, from what's already downloaded
-$('pricingSel').value = pricing.mode;
-$('pricingSel').addEventListener('change', async (e) => {
+// It lives in the report's sticky tab bar, beside the Theme button: render() puts it back after each redraw.
+const pricingL = $('pricingTpl').content.firstElementChild.cloneNode(true);
+const pricingSel = pricingL.querySelector('select');
+pricingSel.value = pricing.mode;
+pricingSel.addEventListener('change', async (e) => {
   const v = e.target.value;
   if (!PRICINGS.includes(v)) return;
   pricing.mode = v;
@@ -1366,6 +1369,7 @@ async function render(html) {
   if (styleEl('report-css').textContent !== css) styleEl('report-css').textContent = css;
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
+  if (currentView === 'full') box.querySelector('nav #theme')?.before(pricingL);   // the header's Pricing (app only)
   if (currentView === 'full') strategies.mount(box);   // the strategy explorer tab (app only, uses the account)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;
