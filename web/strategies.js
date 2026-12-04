@@ -1397,6 +1397,9 @@ export function initStrategies(loadScript, acct) {
           // in all (a long strangle a little off center pays more one way, but it is still a bet on movement)
           const swing = Math.abs(pu - p0) + Math.abs(pd - p0), tilt = swing / 3;
           const outlook = swing > 0.01 && pu - pd > tilt ? 'Bullish' : swing > 0.01 && pd - pu > tilt ? 'Bearish' : p0 >= (pu + pd) / 2 ? 'Neutral' : 'Volatile';
+          // the move the price needs to reach the profit zone by expiration, in standard deviations (that
+          // expiration's at-the-money IV over the time left): 0 when it's already in it
+          const beMove = p0 > 0 ? 0 : a.be.length ? Math.min(...a.be.map((b) => Math.abs(Math.log(b / spot)))) / sig : Infinity;
           // chance of profit: the stretches between breakevens where the P/L is positive
           // (probabilities from the smile, kept in order so no stretch counts below zero)
           const edges = [0, ...a.be, Infinity];
@@ -1408,7 +1411,7 @@ export function initStrategies(loadScript, acct) {
             if (pnlAt(legs, m, -net * 100) > 0) pop += F[i + 1] - F[i];
           }
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
-            rr: capP / -a.maxL, rrCap: capped, pop, ev: (exp0 - net) * 100,
+            rr: capP / -a.maxL, rrCap: capped, pop, beMove, ev: (exp0 - net) * 100,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
       }
@@ -1419,7 +1422,7 @@ export function initStrategies(loadScript, acct) {
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
     const spr = num('scMaxSpr'), nat = num('scMaxNat');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
+    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxBe: num('scMaxBe'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
@@ -1494,7 +1497,7 @@ export function initStrategies(loadScript, acct) {
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook));
+    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxBe == null || r.beMove <= lim.maxBe + 1e-9) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook));
     // conflicts with your account: buying a contract you have a sell order on (or selling one you have a buy
     // order on) is a wash Alpaca refuses; trading against a contract you hold closes it instead of opening
     for (const r of pool) {
@@ -1573,7 +1576,7 @@ export function initStrategies(loadScript, acct) {
   $('scRun').addEventListener('click', runScan);
   // Max spread and Max natural: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   for (const id of ['scMaxSpr', 'scMaxNat']) $(id).addEventListener('input', (e) => { if (!e.inputType && $(id).value !== '' && Number($(id).value) <= 0) $(id).value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {
