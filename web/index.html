@@ -37,6 +37,10 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <label class="check sinclpos" title="Your open positions: badges on the symbols, the list below, on the chart and in the figures"><input type="checkbox" id="sShowPos"> Include my open positions</label>
     </div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>
+    <details id="sActiveL" class="sscan" hidden>
+      <summary>Most active options</summary>
+      <div id="sActive" class="sheld"></div>
+    </details>
     <div id="sPos" class="sorders" hidden><span class="sgname">Your open positions</span><ul id="sPosList"></ul></div>
     <div id="sOrders" class="sorders" hidden><span class="sgname">Your open orders</span><ul id="sOrdList"></ul></div>
     <details id="sScan" class="sscan">

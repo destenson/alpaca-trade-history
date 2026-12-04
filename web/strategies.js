@@ -546,6 +546,24 @@ export function initStrategies(loadScript, acct) {
     const ok = await Promise.all(syms.map(optionable));
     return syms.filter((_, i) => ok[i]);
   }
+  // The most active options underlyings (Cboe's list, saved with each deployment), top 50 by volume, those held left out.
+  let activeList;
+  function fillActive(held) {
+    activeList ||= fetch('active.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    return activeList.then((a) => {
+      const skip = new Set(held);
+      const syms = (Array.isArray(a?.symbols) ? a.symbols : []).filter((x) => TICKER.test(x?.symbol || '') && !skip.has(x.symbol)).slice(0, 50);
+      const when = a?.date ? new Date(a.date).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+      $('sActive').replaceChildren(...syms.map(({ symbol: s, volume }) => {
+        const b = el('button', { type: 'button', class: 'chip small', text: s });
+        b.title = `${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`;
+        b.setAttribute('aria-pressed', String(s === st.und));
+        b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
+        return b;
+      }));
+      $('sActiveL').hidden = !syms.length;
+    });
+  }
   async function fillSymbols() {
     const counts = {};
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
@@ -563,6 +581,7 @@ export function initStrategies(loadScript, acct) {
       return b;
     }));
     $('sHeldL').hidden = !held.length;
+    fillActive(held);
     // the order being edited is gone (filled, cancelled or replaced): stop editing it
     if (st.order && !openingOrders().some((o) => o.id === st.order.id)) stopEditing();
     if (st.posx && !positionGroups(st.posx.und).some((x) => x.key === st.posx.key)) stopEditing();

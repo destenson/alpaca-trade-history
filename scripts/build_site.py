@@ -5,6 +5,8 @@ site/
   strategies.js, engine-worker.js       app.js imports strategies.js and starts engine-worker.js with ?v=<build>)
   engine-<build>.wasm                <- the Rust analysis engine (engine/), compiled to WebAssembly
   manifest.json                      <- {"engine": "<wasm filename>", "build": "<build>"}
+  active.json                        <- the most active options underlyings on Cboe's equity options exchanges (best effort:
+                                        left out when Cboe can't be reached), for the Strategy explorer's Active list
 
 <build> is a hash of everything deployed, so every deployment has new file names: browsers can't serve a
 stale cached copy, and the running page can tell (via manifest.json) that a newer version is live.
@@ -16,6 +18,8 @@ import json
 import shutil
 import subprocess
 import sys
+import urllib.request
+from collections import Counter
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -27,6 +31,36 @@ wasm = engine / "target" / "wasm32-unknown-unknown" / "release" / "alpaca_engine
 if out.exists():
     shutil.rmtree(out)
 shutil.copytree(root / "web", out)
+
+
+def most_active():
+    """The underlyings of Cboe's most active option contracts (top 100 calls and 100 puts on each of its BZX, C2 and
+    EDGX options exchanges, which list stock and ETF options; its C1 exchange lists index options only), ranked by
+    their summed volume. Returns None when Cboe can't be reached: the site deploys without the list."""
+    vol, date = Counter(), None
+    try:
+        for mkt in ("opt", "ctwo", "exo"):
+            req = urllib.request.Request(f"https://www-api.cboe.com/us/options/market_statistics/most_active/data/?mkt={mkt}&limit=100",
+                                         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                d = json.load(r)
+            date = max(date or "", d.get("dt") or "")
+            for c in d.get("categories", []):
+                for side in ("calls", "puts"):
+                    for row in c.get(side, []):
+                        if isinstance(row.get("symbol"), str) and isinstance(row.get("volume"), (int, float)):
+                            vol[row["symbol"]] += int(row["volume"])
+    except Exception as e:  # noqa: BLE001 - any failure just leaves the list out
+        print(f"most active options: not included ({e})")
+        return None
+    if not vol:
+        return None
+    return {"date": date, "symbols": [{"symbol": s, "volume": v} for s, v in vol.most_common()]}
+
+
+active = most_active()
+if active:
+    (out / "active.json").write_text(json.dumps(active))
 h = hashlib.sha256()
 for f in sorted([p for p in out.rglob("*") if p.is_file()] + [wasm]):
     h.update(f.name.encode())
