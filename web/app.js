@@ -1358,7 +1358,9 @@ function closingOrderFrom(n) {
     if (!p || l.side !== side || l.ratio_qty * qty > Math.abs(pq) + 1e-9) return null;
     legs.push({ symbol: l.symbol, side, position_intent: side === 'sell' ? 'sell_to_close' : 'buy_to_close', ratio_qty: String(l.ratio_qty) });
   }
-  const base = { id: null, synthetic: true, type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty) };
+  // new option orders default to DAY (conditions change by the next session); stock closing orders stay GTC
+  const tif = legs.every((l) => OCC.test(l.symbol || '')) ? 'day' : 'gtc';
+  const base = { id: null, synthetic: true, type: 'limit', time_in_force: tif, limit_price: '0', status: 'new', qty: String(qty) };
   return legs.length > 1 ? { ...base, order_class: 'mleg', legs }
     : { ...base, order_class: 'simple', symbol: legs[0].symbol, side: legs[0].side, position_intent: legs[0].position_intent, qty: String(qty * +legs[0].ratio_qty) };
 }
@@ -1370,7 +1372,7 @@ function openingOrderFrom(n) {
   if (!Number.isInteger(qty) || qty < 1 || qty > 10000) return null;
   const leg = (l) => l && OCC.test(l.symbol || '') && (l.side === 'buy' || l.side === 'sell') &&
     l.position_intent === (l.side === 'buy' ? 'buy_to_open' : 'sell_to_open');
-  const base = { id: null, synthetic: true, opening: true, type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty) };
+  const base = { id: null, synthetic: true, opening: true, type: 'limit', time_in_force: 'day', limit_price: '0', status: 'new', qty: String(qty) };
   if (n.order_class === 'simple') {
     if (!leg(n)) return null;
     return { ...base, order_class: 'simple', symbol: n.symbol, side: n.side, position_intent: n.position_intent };
@@ -1406,7 +1408,7 @@ function rollOrderFrom(n) {
     legs.push({ symbol: l.symbol, side: l.side, position_intent: l.position_intent, ratio_qty: String(r) });
   }
   if (!closes || new Set(legs.map((l) => l.symbol)).size !== legs.length) return null;
-  return { id: null, synthetic: true, opening: true, roll: true, type: 'limit', time_in_force: 'gtc', limit_price: '0', status: 'new', qty: String(qty), order_class: 'mleg', legs };
+  return { id: null, synthetic: true, opening: true, roll: true, type: 'limit', time_in_force: 'day', limit_price: '0', status: 'new', qty: String(qty), order_class: 'mleg', legs };
 }
 // A new limit buy of a stock (from the reinvestment plan); the quantity stays editable in the popup.
 function buyOrderFrom(d) {
@@ -1575,7 +1577,8 @@ function openOrderDialog(d, place = false) {
     $('ordPick').value = o.id;
     $('ordPick').onchange = () => openOrderDialog({ ...d, id: $('ordPick').value });
   }
-  $('ordTif').value = o.time_in_force === 'day' ? 'day' : 'gtc';
+  // a new option order (placing a cancelled one again too) defaults to DAY; a changed order keeps its own
+  $('ordTif').value = (place && isOpt) || o.time_in_force === 'day' ? 'day' : 'gtc';
   // shares are editable for a new buy and for an existing stock order (a plan click can prefill N)
   ordCur.qtyEdit = !!o.buyNew || (!mleg && !isOpt && !o.synthetic && o.type === 'limit' && o.order_class !== 'oco');
   ordCur.qty0 = qty;
@@ -1673,13 +1676,18 @@ function ocoBody(o, tp, sl, tif) {
   return { symbol: o.symbol, qty: o.qty, side: o.side, type: 'limit', time_in_force: t === 'day' ? 'day' : 'gtc', order_class: 'oco',
     take_profit: { limit_price: fmtPx(ordCur, tp) }, stop_loss: stop };
 }
+// Alpaca can't change a multi-leg order's time in force in place: such a change is a cancel & re-place
+const tifRecreate = (c) => !!c && c.mleg && !c.place && !c.swap && $('ordTif').value !== (c.order.time_in_force === 'day' ? 'day' : 'gtc');
+const ORD_MODE_ACCEPTED = 'This order is "accepted" (held by Alpaca until the market opens), so it can\'t be changed in place: it will be cancelled and placed again at the new price.';
 function setOrdMode() {
   $('ordConfirm').hidden = true;
   if (ordCur) ordCur.killing = false;
   $('ordKill').textContent = 'Cancel order…'; $('ordKill').disabled = false;
   $('ordGo').disabled = false;
-  $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate ? 'Review cancel & re-place' : 'Review change';
-  $('ordMode').hidden = !ordCur?.recreate || !!ordCur?.swap;
+  const tifRe = !ordCur?.recreate0 && tifRecreate(ordCur);
+  $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate || tifRe ? 'Review cancel & re-place' : 'Review change';
+  $('ordMode').textContent = tifRe ? `Alpaca can't change the time in force of a multi-leg order in place: it will be cancelled and placed again as ${$('ordTif').value.toUpperCase()} at the new price.` : ORD_MODE_ACCEPTED;
+  $('ordMode').hidden = !(ordCur?.recreate || tifRe) || !!ordCur?.swap;
   $('ordTitle').textContent = ordCur?.roll ? 'Roll position' : ordCur?.swap ? 'Change open order' : ordCur?.opening ? 'Place new order' : ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
 }
 // an order's limit as the popup shows it: debit positive, credit negative
@@ -1824,7 +1832,7 @@ $('ordGo').addEventListener('click', async () => {
     c.sl = sl; c.slChanged = slChanged;
     // turning a plain order into an OCO: cancel it and place the OCO (Alpaca can't convert in place)
     c.convert = !!sl && !c.isOco && !c.place;
-    c.recreate = c.recreate0 || c.convert;
+    c.recreate = c.recreate0 || c.convert || tifRecreate(c);
     if (nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
     // buying power: the old order's share is released when it is replaced or cancelled
     $('ordGo').disabled = true;
@@ -1902,7 +1910,9 @@ $('ordGo').addEventListener('click', async () => {
     }
     return;
   }
+  let inPlaceRefused = '';
   if (!c.recreate) {
+    let changed = false;
     try {
       let res = null;
       if (nl !== c.lim || c.tifChanged || c.qtyChanged) {
@@ -1910,6 +1920,7 @@ $('ordGo').addEventListener('click', async () => {
         if (c.tifChanged) body.time_in_force = c.tif;
         if (c.qtyChanged) body.qty = String(c.qty);
         res = await api.replaceOrder(c.id, body);
+        changed = true;
       }
       if (c.isOco && c.slChanged && c.stopLeg?.id) {
         const body = { stop_price: fmtPx(c, c.sl.stop) };
@@ -1918,26 +1929,26 @@ $('ordGo').addEventListener('click', async () => {
       }
       await afterOrderChange(`· ${c.und} order changed to ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
     } catch (e) {
-      if (c.tifChanged && (e.status === 400 || e.status === 422) && !/accepted/i.test(e.message)) {   // TIF can't be replaced: two steps instead
-        c.recreate = c.recreate0 = true; setOrdMode();
-        showOrdErr(`Alpaca won't change the time in force in place (${e.message}). You can cancel the order and place it again as ${c.tif.toUpperCase()} instead; nothing has changed yet.`);
+      // Alpaca can't change it in place (time in force, or the order is "accepted"): the confirmed change is
+      // made as a cancel & re-place instead, right away
+      const tifRefused = c.tifChanged && (e.status === 400 || e.status === 422) && !/accepted/i.test(e.message);
+      const acceptedRefused = e.status === 422 && /accepted/i.test(e.message);
+      if (!changed && (tifRefused || acceptedRefused)) {
+        c.recreate = c.recreate0 = true;
+        inPlaceRefused = e.message;
+      } else {
+        showOrdErr(`Alpaca refused the change (${e.message}). The order is unchanged.`);
+        $('ordGo').disabled = false; $('ordGo').textContent = 'Confirm change';
         return;
       }
-      if (e.status === 422 && /accepted/i.test(e.message)) {     // became (or still is) "accepted": offer cancel & re-place
-        c.recreate = c.recreate0 = true; setOrdMode();
-        showOrdErr(`Alpaca can't change it in place: ${e.message}. You can cancel it and place it again at the new price instead.`);
-        return;
-      }
-      showOrdErr(`Alpaca refused the change (${e.message}). The order is unchanged.`);
-      $('ordGo').disabled = false; $('ordGo').textContent = 'Confirm change';
     }
-    return;
+    if (!inPlaceRefused) return;
   }
   // cancel & re-place
   try {
     await api.cancelOrder(c.id);
   } catch (e) {
-    showOrdErr(`Alpaca refused to cancel the order (${e.message}). Nothing was changed.`);
+    showOrdErr(`${inPlaceRefused ? `Alpaca couldn't change it in place (${inPlaceRefused}) and refused to cancel it to place it again` : 'Alpaca refused to cancel the order'} (${e.message}). Nothing was changed.`);
     $('ordGo').disabled = false; $('ordGo').textContent = 'Confirm cancel & re-place';
     return;
   }
@@ -1958,7 +1969,7 @@ $('ordGo').addEventListener('click', async () => {
     const nb = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
     if (c.qtyChanged) nb.qty = String(c.qty);
     const res = await api.placeOrder(nb);
-    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `cancelled and placed again${c.convert ? ' as an OCO' : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
+    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
   } catch (e) {
     // put the original order back at its old price
     $('ordGo').textContent = 'Restoring…';
