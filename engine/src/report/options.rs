@@ -1448,25 +1448,24 @@ pub(super) fn natural_cell(a: &crate::analysis::Analysis, und: &str, legs: &[(St
     for (s, q) in legs {
         *held.entry(s.as_str()).or_insert(0.0) += q;
     }
-    let lines: Vec<String> = held
-        .iter()
-        .filter(|(_, q)| q.abs() > 1e-9)
-        .map(|(s, q)| {
-            let stock = *s == crate::interpret::STOCK;
-            let sym = if stock { und } else { *s };
-            let name = if stock { format!("{} sh", und) } else { crate::analysis::leg_label(s) };
-            let quote = latest_quote(a, sym);
-            let px = |k: &str| quote.and_then(|x| crate::jv::f(x, k)).filter(|x| *x > 0.0).map(|x| format!("${:.2}", x)).unwrap_or_else(|| "none".into());
-            let sz = |k: &str| quote.and_then(|x| crate::jv::f(x, k)).map(|x| format!(" ×{}", util::g(x))).unwrap_or_default();
-            let at = quote.and_then(|x| crate::reprice::ts(&crate::jv::s(x, "t"))).map(|t| {
-                let l = util::to_ny(&t);
-                let day = if l.date() == today { String::new() } else { format!("{} ", l.format("%a %m/%d")) };
-                format!(", {}{} ET", day, l.format("%-I:%M:%S %p"))
-            });
-            format!("{}{} {}: bid {}{}, ask {}{}{}", if *q > 0.0 { "+" } else { "" }, util::g(*q), name, px("bp"), sz("bs"), px("ap"), sz("as"), at.unwrap_or_default())
-        })
-        .collect();
-    Cell::FTip(v, format!("Each leg at its own latest quote (longs at the bid, shorts at the ask). Separate quotes, possibly from different moments: not a price for the whole order, which fills only when the whole position trades at its limit. {}", lines.join("; ")))
+    let mut rows = vec![json!(["Leg", "Bid", "Ask", "Quote time"])];
+    for (s, q) in held.iter().filter(|(_, q)| q.abs() > 1e-9) {
+        let stock = *s == crate::interpret::STOCK;
+        let sym = if stock { und } else { *s };
+        let name = if stock { format!("{} sh", und) } else { crate::analysis::leg_label(s) };
+        let quote = latest_quote(a, sym);
+        let side = |p: &str, z: &str| match quote.and_then(|x| crate::jv::f(x, p)).filter(|x| *x > 0.0) {
+            Some(px) => format!("${:.2}{}", px, quote.and_then(|x| crate::jv::f(x, z)).map(|n| format!(" ×{}", util::g(n))).unwrap_or_default()),
+            None => "none".into(),
+        };
+        let at = quote.and_then(|x| crate::reprice::ts(&crate::jv::s(x, "t"))).map(|t| {
+            let l = util::to_ny(&t);
+            let day = if l.date() == today { String::new() } else { format!("{} ", l.format("%a %m/%d")) };
+            format!("{}{} ET", day, l.format("%-I:%M:%S %p"))
+        });
+        rows.push(json!([format!("{}{} {}", if *q > 0.0 { "+" } else { "" }, util::g(*q), name), side("bp", "bs"), side("ap", "as"), at.unwrap_or_else(|| "–".into())]));
+    }
+    Cell::FTip(v, "Each leg at its own latest quote (longs at the bid, shorts at the ask). Separate quotes, possibly from different moments: not a price for the whole order, which fills only when the whole position trades at its limit.".into(), Value::Array(rows).to_string())
 }
 
 /// What a group's units (option contracts and shares of `und`) are worth closed at the natural.

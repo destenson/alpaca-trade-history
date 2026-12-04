@@ -127,6 +127,11 @@ input.rd-on { margin: 0 8px 0 0; vertical-align: -2px; cursor: pointer; }
   line-height: 1.4; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
   box-shadow: 0 6px 20px rgba(0,0,0,0.18); pointer-events: none; font-weight: 400; text-transform: none; letter-spacing: 0; }
 #tip[hidden] { display: none; }
+#tip:has(table) { max-width: 520px; }
+#tip table { width: auto; margin-top: 6px; font-size: 12px; }
+#tip th { position: static; cursor: default; padding: 3px 12px 3px 0; }
+#tip td { padding: 3px 12px 3px 0; }
+#tip tr:hover td { background: none; }
 /* tickers: link to Alpaca's trade page; the chart icon links to TradingView and previews a mini chart */
 a.tk { color: inherit; text-decoration: none; border-bottom: 1px dotted var(--muted); }
 /* an order's limit price: in the web app it opens the change-price popup; plain text elsewhere */
@@ -523,6 +528,14 @@ on(window, 'popstate', (e) => {
   let cur = null;
   function place(el) {
     box.textContent = el.dataset.tip; box.hidden = false; cur = el;
+    if (el.dataset.tipRows) {           // a small table under the note: header row first
+      const t = document.createElement('table');
+      JSON.parse(el.dataset.tipRows).forEach((r, i) => {
+        const tr = t.insertRow();
+        r.forEach((c) => { const x = document.createElement(i ? 'td' : 'th'); x.textContent = c; tr.appendChild(x); });
+      });
+      box.appendChild(t);
+    }
     const r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
     let x = Math.min(Math.max(8, r.left + r.width / 2 - b.width / 2), innerWidth - b.width - 8);
     let y = r.bottom + 8;

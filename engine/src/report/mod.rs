@@ -71,8 +71,8 @@ pub enum Cell {
     T(String, f64),
     /// text with a hover note
     Tip(String, String),
-    /// a number with a hover note
-    FTip(f64, String),
+    /// a number with a hover note and a small table under it: value, note, rows (JSON: header row first)
+    FTip(f64, String, String),
     /// an order's limit price: text, order id, reference prices (JSON) for the change-price popup
     Order(String, String, String),
     /// a number that also opens the order popup (P&L if filled): value, order id, popup JSON
@@ -86,7 +86,7 @@ impl Cell {
             Cell::F(x) => *x,
             Cell::I(i) => *i as f64,
             Cell::T(_, x) => *x,
-            Cell::FTip(x, _) => *x,
+            Cell::FTip(x, _, _) => *x,
             Cell::OrderF(x, _, _) => *x,
             _ => f64::NAN,
         }
@@ -437,8 +437,8 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
                     Cell::S(s) => s.clone(),
                     Cell::T(s, _) => s.clone(),
                     Cell::Tip(s, _) => s.clone(),
-                    Cell::FTip(x, _) if x.is_nan() => "–".into(),
-                    Cell::FTip(x, _) => py_float(*x),
+                    Cell::FTip(x, _, _) if x.is_nan() => "–".into(),
+                    Cell::FTip(x, _, _) => py_float(*x),
                     Cell::Order(s, _, _) => s.clone(),
                     Cell::OrderF(x, _, _) if x.is_nan() => "–".into(),
                     Cell::OrderF(x, _, _) => py_float(*x),
@@ -449,7 +449,7 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
                 Cell::F(x) if !x.is_nan() => py_float(*x),
                 Cell::I(i) => i.to_string(),
                 Cell::T(_, x) if !x.is_nan() => py_float(*x),
-                Cell::FTip(x, _) if !x.is_nan() => py_float(*x),
+                Cell::FTip(x, _, _) if !x.is_nan() => py_float(*x),
                 Cell::OrderF(x, _, _) if !x.is_nan() => py_float(*x),
                 _ => txt.clone(),
             };
@@ -478,7 +478,8 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
                 cur(&esc(&txt))
             };
             let html = match v {
-                Cell::Tip(_, note) | Cell::FTip(_, note) => format!("<span data-tip=\"{}\" tabindex=\"0\">{}</span>", esc(note), html),
+                Cell::Tip(_, note) => format!("<span data-tip=\"{}\" tabindex=\"0\">{}</span>", esc(note), html),
+                Cell::FTip(_, note, rows) => format!("<span data-tip=\"{}\" data-tip-rows=\"{}\" tabindex=\"0\">{}</span>", esc(note), esc(rows), html),
                 Cell::Order(_, id, refs) | Cell::OrderF(_, id, refs) if !id.is_empty() => format!(
                     "<button type=\"button\" class=\"ord-edit\" data-oid=\"{}\" data-ref=\"{}\" title=\"Change this order's limit price\">{}</button>",
                     esc(id), esc(refs), html),
