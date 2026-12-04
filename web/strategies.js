@@ -1117,11 +1117,11 @@ export function initStrategies(loadScript, acct) {
     const sm = cols.find((x) => x.name === 'mid')?.s;
     // one row per figure, one column per price (filled at your limit, at the mid, at the natural price)
     const rows = !st.chain ? [] : [
-      ['Net premium, per unit', cols.map((x) => (x.pos ? '' : dcTxt(x.net)))],
+      ['Premium', cols.map((x) => (x.pos ? '' : dcTxt(x.net)))],
       [`Total for ${st.qty}`, cols.map((x) => (x.pos ? '' : tot(x.net)))],
       ['Max profit', all(prof), 'gain'],
       ['Max loss', all(loss), 'loss'],
-      [`Breakeven${sm && sm.be.length > 1 ? 's' : ''} (${st.und || 'price'} at expiration)`, all((s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none'))],
+      [`Breakeven${sm && sm.be.length > 1 ? 's' : ''} (exp)`, all((s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none'))],
       ['Reward / risk', all(ror)],
     ];
     // a price at which the trade can't make money (a debit above what it can ever be worth, or a credit below
