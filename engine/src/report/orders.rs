@@ -915,7 +915,8 @@ impl<'a> Report<'a> {
         let nat = |x: &crate::analysis::OpenPos| x.qty * super::options::natural_px(a, &x.symbol, x.qty) * x.multiplier;
         // and at its model price (an option's last trade in the latest session, a stock at its latest price)
         let models = self.model_prices();
-        let model = |x: &crate::analysis::OpenPos| models.get(&x.symbol).map(|p| x.qty * p * x.multiplier).unwrap_or(f64::NAN);
+        // (options only: a stock has no model price, so its rows show –)
+        let model = |x: &crate::analysis::OpenPos| if x.is_option { models.get(&x.symbol).map(|p| x.qty * p * x.multiplier).unwrap_or(f64::NAN) } else { f64::NAN };
         let row = |x: &crate::analysis::OpenPos| {
             let b = basis(x);
             vec![
@@ -940,7 +941,7 @@ impl<'a> Report<'a> {
         if !st.rows.is_empty() {
             parts.push(format!(
                 "<figure class=\"card wide\"><h3>Open stock positions</h3><p class=\"sub\">Avg cost = fee-inclusive cost basis ÷ quantity from the ledger; “Broker avg” is Alpaca’s figure for comparison. Click Unrealized to close a position at a chosen profit.</p>{}</figure>",
-                table(&st, "t_pos", &["Unrealized", "P&L at natural", "P&L at model", "%"])
+                table(&{ st.drop_cols(&["P&L at model"]); st }, "t_pos", &["Unrealized", "P&L at natural", "%"])
             ));
         }
         parts.push(self.dividend_card());
