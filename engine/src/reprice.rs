@@ -183,6 +183,8 @@ pub struct Market {
     pub asof: Ts,
     pub valuation: Ts,
     pub underlyings: BTreeMap<String, Underlying>,
+    /// market closed: IVs from the contracts' last trades in the latest session (see ``trade_ivs``)
+    pub trade_iv: HashMap<String, (f64, &'static str)>,
 }
 
 pub fn next_open(now: &Ts) -> Ts {
@@ -269,7 +271,7 @@ pub fn market_state(
         }
         out.insert(sym, u);
     }
-    Market { is_open, asof: now, valuation, underlyings: out }
+    Market { is_open, asof: now, valuation, underlyings: out, trade_iv: HashMap::new() }
 }
 
 // --------------------------------------------------------------------------------------- legs
@@ -298,7 +300,11 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
     let qt = ts(&jv::s(q, "t")).unwrap_or(market.asof);
     let mut iv = None;
     let mut src = "";
-    if let (Some(b), Some(a), Some(r)) = (bid, ask, und.refp) {
+    if let Some((v, s)) = market.trade_iv.get(symbol).filter(|_| !market.is_open) {
+        iv = Some(*v);
+        src = s;
+    }
+    if let (Some(b), Some(a), Some(r)) = (bid.filter(|_| iv.is_none()), ask, und.refp) {
         let mid = (b + a) / 2.0;
         if (a - b) / mid <= WIDE {
             let t0 = qt.min(expiry_time(c.expiry));
@@ -331,6 +337,67 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
         0.5
     });
     Some(LegModel { symbol: symbol.to_string(), strike: c.strike, right: c.right, expiry: c.expiry, iv, iv_source: src, t: years(&market.valuation, c.expiry) })
+}
+
+/// While the market is closed: each contract's IV from its last trade in the latest session, solved at the
+/// stock's price in that trade's minute (``bars``: underlying -> regular-hours 1-minute closes of the latest
+/// session, [{t, c}]; ``trades``: contract -> {p, t}, every strike of the held and ordered expirations).
+/// A contract that didn't trade then takes the smile of the strikes that did (out-of-the-money side; straight
+/// lines between traded strikes); outside the traded strikes it gets nothing and keeps the usual rule.
+pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String]) -> HashMap<String, (f64, &'static str)> {
+    let mut out = HashMap::new();
+    let Some(tr) = jv::obj(Some(trades)) else { return out };
+    // (underlying, expiry) -> strike -> (call IV, put IV) from trades
+    let mut chains: HashMap<(String, NaiveDate), BTreeMap<i64, (f64, Option<f64>, Option<f64>)>> = HashMap::new();
+    let mut own: HashMap<String, f64> = HashMap::new();
+    let mut sess: HashMap<String, Option<(NaiveDate, Vec<(Ts, f64)>)>> = HashMap::new();
+    for (sym, t) in tr {
+        let Some(c) = parse_occ(sym) else { continue };
+        let Some(u) = market.underlyings.get(&c.underlying) else { continue };
+        let ses = sess.entry(c.underlying.clone()).or_insert_with(|| {
+            let mut b: Vec<(Ts, f64)> = jv::arr(bars.get(&c.underlying)).iter().filter_map(|b| Some((ts(&jv::s(b, "t"))?, jv::fpos(b, "c")?))).collect();
+            b.sort_by_key(|x| x.0);
+            let d = ny_date(&b.last()?.0);
+            b.retain(|x| ny_date(&x.0) == d);
+            Some((d, b))
+        });
+        let e = chains.entry((c.underlying.clone(), c.expiry)).or_default().entry((c.strike * 1000.0).round() as i64).or_insert((c.strike, None, None));
+        let (Some((d, b)), Some(p), Some(tt)) = (ses.as_ref(), jv::fpos(t, "p"), ts(&jv::s(t, "t"))) else { continue };
+        if ny_date(&tt) != *d || tt >= expiry_time(c.expiry) {
+            continue;
+        }
+        // the stock's close in that trade's minute; a trade after the last bar (recent bars can be missing on
+        // free plans) uses the session close
+        let i = b.partition_point(|x| x.0 <= tt);
+        let s0 = if i == 0 { None } else if tt > b[i - 1].0 + Duration::seconds(60) { u.close.or(Some(b[i - 1].1)) } else { Some(b[i - 1].1) };
+        let Some(s0) = s0 else { continue };
+        if let Some(v) = implied_vol(p, s0, c.strike, years(&tt, c.expiry), c.right) {
+            own.insert(sym.clone(), v);
+            if c.right == 'C' { e.1 = Some(v) } else { e.2 = Some(v) }
+        }
+    }
+    for sym in want {
+        let Some(c) = parse_occ(sym) else { continue };
+        if let Some(v) = own.get(sym) {
+            out.insert(sym.clone(), (*v, "last trade"));
+            continue;
+        }
+        let (Some(ch), Some(spot)) = (chains.get(&(c.underlying.clone(), c.expiry)), market.underlyings.get(&c.underlying).and_then(|u| u.spot)) else { continue };
+        let sm: Vec<(f64, f64)> = ch
+            .values()
+            .filter_map(|&(k, cv, pv)| {
+                let v = if k < spot { pv.or(cv) } else if k > spot { cv.or(pv) } else { match (cv, pv) { (Some(a), Some(b)) => Some((a + b) / 2.0), (a, b) => a.or(b) } };
+                v.map(|v| (k, v))
+            })
+            .collect();
+        if sm.len() < 2 || c.strike < sm[0].0 || c.strike > sm[sm.len() - 1].0 {
+            continue;
+        }
+        let j = sm.partition_point(|x| x.0 < c.strike).max(1);
+        let ((a, va), (b, vb)) = (sm[j - 1], sm[j]);
+        out.insert(sym.clone(), (va + (vb - va) * (c.strike - a) / (b - a), "smile of last trades"));
+    }
+    out
 }
 
 pub fn underlying_ivs(snapshots: &Value) -> HashMap<String, f64> {

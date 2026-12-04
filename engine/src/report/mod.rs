@@ -513,6 +513,10 @@ pub fn slug(parts: &[&str]) -> String {
     format!("{}_{}", head, &util::sha1_hex(&raw)[..8])
 }
 
+fn jv_keys(v: &serde_json::Value) -> Vec<String> {
+    v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+}
+
 pub fn when(m: &Market) -> String {
     if m.is_open {
         return "now".into();
@@ -751,6 +755,11 @@ impl<'a> Report<'a> {
             let mut m = rp::market_state(a.bundle.clock.as_ref(), Some(&a.bundle.stock_snapshots), &unds, &qt, &fb, &self.now);
             for u in m.underlyings.values_mut() {
                 u.realized_vol = a.bundle.intraday.get(&u.symbol).and_then(rp::realized_vol);
+            }
+            if !m.is_open {
+                let lt = &a.bundle.last_trades;
+                let want: Vec<String> = jv_keys(&a.bundle.option_snapshots);
+                m.trade_iv = rp::trade_ivs(&m, lt.get("bars").unwrap_or(&serde_json::Value::Null), lt.get("trades").unwrap_or(&serde_json::Value::Null), &want);
             }
             self.market = Some(m);
             self.market_ready = true;

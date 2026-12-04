@@ -30,6 +30,8 @@ pub struct Bundle {
     pub orders: Vec<Value>,
     pub stock_snapshots: Value,
     pub clock: Option<Value>,
+    /// market closed: {bars: underlying -> 1-minute closes of the latest session, trades: contract -> last trade}
+    pub last_trades: Value,
 }
 
 #[derive(Clone, Debug)]

@@ -271,6 +271,34 @@ fn unusable_quotes_fall_back() {
 }
 
 #[test]
+fn closed_market_uses_last_trade_ivs_and_their_smile() {
+    // made-up chain: the stock trades at 100.5 all afternoon, two puts trade at known IVs, quotes are wide
+    let bar_t = |m: u32| format!("2026-11-20T{:02}:{:02}:00Z", 19 + m / 60, m % 60);
+    let bars = json!({"XYZ": (0..60).map(|m| json!({"t": bar_t(m), "c": 100.5})).collect::<Vec<_>>()});
+    let t_tr = parse_ts("2026-11-20T19:30:20Z").unwrap();
+    let px = |k: f64, iv: f64| rp::bs(100.5, k, rp::years(&t_tr, date_ymd(2026, 11, 23)), iv, 'P');
+    let trades = json!({"XYZ261123P00105000": {"p": px(105.0, 0.5), "t": "2026-11-20T19:30:20Z"},
+                        "XYZ261123P00097500": {"p": px(97.5, 0.6), "t": "2026-11-20T19:30:20Z"},
+                        "XYZ261123P00090000": {"p": 0.05, "t": "2026-11-19T19:30:20Z"}});
+    let snaps = json!({"default": {"XYZ": stock(100.0, 101.0, "2026-11-21T00:30:00Z", &["@", "T"])}});
+    let mut m = market(&clock_closed(), &snaps, &["XYZ"], HashMap::new());
+    let want: Vec<String> = ["XYZ261123P00105000", "XYZ261123P00097500", "XYZ261123P00100000", "XYZ261123P00090000"].iter().map(|s| s.to_string()).collect();
+    m.trade_iv = rp::trade_ivs(&m, &bars, &trades, &want);
+    let iv = |s: &str| m.trade_iv.get(s).copied();
+    assert!((iv("XYZ261123P00105000").unwrap().0 - 0.5).abs() < 1e-3 && iv("XYZ261123P00105000").unwrap().1 == "last trade");
+    assert!((iv("XYZ261123P00097500").unwrap().0 - 0.6).abs() < 1e-3);
+    let mid = iv("XYZ261123P00100000").unwrap();
+    assert!((mid.0 - (0.6 - 0.1 / 3.0)).abs() < 1e-3 && mid.1 == "smile of last trades");
+    assert!(iv("XYZ261123P00090000").is_none());   // traded only before the latest session, outside the traded strikes
+    let wide = json!({"latestQuote": {"bp": 1.0, "ap": 4.0}, "impliedVolatility": 2.0});
+    let lm = rp::calibrate("XYZ261123P00105000", &wide, &m.underlyings["XYZ"], &m, None).unwrap();
+    assert!(lm.iv_source == "last trade" && (lm.iv - 0.5).abs() < 1e-3);
+    // the same contract with the market open keeps the usual rule
+    m.is_open = true;
+    assert_eq!(rp::calibrate("XYZ261123P00105000", &wide, &m.underlyings["XYZ"], &m, None).unwrap().iv_source, "Alpaca IV");
+}
+
+#[test]
 fn trading_day_clock_skips_weekends_and_holidays() {
     let fri_close = from_ny(date_ymd(2026, 11, 20), 16, 0, 0);
     let mon_open = from_ny(date_ymd(2026, 11, 23), 9, 30, 0);

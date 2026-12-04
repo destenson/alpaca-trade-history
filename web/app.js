@@ -555,6 +555,75 @@ async function addFairValueData(api, b, prev, barStart) {
   return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done] };
 }
 
+// While the market is closed: the option underlyings' regular-hours 1-minute closes in their latest session
+// and the last trade of every strike in the held and ordered expirations, so the engine takes each leg's IV
+// from its last trade, as the strategy explorer's model value does. Kept until the next open; fetched again
+// (at most once a minute) only while the session's last bars may still be missing (free plans can't query
+// the latest 15 minutes).
+const nyDayOf = (ms) => new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+const nyMinOf = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number); return (h % 24) * 60 + m; };
+async function lastTradeData(api, clock, optSyms, prev) {
+  if (!clock || clock.is_open || !clock.next_open) return null;
+  const today = nyDayOf(Date.now());
+  const exps = {};
+  for (const sym of optSyms) {
+    const m = OCC.exec(sym);
+    const exp = m && `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`;
+    if (exp && exp >= today) (exps[m[1]] ||= new Set()).add(exp);
+  }
+  const unds = Object.keys(exps).sort();
+  if (!unds.length) return null;
+  const key = JSON.stringify(unds.map((u) => [u, [...exps[u]].sort()]));
+  const p = prev?.last_trades;
+  if (p && p.until === clock.next_open && p.key === key && (p.complete || Date.now() - p.at < 60e3)) return p;
+  step('Market closed: loading the options\' last trades and the stock prices at those times…');
+  const start = iso(new Date(Date.now() - 6 * 864e5));
+  const pullBars = async (feed, end) => {
+    const out = {};
+    const params = { symbols: unds.join(','), timeframe: '1Min', start, end: iso(end), limit: 10000, feed };
+    for (let i = 0; i < 50; i++) {
+      const r = await api.get(`${DATA}/v2/stocks/bars`, params);
+      for (const [sym, bars] of Object.entries(r.bars || {})) (out[sym] ||= []).push(...bars);
+      if (!r.next_page_token) break;
+      params.page_token = r.next_page_token;
+    }
+    return out;
+  };
+  let raw = {}, end = new Date(Date.now() - 16 * 6e4);
+  try { raw = await pullBars(undefined, end); }
+  catch (_) { end = new Date(); try { raw = await pullBars('iex', end); } catch (_) { raw = {}; } }
+  const bars = {};
+  let complete = true;
+  for (const [sym, rows] of Object.entries(raw)) {
+    const reg = rows.map((b) => [Date.parse(b.t), +b.c]).filter(([t, c]) => Number.isFinite(t) && c > 0 && nyMinOf(t) >= 570 && nyMinOf(t) < 960).sort((a, b) => a[0] - b[0]);
+    if (!reg.length) continue;
+    const session = nyDayOf(reg[reg.length - 1][0]);
+    bars[sym] = reg.filter(([t]) => nyDayOf(t) === session).map(([t, c]) => ({ t: new Date(t).toISOString(), c }));
+    if (nyDayOf(end.getTime()) === session && nyMinOf(end.getTime()) < 960) complete = false;
+  }
+  const trades = {};
+  for (const und of unds) {
+    for (const exp of exps[und]) {
+      const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
+      for (const feed of [undefined, 'indicative']) {
+        try {
+          const params = { expiration_date: exp, limit: 1000, feed };
+          for (let i = 0; i < 20; i++) {
+            const r = await api.get(url, params);
+            for (const [sym, sn] of Object.entries(r.snapshots || {})) {
+              if (sn?.latestTrade?.p > 0 && sn.latestTrade.t) trades[sym] = { p: +sn.latestTrade.p, t: sn.latestTrade.t };
+            }
+            if (!r.next_page_token) break;
+            params.page_token = r.next_page_token;
+          }
+          break;
+        } catch (_) { /* try the indicative feed, else leave this expiration out */ }
+      }
+    }
+  }
+  return { until: clock.next_open, key, at: Date.now(), complete, bars, trades };
+}
+
 async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const orderOpts = orderOptionSymbols(orders);
   const orderUnds = [...orderOpts].map((s) => OCC.exec(s)[1]);
@@ -579,7 +648,8 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   } else {
     try { clock = await api.clock(); } catch (_) { clock = null; }
   }
-  return { option_snapshots, prices, clock, stock_snapshots };
+  const last_trades = await lastTradeData(api, clock, openOpts, prev);
+  return { option_snapshots, prices, clock, stock_snapshots, last_trades };
 }
 
 // mode: 'full' (no cache / forced), 'update' (download only what's new), 'closed' (market closed since the
@@ -623,6 +693,8 @@ async function fetchBundle(creds, benchmarks, force = false) {
         b.bars = { ...b.bars, ...await api.dailyBars(needBars, b.barStart) };
         b.barsTried = [...tried, ...needBars];
       }
+      const optSyms = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders)])];
+      b.last_trades = await lastTradeData(api, b.clock, optSyms, cache);
       await addIntraday(api, b);
       const fv = await addFairValueData(api, b, cache, b.barStart);
       await saveCache(creds, { ...b, ...fv, savedAt: cache.savedAt });
@@ -930,7 +1002,7 @@ function autoRefresh() {
 let liveBusy = false;
 // The bundle as JSON: the history part (activities, bars, equity history...) only changes on a full
 // refresh, so its text is kept and the live part (positions, orders, quotes, clock) is spliced in.
-const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock'];
+const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock', 'last_trades'];
 let histJson = { acts: null, bars: null, text: '' };
 function bundleJson(b) {
   if (histJson.acts !== b.activities || histJson.bars !== b.bars) {
@@ -1001,7 +1073,7 @@ function bundleSig(b) {
     (b.positions || []).map((p) => [p.symbol, p.qty, p.current_price]),
     Object.entries(b.option_snapshots || {}).map(([k, v]) => [k, q(v)]),
     Object.entries(b.stock_snapshots || {}).map(([f, book]) => [f, Object.entries(book || {}).map(([k, v]) => [k, v?.latestTrade?.p, v?.dailyBar?.c])]),
-    b.prices, (b.activities || []).length, b.clock?.is_open,
+    b.prices, (b.activities || []).length, b.clock?.is_open, b.last_trades?.at,
   ]);
 }
 let lastSig = null;

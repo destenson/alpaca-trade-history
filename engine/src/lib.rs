@@ -58,6 +58,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         orders: arr("orders"),
         stock_snapshots: obj_or_empty("stock_snapshots"),
         clock: opt("clock"),
+        last_trades: obj_or_empty("last_trades"),
     }
 }
 
