@@ -528,13 +528,26 @@ export function initStrategies(loadScript, acct) {
   const hasOpts = new Map();   // symbol -> true/false, or a pending promise
   async function optionable(sym) {
     if (!hasOpts.has(sym)) {
-      const api = acct.api();
-      if (!api) return false;
-      hasOpts.set(sym, api.get(`${api.base}/v2/assets/${encodeURIComponent(sym)}`)
-        .then((a) => Array.isArray(a?.attributes) && a.attributes.includes('has_options'))
-        .catch(() => { hasOpts.delete(sym); return false; }));
+      if (!acct.api()) return false;
+      hasOpts.set(sym, asset(sym).then((a) => {
+        if (!a) hasOpts.delete(sym);
+        return Array.isArray(a?.attributes) && a.attributes.includes('has_options');
+      }));
     }
     return hasOpts.get(sym);
+  }
+  const assets = new Map();   // symbol -> pending promise of Alpaca's asset (null when the lookup failed)
+  function asset(sym) {
+    if (!assets.has(sym)) {
+      const api = acct.api();
+      if (!api) return Promise.resolve(null);
+      assets.set(sym, api.get(`${api.base}/v2/assets/${encodeURIComponent(sym)}`).catch(() => { assets.delete(sym); return null; }));
+    }
+    return assets.get(sym);
+  }
+  // The company name first in a symbol chip's tooltip, once Alpaca's asset lookup returns it.
+  function nameChip(b, sym) {
+    asset(sym).then((a) => { if (a?.name) b.title = b.title ? `${a.name}\n${b.title}` : a.name; });
   }
   async function heldUnderlyings() {
     const out = new Set();
@@ -557,6 +570,7 @@ export function initStrategies(loadScript, acct) {
       $('sActive').replaceChildren(...syms.map(({ symbol: s, volume }) => {
         const b = el('button', { type: 'button', class: 'chip small', text: s });
         b.title = `${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`;
+        nameChip(b, s);
         b.setAttribute('aria-pressed', String(s === st.und));
         b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
         return b;
@@ -576,6 +590,7 @@ export function initStrategies(loadScript, acct) {
       if (posN[s]) { b.append(el('span', { class: 'sbadge pos', text: String(posN[s]) })); tip.push(`${posN[s]} open option position${posN[s] > 1 ? 's' : ''}`); }
       if (counts[s]) { b.append(el('span', { class: 'sbadge', text: String(counts[s]) })); tip.push(`${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`); }
       if (tip.length) b.title = tip.join(', ');
+      nameChip(b, s);
       b.setAttribute('aria-pressed', String(s === st.und));
       b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
       return b;
