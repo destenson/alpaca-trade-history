@@ -84,7 +84,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let sh = share::make_shareable(&a, notional);
     let shared = report::Report::new(&sh, now, generated).to_html();
     let summary = a.stats.as_ref().map(|s| {
-        json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd),
+        json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(a.unrealized()),
                "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
     });
     // what today's purchases and open orders require at today's close, for the order popup's Reg T warning

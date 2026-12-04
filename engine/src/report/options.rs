@@ -168,22 +168,29 @@ impl<'a> Report<'a> {
             }
             let mut tb = Tbl::new(&["Underlying", "Positions", "Start", "Total P&L", "Path"]);
             if !self.share {
-                tb = tb.f("Total P&L", super::fm(true, 2));
+                tb.cols.insert(4, "Unrealized".to_string());
+                tb = tb.f("Total P&L", super::fm(true, 2)).f("Unrealized", super::fm(true, 2));
             }
             for rows in by.values() {
                 let p: f64 = rows.iter().map(|r| r.pnl).sum();
                 let start = rows.iter().map(|r| r.open_time).min().unwrap();
-                tb.push(vec![
+                let mut row = vec![
                     Cell::s(&rows[0].underlying),
                     Cell::I(rows.len() as i64),
                     Cell::s(iso(&start)),
                     if self.share { Cell::s(if p > 0.0 { "gain" } else if p < 0.0 { "loss" } else { "flat" }) } else { Cell::F(p) },
                     Cell::s(rows.iter().map(|r| r.legs.as_str()).collect::<Vec<_>>().join("  →  ")),
-                ]);
+                ];
+                if !self.share {
+                    // what the chain's still-open positions are up or down now; – once the whole chain is closed
+                    let open: Vec<&&ComboRow> = rows.iter().filter(|r| r.is_open).collect();
+                    row.insert(4, Cell::F(if open.is_empty() { f64::NAN } else { open.iter().map(|r| r.unrealized_pnl).sum() }));
+                }
+                tb.push(row);
             }
             parts.push(format!(
                 "<figure class=\"card wide\"><h3>Roll chains</h3><p class=\"sub\">A position opened within the window of closing another on the same underlying is treated as a roll.</p>{}</figure>",
-                table(&tb, "t_rolls", &["Total P&L"])
+                table(&tb, "t_rolls", &["Total P&L", "Unrealized"])
             ));
         }
 

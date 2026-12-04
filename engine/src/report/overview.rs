@@ -53,6 +53,9 @@ impl<'a> Report<'a> {
                 ("Win rate".into(), pct(win, false, 0), format!("{} closed lots · PF {}", t.len(), num(profit_factor(&pnl), 2))),
             ];
             if !self.share {
+                // what the open positions are up or down now, beside the total it is part of
+                let n = a.open_positions.iter().filter(|p| p.qty != 0.0).count();
+                tiles.insert(2, ("Unrealized P&L".into(), money(a.unrealized(), true, 0), format!("{} open position{} at quote mids", n, if n == 1 { "" } else { "s" })));
                 // what today's purchases and open orders require at the close under Reg T, as on the Reg T tab
                 tiles.extend(self.regt_tiles().into_iter().take(2));
             }
@@ -90,11 +93,10 @@ impl<'a> Report<'a> {
         let start = e.dates[0];
         let tt: Vec<_> = a.trades.iter().filter(|t| util::ny_date(&t.close_time) >= start).collect();
         let cs = &a.cash_summary;
-        let unreal_v: Vec<f64> = a.open_positions.iter().map(|p| p.unrealized_pl).filter(|v| !v.is_nan()).collect();
         let mut items: Vec<(String, f64)> = vec![
             ("Stocks realized".into(), tt.iter().filter(|t| !t.is_option).map(|t| t.pnl).sum()),
             ("Options realized".into(), tt.iter().filter(|t| t.is_option).map(|t| t.pnl).sum()),
-            ("Unrealized".into(), if unreal_v.is_empty() { 0.0 } else { unreal_v.iter().sum() }),
+            ("Unrealized".into(), a.unrealized()),
             ("Dividends".into(), cs.income),
             ("Margin interest".into(), cs.interest),
         ];
@@ -218,12 +220,15 @@ impl<'a> Report<'a> {
         let pnl_col = if self.share { format!("P&L on {}", money(self.notional, false, 0)) } else { "P&L on your deposits".to_string() };
         let mut tb = Tbl::new(&["", "Total return", "Annualized", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]);
         tb.cols.push(pnl_col);
+        if !self.share {
+            tb.cols.push("Unrealized".to_string());
+        }
         let mut all = vec![("Portfolio".to_string(), st)];
         for (k, v) in &a.bench_stats {
             all.push((k.clone(), v));
         }
-        for (name, s) in all {
-            tb.push(vec![
+        for (i, (name, s)) in all.into_iter().enumerate() {
+            let mut row = vec![
                 Cell::s(name),
                 Cell::s(pct(s.total_return, true, 1)),
                 Cell::s(pct(s.cagr, true, 1)),
@@ -233,7 +238,12 @@ impl<'a> Report<'a> {
                 Cell::s(pct(s.max_dd, false, 1)),
                 Cell::s(num(s.calmar, 2)),
                 Cell::s(money(s.pnl, true, 2)),
-            ]);
+            ];
+            if !self.share {
+                // only the portfolio has open positions: a benchmark is one holding, all of it unrealized
+                row.push(Cell::s(if i == 0 { money(a.unrealized(), true, 2) } else { "–".into() }));
+            }
+            tb.push(row);
         }
         parts.push(format!(
             "<figure class=\"card wide\"><h3>Risk & return summary</h3><p class=\"sub\">Benchmarks are run with your exact deposit dates and amounts. Short histories make annualized numbers noisy – read them as direction, not forecast.</p>{}</figure>",

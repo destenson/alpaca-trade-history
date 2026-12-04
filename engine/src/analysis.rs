@@ -151,6 +151,12 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// What the open positions are up or down now (market value at quote mids − cost basis), summed: the
+    /// Overview waterfall's Unrealized bar, also shown beside every total P&L.
+    pub fn unrealized(&self) -> f64 {
+        self.open_positions.iter().map(|p| p.unrealized_pl).filter(|v| !v.is_nan()).sum()
+    }
+
     /// The cash a close of `legs` (symbol, signed held qty) is measured against, so every popup and table
     /// agrees: contracts that filled together are one cost group, whenever each is exited. For each group
     /// the close touches: the group's total cash in, less what its already-closed legs made, less today's
