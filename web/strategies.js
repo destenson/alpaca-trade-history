@@ -80,6 +80,66 @@ export function smileCdf(sm, spot, t, x) {
   const vega = spot * Math.exp(-d1 * d1 / 2) / Math.sqrt(2 * Math.PI) * Math.sqrt(t);
   return Math.min(1, Math.max(0, ncdf(-d2) + vega * slope));
 }
+/** The volatility at which Black-Scholes (no rate) gives `price`, by bisection; null when the price is outside
+ *  what any volatility gives (below intrinsic value, or above the stock or strike). */
+export function impliedVol(price, s, k, t, right) {
+  if (!(price > 0) || !(s > 0) || !(t > 0)) return null;
+  const lo0 = right === 'C' ? Math.max(s - k, 0) : Math.max(k - s, 0), hi0 = right === 'C' ? s : k;
+  if (price <= lo0 + 1e-9 || price >= hi0) return null;
+  let lo = 1e-4, hi = 5;
+  if (bs(s, k, t, hi, right, 0) < price) return null;
+  for (let i = 0; i < 100; i++) {
+    const m = (lo + hi) / 2;
+    if (bs(s, k, t, m, right, 0) < price) lo = m; else hi = m;
+    if (hi - lo < 1e-6) break;
+  }
+  return (lo + hi) / 2;
+}
+const nyDay = (ms) => new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+const nyMin = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number); return (h % 24) * 60 + m; };
+/** Expiration close (16:00 New York) of an expiration date, as a time. */
+export function expClose(exp) {
+  const noon = Date.parse(exp + 'T12:00:00Z');
+  return noon + (16 * 60 - nyMin(noon)) * 6e4;
+}
+/** Model value of every contract of one expiration (`quotes` gains model, miv, msrc): Black-Scholes at the
+ *  stock price `spot` now, with the volatility its last trade implies when that trade was in the latest
+ *  session `mb.session` (solved at the stock's price in that trade's minute, from `mb.bars`, [time, close]
+ *  in order). A contract that didn't trade then takes the volatility the smile of the ones that did gives
+ *  its strike, between the lowest and highest traded strikes; beyond them it has no model value. */
+export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
+  const ks = [...new Set([...chain.C.keys(), ...chain.P.keys()])].sort((a, b) => a - b);
+  const exp = (() => { for (const t of ['C', 'P']) for (const sym of chain[t].values()) { const m = OCC.exec(sym); if (m) return `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`; } return null; })();
+  if (!exp) return;
+  const close = expClose(exp);
+  const stockAt = (t) => {
+    const b = mb?.bars || [];
+    let lo = 0, hi = b.length - 1, best = null;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (b[m][0] <= t) { best = b[m][1]; lo = m + 1; } else hi = m - 1; }
+    return best;
+  };
+  const tiv = (t, k) => {
+    const x = quotes[chain[t].get(k)];
+    if (!x) return null;
+    x.tiv = null;
+    const tt = Date.parse(x.last?.t || '');
+    if (!(x.last?.p > 0) || !Number.isFinite(tt) || !mb?.session || nyDay(tt) !== mb.session) return null;
+    const s0 = stockAt(tt);
+    if (!s0) return null;
+    x.tiv = impliedVol(x.last.p, s0, k, Math.max(close - tt, 6e4) / (365 * 864e5), t);
+    return x.tiv;
+  };
+  const sm = smile(ks.map((k) => [k, chain.C.has(k) ? tiv('C', k) : null, chain.P.has(k) ? tiv('P', k) : null]), spot);
+  const T = Math.max(close - now, 6e4) / (365 * 864e5);
+  for (const t of ['C', 'P']) for (const [k, sym] of chain[t]) {
+    const x = quotes[sym];
+    if (!x) continue;
+    const inside = sm.length > 1 && k >= sm[0][0] && k <= sm[sm.length - 1][0];
+    x.miv = x.tiv || (inside ? volAt(sm, k) : null);
+    x.msrc = x.tiv ? 'trade' : x.miv ? 'smile' : null;
+    x.model = x.miv ? bs(spot, k, T, x.miv, t, 0) : null;
+  }
+}
 const intrinsic = (t, k, x) => (t === 'C' ? Math.max(x - k, 0) : Math.max(k - x, 0));
 const gcd = (a, b) => (b ? gcd(b, a % b) : Math.abs(a));
 
@@ -232,7 +292,7 @@ export function initStrategies(loadScript, acct) {
     for (const [sym, s] of rows) {
       const bid = +s?.latestQuote?.bp, ask = +s?.latestQuote?.ap;
       q[sym] = { bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, iv: +s?.impliedVolatility > 0 ? +s.impliedVolatility : null,
-        t: s?.latestQuote?.t || null };
+        t: s?.latestQuote?.t || null, last: s?.latestTrade?.p > 0 ? { p: +s.latestTrade.p, t: s.latestTrade.t } : null };
     }
     return q;
   }
@@ -247,9 +307,43 @@ export function initStrategies(loadScript, acct) {
       st.quotes[sym] = { ...old, bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, t: q?.t || old.t || null };
     }
   }
+  // the stock's latest print on any feed, after-hours and overnight included (the overnight feed comes back
+  // empty without a subscription for it); the usual price when there's none
   async function loadSpot(und) {
-    const p = await acct.api().latestPrices([und]);
+    const api = acct.api();
+    const books = await Promise.all([api.stockSnapshots([und]), api.stockSnapshots([und], 'overnight')].map((p) => p.catch(() => ({}))));
+    let best = null;
+    for (const b of books) { const tr = b?.[und]?.latestTrade; if (tr?.p > 0 && (!best || Date.parse(tr.t) > Date.parse(best.t))) best = tr; }
+    if (best) return +best.p;
+    const p = await api.latestPrices([und]);
     return p[und] || null;
+  }
+  // the stock's regular-hours 1-minute closes in its latest session ([time, close] in order), for the price
+  // at the minute of an option's last trade; cached for a minute
+  async function loadMinuteBars(und) {
+    const c = st.mbars;
+    if (c && c.und === und && Date.now() - c.at < 60e3) return c;
+    const api = acct.api();
+    const start = new Date(Date.now() - 6 * 864e5).toISOString();
+    const pull = async (feed, end) => {
+      const out = [];
+      let token;
+      for (let i = 0; i < 20; i++) {
+        const r = await api.get(`${acct.data}/v2/stocks/bars`, { symbols: und, timeframe: '1Min', start, end, limit: 10000, feed, page_token: token });
+        out.push(...(r?.bars?.[und] || []));
+        token = r?.next_page_token;
+        if (!token) break;
+      }
+      return out;
+    };
+    let raw;
+    // free plans can't query the last 15 minutes of SIP data: end 16 minutes ago, else the IEX feed to now
+    try { raw = await pull(undefined, new Date(Date.now() - 16 * 6e4).toISOString()); }
+    catch (_) { raw = await pull('iex', new Date().toISOString()).catch(() => []); }
+    const bars = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && nyMin(t) >= 570 && nyMin(t) < 960).sort((a, b) => a[0] - b[0]);
+    const session = bars.length ? nyDay(bars[bars.length - 1][0]) : null;
+    st.mbars = { und, at: Date.now(), session, bars: bars.filter(([t]) => nyDay(t) === session) };
+    return st.mbars;
   }
 
   // ------------------------------------------------------------------ chooser
@@ -1214,7 +1308,10 @@ export function initStrategies(loadScript, acct) {
     if (id === 'put-fly') return out.filter((x) => eq(x[0] - x[1], x[1] - x[2]));
     return out;
   }
-  function scanExp(exp, quotes, spot) {
+  // `closed`: the market is closed, so each contract is priced at its model value (its last trade in the
+  // latest session, at the stock's price now) instead of the mid of a quote that can be very wide by now,
+  // and the smile is the one those trades imply; the mid where a contract has no model value
+  function scanExp(exp, quotes, spot, closed) {
     const chain = st.chain[exp];
     // time to the expiration's close, to the minute (whole days are off by up to half a day: a lot for a short expiration)
     const T = Math.max((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5, 0.5) / 365;
@@ -1224,7 +1321,9 @@ export function initStrategies(loadScript, acct) {
     const all = [...chain.C.keys()].sort((a, b) => a - b);
     if (!all.length) return [];
     const atm = nearest(all, spot);
-    const iv = q('C', atm)?.iv || q('P', atm)?.iv;
+    const ivOf = (x) => (closed ? x?.miv || x?.iv : x?.iv);
+    const pxOf = (x) => (closed && x.model > 0 ? x.model : (x.bid + x.ask) / 2);
+    const iv = ivOf(q('C', atm)) || ivOf(q('P', atm));
     if (!iv) return [];
     const sig = iv * Math.sqrt(T);
     // strikes quoted on both sides within two standard deviations, thinned to at most SCAN_STRIKES
@@ -1238,7 +1337,7 @@ export function initStrategies(loadScript, acct) {
     }
     // the market's smile: every strike's own IV (chance of profit and expected P/L price each strike at its
     // own IV, not the at-the-money one for all)
-    const sm = smile(all.map((k) => [k, q('C', k)?.iv, chain.P.has(k) ? q('P', k)?.iv : null]), spot);
+    const sm = smile(all.map((k) => [k, ivOf(q('C', k)), chain.P.has(k) ? ivOf(q('P', k)) : null]), spot);
     const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t, 0);   // expected payoff per share
     const cdf = (x) => smileCdf(sm, spot, T, x);
     const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
@@ -1250,12 +1349,12 @@ export function initStrategies(loadScript, acct) {
           const sign = side === 'buy' ? 1 : -1;
           // defined risk: every sold call and every sold put is covered by a bought one
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
-          // priced at the mid; the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
+          // priced at the mid (the model value when closed); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
           // width as a share of its mid, for the Natural, Spread and Max spread figures
           let net = 0, nat = 0, exp0 = 0, wide = 0;
           const legs = s0.legs.map((l, i) => {
             const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
-            net += r * mid; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
+            net += r * pxOf(x); nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
           });
@@ -1300,14 +1399,21 @@ export function initStrategies(loadScript, acct) {
   };
   async function runScan() {
     if (!st.chain || !st.spot) return;
-    const run = ++sc.run, und = st.und, spot = st.spot;
+    const run = ++sc.run, und = st.und;
+    let spot = st.spot;
     // the DTE range limits which expirations are downloaded (in trading sessions, as the DTE column)
     const lim = scanLimits();
     const exps = Object.keys(st.chain).sort().filter((e) => dteIn(sessionsTo(e), lim));
     if (!exps.length) { $('scStatus').textContent = `No ${und} expiration within that DTE range.`; return; }
     $('scRun').disabled = true; $('scStop').hidden = false;
     sc.qcache = {};                           // fresh quotes on every scan
-    let rows = [], done = 0;
+    let rows = [], done = 0, closed = false, mb = null;
+    try { closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: price at the mid */ }
+    if (closed) {
+      try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
+      try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ }
+    }
+    let modeled = 0, quoted = 0;
     const keepTop = () => { if (rows.length > SCAN_POOL * 2) { rows.sort((a, b) => b.ev - a.ev); rows.length = SCAN_POOL; } };
     try {
       for (const exp of exps) {
@@ -1316,7 +1422,11 @@ export function initStrategies(loadScript, acct) {
         const quotes = await loadQuotes(und, exp);
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
-        rows.push(...scanExp(exp, quotes, spot));
+        if (closed) {
+          modelExp(st.chain[exp], quotes, spot, mb);
+          for (const x of Object.values(quotes)) if (x.bid > 0 && x.ask > 0) { quoted++; if (x.model > 0) modeled++; }
+        }
+        rows.push(...scanExp(exp, quotes, spot, closed));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
       }
@@ -1324,7 +1434,10 @@ export function initStrategies(loadScript, acct) {
       if (rows.length > SCAN_POOL) rows.length = SCAN_POOL;
       rows.forEach((r, i) => { r.rank = i + 1; });   // the fixed rank: by expected P/L
       sc.rows = rows;
-      sc.about = `${und} over ${exps.length} expirations, priced at the mid, quotes as of ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+      const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      sc.about = closed
+        ? `${und} over ${exps.length} expirations, market closed: priced at the model value from each contract's last trade in the ${mb?.session ? `${new Date(mb.session + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })} ` : ''}session at ${und} $${spot.toFixed(2)} (${modeled.toLocaleString()} of ${quoted.toLocaleString()} quoted contracts; the mid for the rest), as of ${at}`
+        : `${und} over ${exps.length} expirations, priced at the mid, quotes as of ${at}`;
       renderScan();
     } catch (e) {
       if (run === sc.run) $('scStatus').textContent = `Scan failed: ${e.message || e}`;

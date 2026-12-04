@@ -64,8 +64,12 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         live bid and ask. Chance of profit and expected P/L use the distribution of the price at expiration that the
         market's own prices imply, with no drift: each strike at its own implied volatility (the smile: puts below the price, calls
         above it), so out-of-the-money strikes count at what the market charges for them. Expected P/L is then close to zero at the
-        mid: what's left is mostly bid/ask noise, so treat the ranking as a starting point. Prices are at the mid; Natural is
-        the net at the natural price (buy at the ask, sell at the bid) and Spread is what that costs over the mid, per contract. Spread % and Max spread
+        mid: what's left is mostly bid/ask noise, so treat the ranking as a starting point. Prices are at the mid. When the market
+        is closed, quotes can be very wide, so each contract is priced at its model value instead: Black-Scholes at the stock's latest
+        price (after-hours and overnight included) with the volatility its last trade in the latest session implies (at the stock's
+        price in that trade's minute); a contract that didn't trade then takes the volatility of the ones that did around its strike,
+        and the mid only beyond them. Either way, Natural is
+        the net at the natural price (buy at the ask, sell at the bid) and Spread is what that costs over that price, per contract. Spread % and Max spread
         compare each leg's bid/ask width with its mid, averaged over the legs. Reward/risk marked * caps the reward at a 10% move in the underlying per trading session, up or down, compounded to
         expiration (unlimited profit, or a best case beyond that range); Max profit stays uncapped. Outlook compares the average P/L at expiration after moves up of half to two standard deviations (at that implied volatility) with the same moves down: bullish or bearish when one side beats the other by at least a third of how much the moves change the P/L, otherwise neutral if it does best with no move, volatile if a big move helps. Min and Max DTE also limit which expirations a scan downloads. Filters and the two checkboxes apply right away, without a
         new scan. # is the rank by expected P/L, fixed for the scan (click its header for that order).
