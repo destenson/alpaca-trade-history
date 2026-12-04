@@ -131,7 +131,7 @@ impl<'a> Report<'a> {
         let sy = &a.symbols;
         if !sy.is_empty() {
             let mut s2: Vec<_> = sy.iter().filter(|r| r.trades > 0.0).collect();
-            s2.sort_by(|x, y| x.realized.partial_cmp(&y.realized).unwrap_or(std::cmp::Ordering::Equal));
+            s2.sort_by(|x, y| util::fcmp(x.realized, y.realized));
             let data = vec![json!({"type": "bar", "orientation": "h", "y": s2.iter().map(|r| r.underlying.clone()).collect::<Vec<_>>(),
                 "x": jvec(&s2.iter().map(|r| r.realized).collect::<Vec<_>>(), 2),
                 "marker": {"color": s2.iter().map(|r| pn(r.realized)).collect::<Vec<_>>()}, "showlegend": false,
@@ -145,7 +145,7 @@ impl<'a> Report<'a> {
             parts.push(self.fig("f_bysym", data, json!({"xaxis": {"tickprefix": "$"}, "margin": {"l": 84}}), (22 * s2.len() as i64 + 60).max(300), "", "Realized P&L by underlying", &sub, false));
             let mut s3: Vec<_> = s2.iter().filter(|r| r.bhc_pnl.is_some()).collect();
             if !s3.is_empty() {
-                s3.sort_by(|x, y| x.edge_closed.unwrap().partial_cmp(&y.edge_closed.unwrap()).unwrap_or(std::cmp::Ordering::Equal));
+                s3.sort_by(|x, y| util::fcmp(x.edge_closed.unwrap(), y.edge_closed.unwrap()));
                 let ys: Vec<String> = s3.iter().map(|r| r.underlying.clone()).collect();
                 let data = vec![
                     json!({"type": "bar", "orientation": "h", "name": "Your realized P&L", "y": ys, "x": jvec(&s3.iter().map(|r| r.realized).collect::<Vec<_>>(), 2), "marker": {"color": S[0]}}),

@@ -86,7 +86,7 @@ pub fn exact_expiry(legs: &[LegIn], shares: f64, share_cost: f64) -> (Vec<f64>, 
     let slope_hi = shares + cs.iter().filter(|c| c.1).map(|c| c.2).sum::<f64>();
     let mut xs: Vec<f64> = vec![0.0];
     xs.extend(cs.iter().map(|c| c.0).filter(|k| *k > 0.0));
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    xs.sort_by(|a, b| crate::util::fcmp(*a, *b));
     xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let last = *xs.last().unwrap();
     let v_last = pnl(last);

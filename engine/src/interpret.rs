@@ -79,7 +79,7 @@ pub fn leg_sort(sym: &str) -> LegSort {
 }
 
 fn cmp_ls(a: &LegSort, b: &LegSort) -> std::cmp::Ordering {
-    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| crate::util::fcmp(a.2, b.2))
 }
 
 impl Group {
@@ -233,7 +233,7 @@ pub fn grid(units: &[&Unit], spot: f64) -> (Vec<f64>, Vec<f64>) {
     let with_strikes = |mut v: Vec<f64>| {
         let (a, b) = (v[0], v[v.len() - 1]);
         v.extend(strikes.iter().copied().filter(|k| *k > a && *k < b));
-        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        v.sort_by(|x, y| crate::util::fcmp(*x, *y));
         v.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
         v
     };

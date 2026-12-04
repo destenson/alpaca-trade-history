@@ -472,7 +472,7 @@ pub fn fit_iv(sm: &[(f64, f64)], spot: f64, k: f64) -> Option<f64> {
         }
         let mut singular = false;
         for c in 0..n {
-            let p = (c..n).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(c);
+            let p = (c..n).max_by(|&i, &j| crate::util::fcmp(a[i][c].abs(), a[j][c].abs())).unwrap_or(c);
             a.swap(c, p);
             if a[c][c].abs() < 1e-14 {
                 singular = true;
@@ -498,7 +498,7 @@ pub fn fit_iv(sm: &[(f64, f64)], spot: f64, k: f64) -> Option<f64> {
         let (lo, hi) = ys.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
         iv = iv.clamp(lo, hi);
     }
-    (iv > 0.0).then_some(iv)
+    (iv > 0.0 && iv.is_finite()).then_some(iv)
 }
 
 /// A contract's model price: Black-Scholes at the stock's latest price, now, with the IV of its last trade in
@@ -507,7 +507,7 @@ pub fn model_value(market: &Market, sym: &str) -> Option<f64> {
     let c = parse_occ(sym)?;
     let s = market.underlyings.get(&c.underlying)?.spot.filter(|s| *s > 0.0)?;
     let (iv, _) = market.trade_iv.get(sym)?;
-    Some(bs(s, c.strike, years(&market.asof, c.expiry), *iv, c.right))
+    Some(bs(s, c.strike, years(&market.asof, c.expiry), *iv, c.right)).filter(|v| v.is_finite())
 }
 
 /// A contract's implied volatility as the Pricing setting says: its last trade's (``Market::trade_iv``, the one its

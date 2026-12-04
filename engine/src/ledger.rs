@@ -906,7 +906,7 @@ pub fn classify(c: &Combo) -> String {
 
     if n == 3 && same_exp && (calls.len() == 3 || puts.len() == 3) {
         let mut srt: Vec<&(Contract, f64)> = legs.iter().collect();
-        srt.sort_by(|a, b| a.0.strike.partial_cmp(&b.0.strike).unwrap());
+        srt.sort_by(|a, b| util::fcmp(a.0.strike, b.0.strike));
         // a butterfly is 1:2:1 (the wings may be uneven in width, a "broken wing")
         let one_two_one = srt[0].1 == srt[2].1 && srt[1].1.abs() == 2.0 * srt[0].1.abs();
         if srt[0].1 > 0.0 && srt[2].1 > 0.0 && srt[1].1 < 0.0 && one_two_one {
@@ -966,8 +966,8 @@ pub fn max_risk(c: &Combo) -> f64 {
     if matches!(s, "Iron condor" | "Inverted iron condor" | "Iron butterfly" | "Reverse iron condor") || s.ends_with("double vertical") {
         let mut calls: Vec<f64> = legs.iter().filter_map(|(k, _)| k.as_ref().filter(|k| k.is_call()).map(|k| k.strike)).collect();
         let mut puts: Vec<f64> = legs.iter().filter_map(|(k, _)| k.as_ref().filter(|k| !k.is_call()).map(|k| k.strike)).collect();
-        calls.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        puts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        calls.sort_by(|a, b| util::fcmp(*a, *b));
+        puts.sort_by(|a, b| util::fcmp(*a, *b));
         let width = (calls[1] - calls[0]).max(puts[1] - puts[0]) * legs[0].1.abs() * 100.0;
         return if debit > 0.0 { debit } else { width - c.open_cash };
     }

@@ -11,6 +11,25 @@ pub fn finite(x: f64) -> bool {
     x.is_finite()
 }
 
+/// A total order on floats for sorting: numbers in ascending order, NaN after every number (and equal to another
+/// NaN). A comparison that calls NaN equal to everything is not a total order, and Rust's sort panics on one.
+pub fn fcmp(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ => a.partial_cmp(&b).unwrap(),
+    }
+}
+
+/// Like ``fcmp`` but numbers in descending order; NaN still last.
+pub fn fcmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => b.partial_cmp(&a).unwrap(),
+        _ => fcmp(a, b),
+    }
+}
+
 /// numpy-style rounding to ``d`` decimals (round half to even on the scaled value).
 pub fn round_dp(x: f64, d: i32) -> f64 {
     if !x.is_finite() {
@@ -50,7 +69,7 @@ pub fn median(v: &[f64]) -> f64 {
     if s.is_empty() {
         return NAN;
     }
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.sort_by(|a, b| fcmp(*a, *b));
     let n = s.len();
     if n % 2 == 1 {
         s[n / 2]
@@ -520,5 +539,20 @@ mod tests {
         assert_eq!(from_ny(date_ymd(2026, 7, 1), 16, 0, 0), t);
         let t = parse_ts("2026-11-20T16:00:00.123456789-05:00").unwrap();
         assert_eq!(to_ny(&t).to_string(), "2026-11-20 16:00:00.123456");
+    }
+
+    #[test]
+    fn float_sort_with_nan_is_total() {
+        // values with NaN mixed in: the old "NaN equals everything" comparison could make the sort panic
+        let mut v: Vec<f64> = (0..40).map(|i| if i % 3 == 0 { NAN } else { ((i * 37) % 23) as f64 - 11.0 }).collect();
+        let mut d = v.clone();
+        v.sort_by(|a, b| fcmp(*a, *b));
+        let nums: Vec<f64> = v.iter().copied().take_while(|x| !x.is_nan()).collect();
+        assert!(nums.windows(2).all(|w| w[0] <= w[1]));
+        assert!(v[nums.len()..].iter().all(|x| x.is_nan()));
+        d.sort_by(|a, b| fcmp_desc(*a, *b));
+        let nums: Vec<f64> = d.iter().copied().take_while(|x| !x.is_nan()).collect();
+        assert!(nums.windows(2).all(|w| w[0] >= w[1]));
+        assert!(d[nums.len()..].iter().all(|x| x.is_nan()));
     }
 }

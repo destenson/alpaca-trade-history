@@ -238,7 +238,7 @@ impl<'a> Report<'a> {
             v
         };
         let mut stale: Vec<&rp::Underlying> = market.underlyings.values().filter(|u| u.stale() && und_set.contains(&u.symbol.as_str())).collect();
-        stale.sort_by(|x, y| y.mv().abs().partial_cmp(&x.mv().abs()).unwrap_or(std::cmp::Ordering::Equal));
+        stale.sort_by(|x, y| util::fcmp_desc(x.mv().abs(), y.mv().abs()));
         let sfl: f64 = fin_loss.iter().sum();
         let sfg: f64 = fin_gain.iter().sum();
         let any_fill = opening.iter().any(|o| o.fill.is_some());
@@ -780,7 +780,7 @@ impl<'a> Report<'a> {
         let mut unds: Vec<&String> = unds.iter().collect();
         unds.sort_by(|x, y| {
             let k = |u: &String| market.underlyings.get(u).map(|m| -m.mv().abs()).unwrap_or(0.0);
-            k(x).partial_cmp(&k(y)).unwrap_or(std::cmp::Ordering::Equal).then(x.cmp(y))
+            util::fcmp(k(x), k(y)).then(x.cmp(y))
         });
         let mut rows = Vec::new();
         for und in unds {
@@ -860,7 +860,7 @@ impl<'a> Report<'a> {
         // unrealized against what closing each position is measured by (its cost group's cash in), as in the tables
         let upl_of = |x: &crate::analysis::OpenPos| x.market_value - a.close_basis(&[(x.symbol.clone(), x.qty)]);
         let mut p: Vec<_> = op.iter().filter(|x| !x.unrealized_pl.is_nan() && !upl_of(x).is_nan()).collect();
-        p.sort_by(|x, y| upl_of(x).partial_cmp(&upl_of(y)).unwrap());
+        p.sort_by(|x, y| util::fcmp(upl_of(x), upl_of(y)));
         let data = vec![json!({"type": "bar", "orientation": "h", "y": p.iter().map(|x| format!("{}{}", leg(&x.symbol), xb_txt(&x.symbol))).collect::<Vec<_>>(),
             "x": jvec(&p.iter().map(|x| upl_of(x)).collect::<Vec<_>>(), 2),
             "marker": {"color": p.iter().map(|x| pn(upl_of(x))).collect::<Vec<_>>()}, "showlegend": false,
@@ -873,7 +873,7 @@ impl<'a> Report<'a> {
         );
         parts.push(self.fig("f_unreal", data, json!({"xaxis": {"tickprefix": "$"}, "margin": {"l": 150}}), (22 * p.len() as i64 + 60).max(300), "", "Unrealized P&L by position", &sub, false));
         let mut stocks: Vec<_> = op.iter().filter(|x| !x.is_option && !x.market_value.is_nan()).collect();
-        stocks.sort_by(|x, y| y.market_value.partial_cmp(&x.market_value).unwrap());
+        stocks.sort_by(|x, y| util::fcmp_desc(x.market_value, y.market_value));
         if !stocks.is_empty() {
             let tot: f64 = stocks.iter().map(|x| x.market_value).sum();
             let data = vec![json!({"type": "bar", "x": stocks.iter().map(|x| x.symbol.clone()).collect::<Vec<_>>(),

@@ -48,7 +48,7 @@ impl<'a> Report<'a> {
                 *m.entry(key(r)).or_insert(0.0) += r.pnl;
             }
             let mut v: Vec<(String, f64)> = m.into_iter().collect();
-            v.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
+            v.sort_by(|x, y| util::fcmp(x.1, y.1));
             v
         };
         let grp = |key: &dyn Fn(&ComboRow) -> bool, lab: &str| Group { lab: lab.into(), tk: lab.into(), pnl: c.iter().filter(|r| key(r)).map(|r| r.pnl).collect() };
@@ -63,7 +63,7 @@ impl<'a> Report<'a> {
             *absum.entry(r.strategy.clone()).or_insert(0.0) += r.pnl.abs();
         }
         let mut top: Vec<(String, f64)> = absum.into_iter().collect();
-        top.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal));
+        top.sort_by(|x, y| util::fcmp_desc(x.1, y.1));
         let top: Vec<String> = top.into_iter().take(5).map(|x| x.0).collect();
         let now = self.now;
         let mut cc: Vec<(&ComboRow, String, util::Ts)> = c

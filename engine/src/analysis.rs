@@ -826,7 +826,7 @@ fn symbol_scorecard(a: &Analysis) -> Vec<SymRow> {
         }
     }
     let mut out: Vec<SymRow> = df.into_values().collect();
-    out.sort_by(|a, b| a.total_pnl.partial_cmp(&b.total_pnl).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| util::fcmp(a.total_pnl, b.total_pnl));
     out
 }
 
