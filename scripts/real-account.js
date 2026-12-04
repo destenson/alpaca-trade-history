@@ -2,10 +2,9 @@
 //
 // The Alpaca key is never in this script, the session or the page. It is a network secret on the cloud environment:
 // the session's network proxy adds the APCA-API-KEY-ID and APCA-API-SECRET-KEY headers to requests for
-// api.alpaca.markets and data.alpaca.markets after they leave the session. This script types placeholder text into the
-// key form (the app needs something there to start), removes those placeholder headers from every request to Alpaca so
-// the proxy's real ones are used, and aborts every request to Alpaca that isn't a GET, so nothing can place, replace or
-// cancel an order.
+// api.alpaca.markets and data.alpaca.markets after they leave the session. The app sends no key headers when its key
+// fields are left empty, so this script just presses Analyze, and it aborts every request to Alpaca that isn't a GET, so
+// nothing can place, replace or cancel an order.
 //
 // Screenshots taken with it show real account data: post them only in the private project, never commit them.
 //
@@ -18,9 +17,8 @@ const { chromium } = require('playwright');
 
 const DEV_URL = 'https://destenson.github.io/alpaca-trade-history/dev/';
 const isAlpaca = (url) => { try { return new URL(url).hostname.endsWith('.alpaca.markets'); } catch (_) { return false; } };
-const PLACEHOLDER = 'from-network-secret';
 
-// Read-only and placeholder-free: every request to Alpaca from this context goes out as a GET without APCA headers.
+// Read-only: every request to Alpaca from this context that isn't a GET (or HEAD, or a CORS preflight) is aborted.
 async function guardAlpaca(context, blocked = []) {
   await context.route(isAlpaca, (route) => {
     const req = route.request();
@@ -31,9 +29,7 @@ async function guardAlpaca(context, blocked = []) {
       console.error(`real-account: blocked ${method} ${u.host}${u.pathname} (read-only)`);
       return route.abort('blockedbyclient');
     }
-    const headers = { ...req.headers() };
-    for (const k of Object.keys(headers)) if (k.toLowerCase().startsWith('apca-api-')) delete headers[k];
-    return route.continue({ headers });
+    return route.continue();
   });
   return blocked;
 }
@@ -45,8 +41,6 @@ async function openApp({ url = DEV_URL, width = 1400, height = 900, timeout = 18
   await guardAlpaca(context, blocked);
   const page = await context.newPage();
   await page.goto(url);
-  await page.fill('#key', PLACEHOLDER);
-  await page.fill('#secret', PLACEHOLDER);
   await page.check('input[name=env][value=live]');
   await page.click('#run');
   // the result section shows once the report is up; a failure shows in #error instead

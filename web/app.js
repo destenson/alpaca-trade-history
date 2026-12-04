@@ -199,7 +199,9 @@ function note(text) {
 class Alpaca {
   constructor({ key, secret, env }) {
     this.base = TRADING[env] || TRADING.live;
-    this.headers = { 'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret, Accept: 'application/json' };
+    // With both fields left empty no key headers are sent: Claude's cloud sessions get them added by their network proxy.
+    this.headers = key || secret ? { 'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret, Accept: 'application/json' }
+      : { Accept: 'application/json' };
     this.calls = 0;         // requests made, shown in the refresh status
   }
 
