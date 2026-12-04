@@ -1655,6 +1655,59 @@ async function showRegt(c) {
   $('ordRegT').hidden = !w;
   $('ordRegT').textContent = w || '';
 }
+// Open limit orders (option legs, simple or multi-leg) that close any contract new closing order `o` closes
+function closingConflicts(o) {
+  const mine = o.legs?.length ? o.legs : [o];
+  const live = (x) => !['canceled', 'filled', 'expired', 'rejected', 'done_for_day', 'replaced', 'pending_cancel'].includes(x.status);
+  return lastOrders.filter((x) => live(x) && x.type === 'limit' && x.limit_price != null && (x.order_class === 'mleg' || x.order_class === 'simple' || !x.order_class) &&
+    (x.legs?.length ? x.legs : [x]).some((l) => OCC.test(l.symbol || '') && mine.some((m) => m.symbol === l.symbol && m.side === l.side)));
+}
+const occTxt = (sym) => { const m = OCC.exec(sym || ''); return m ? `${m[1]} ${m[2].slice(2, 4)}/${m[2].slice(4, 6)} ${+m[4] / 1000}${m[3]}` : sym; };
+// What a closing order would leave uncovered once it fills: each short call needs a long call on the same
+// underlying expiring the same day or later, or 100 shares; each short put a long put expiring the same day
+// or later, or cash to secure it (strike × 100). Only shorts the order uncovers count (not ones already
+// uncovered before it). Returns { calls: [symbol…], puts: [symbol…], putCash: extra cash the puts need }.
+function uncoveredBy(o) {
+  const qty = new Map(lastPositions.map((p) => [p.symbol, +p.qty || 0]));
+  const after = new Map(qty);
+  for (const l of o.legs?.length ? o.legs : [o]) {
+    const n = (o.legs?.length ? (+l.ratio_qty || 1) * +o.qty : +o.qty) * (l.side === 'sell' ? -1 : 1);
+    after.set(l.symbol, (after.get(l.symbol) || 0) + n);
+  }
+  const unds = new Set((o.legs?.length ? o.legs : [o]).map((l) => (OCC.exec(l.symbol || '') || [])[1]).filter(Boolean));
+  const open = (pos) => {          // uncovered short contracts per underlying, one entry per contract
+    const out = { C: [], P: [] };
+    for (const u of unds) {
+      const shares = Math.max(0, pos.get(u) || 0);
+      for (const t of ['C', 'P']) {
+        const legs = [...pos].map(([s, q]) => [OCC.exec(s), s, q]).filter(([m, , q]) => m && m[1] === u && m[3] === t && Math.abs(q) > 1e-9)
+          .map(([m, s, q]) => ({ s, q: Math.round(q), exp: m[2], k: +m[4] / 1000 }));
+        const longs = legs.filter((x) => x.q > 0).flatMap((x) => Array(x.q).fill(x.exp));
+        const shorts = legs.filter((x) => x.q < 0).flatMap((x) => Array(-x.q).fill(x)).sort((a, b) => (a.exp < b.exp ? 1 : a.exp > b.exp ? -1 : 0));
+        let free = t === 'C' ? Math.floor(shares / 100) : 0;
+        for (const sh of shorts) {        // latest-expiring short first: any long that covers it covers the earlier ones too
+          const i = longs.findIndex((e) => e >= sh.exp);
+          if (i >= 0) longs.splice(i, 1);
+          else if (free > 0) free--;
+          else out[t].push(sh);
+        }
+      }
+    }
+    return out;
+  };
+  const b = open(qty), a = open(after);
+  const extra = (t) => { const left = [...b[t]]; return a[t].filter((x) => { const i = left.findIndex((y) => y.s === x.s); if (i >= 0) { left.splice(i, 1); return false; } return true; }); };
+  const calls = extra('C'), puts = extra('P');
+  return { calls: [...new Set(calls.map((x) => x.s))], puts: [...new Set(puts.map((x) => x.s))], putCash: puts.reduce((s, x) => s + x.k * 100, 0) };
+}
+// Contracts the cancelled closing orders close that the new one doesn't: left with no closing order
+function leftOpen(c) {
+  const n = new Map();
+  const add = (o, sgn) => { for (const l of o.legs?.length ? o.legs : [o]) n.set(l.symbol, (n.get(l.symbol) || 0) + sgn * (o.legs?.length ? (+l.ratio_qty || 1) * +o.qty : +o.qty)); };
+  for (const x of c.conflicts) add(x, 1);
+  add(c.order, -1);
+  return [...n].filter(([, q]) => q > 1e-9).map(([s, q]) => `${occTxt(s)}${q !== 1 ? ` (${q})` : ''}`).join(', ');
+}
 function openOrderDialog(d, place = false) {
   if (typeof d.id !== 'string') return;
   let o, swapOf = null;
@@ -1731,6 +1784,10 @@ function openOrderDialog(d, place = false) {
   const qPre = Number(ref.qty);
   $('ordQty').value = String(ordCur.qtyEdit && Number.isInteger(qPre) && qPre >= 1 && qPre <= 100000 && !o.buyNew ? qPre : qty);
   ordCur.overlap = o.synthetic && typeof ref.overlap === 'string' ? ref.overlap.slice(0, 300) : '';
+  // a new closing order whose legs other open limit orders already close (e.g. legging out of a position
+  // that has a closing order for all of it): those are cancelled in the same step and this one placed
+  ordCur.conflicts = ordCur.closing ? closingConflicts(o) : [];
+  if (ordCur.conflicts.length) ordCur.overlap = '';
   $('ordWhat').textContent = `${label} · ${qty} ${mleg ? (qty === 1 ? 'spread' : 'spreads') : !isOpt ? (qty === 1 ? 'share' : 'shares') : (qty === 1 ? 'contract' : 'contracts')} · ${(o.time_in_force || '').toUpperCase()} · ${o.status}` +
     (lastCreds?.env === 'paper' ? ' · paper account' : ' · LIVE account');
   const refs = [[o.synthetic ? null : place ? 'was' : 'now', mleg ? lim : (o.side === 'sell' ? -lim : lim)], ['mid', num(ref.mid)], ['natural', num(ref.natural)], ['est.', num(ref.est)]]
@@ -1833,6 +1890,13 @@ function setOrdMode() {
   $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate || tifRe ? 'Review cancel & re-place' : 'Review change';
   $('ordMode').textContent = tifRe ? `Alpaca can't change the time in force of a multi-leg order in place: it will be cancelled and placed again as ${$('ordTif').value.toUpperCase()} at the new price.` : ORD_MODE_ACCEPTED;
   $('ordMode').hidden = !(ordCur?.recreate || tifRe) || !!ordCur?.swap;
+  if (ordCur?.conflicts?.length) {
+    $('ordGo').textContent = 'Review cancel & re-place';
+    $('ordMode').textContent = `Your open ${ordCur.conflicts.length === 1 ? 'order' : 'orders'} closing these contracts (` +
+      ordCur.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ') +
+      `) will be cancelled and this closing order placed instead.`;
+    $('ordMode').hidden = false;
+  }
   $('ordTitle').textContent = ordCur?.roll ? 'Roll position' : ordCur?.swap ? 'Change open order' : ordCur?.opening ? 'Place new order' : ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
 }
 // an order's limit as the popup shows it: debit positive, credit negative
@@ -1979,11 +2043,25 @@ $('ordGo').addEventListener('click', async () => {
     c.convert = !!sl && !c.isOco && !c.place;
     c.recreate = c.recreate0 || c.convert || tifRecreate(c);
     if (nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
+    // a closing order that would leave a short leg uncovered: Alpaca rejects it, so it is stopped here
+    const unc = c.closing ? uncoveredBy(c.order) : null;
+    if (unc?.calls.length) {
+      showOrdErr(`This order would leave ${unc.calls.map(occTxt).join(', ')} uncovered: a short call needs a long call on the same underlying expiring the same day or later, or 100 shares, and Alpaca would reject it. Nothing was sent.`);
+      return;
+    }
     // buying power: the old order's share is released when it is replaced or cancelled
     $('ordGo').disabled = true;
     let bpNote = '';
     try {
       const acct = await new Alpaca(lastCreds).account();
+      if (unc?.puts.length) {
+        const obp = +acct.options_buying_power;
+        if (!(obp >= unc.putCash - 0.005)) {
+          showOrdErr(`This order would leave ${unc.puts.map(occTxt).join(', ')} without a long put expiring the same day or later to cover it; securing it with cash needs ${money2(unc.putCash)} of options buying power, and ${Number.isFinite(obp) ? money2(obp) : 'an unknown amount'} is available, so Alpaca would reject it. Nothing was sent.`);
+          $('ordGo').disabled = false;
+          return;
+        }
+      }
       const stockBuy = c.mult === 1 && c.order.side === 'buy';
       const bp = +(stockBuy ? acct.buying_power : acct.options_buying_power);
       const need = bpNeed(c, nl), held = c.place ? 0 : c.swap ? (c.heldBp ?? 0) : (bpNeed({ ...c, qty: c.qty0 ?? c.qty }, c.lim) || 0);
@@ -2000,6 +2078,11 @@ $('ordGo').addEventListener('click', async () => {
         bpNote = ' Buying power for this undefined-risk order can\'t be checked here; Alpaca will decide.';
       }
     } catch (e) {
+      if (unc?.puts.length) {
+        showOrdErr(`This order would leave ${unc.puts.map(occTxt).join(', ')} without a long put to cover it, and the cash to secure it couldn't be checked (${e.message || e}). Nothing was sent.`);
+        $('ordGo').disabled = false;
+        return;
+      }
       bpNote = ' (Could not check buying power: ' + (e.message || e) + ')';
     }
     $('ordGo').disabled = false;
@@ -2018,6 +2101,11 @@ $('ordGo').addEventListener('click', async () => {
       : c.convert
       ? `Cancel this order, then place a ${T} OCO for the same ${c.qty} sh: take-profit ${money2(nl)}${slTxt}. ` +
         'Two separate steps: if Alpaca rejects the OCO, the original order is placed again.'
+      : c.closing && c.conflicts?.length
+      ? `Cancel your open ${c.conflicts.length === 1 ? 'order' : 'orders'} (${c.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ')}), ` +
+        `then place a new ${T} closing order for these legs at ${dc(nl, c.mleg)} (${units}: ${sideTot} if it fills, before fees). ` +
+        (leftOpen(c) ? `${leftOpen(c)} will be left with no closing order. ` : '') +
+        `Two separate steps: if Alpaca rejects the new order, the cancelled ${c.conflicts.length === 1 ? 'order is' : 'orders are'} placed again at ${c.conflicts.length === 1 ? 'its' : 'their'} old ${c.conflicts.length === 1 ? 'price' : 'prices'}.` + tifNote
       : c.closing && c.sl
       ? `Place a new ${T} OCO closing order for ${c.qty} sh: take-profit ${money2(nl)}${slTxt}.` + tifNote
       : c.isOco && !c.recreate
@@ -2040,12 +2128,12 @@ $('ordGo').addEventListener('click', async () => {
         'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
       : `Replace the order's limit ${what}${tifChg}. Alpaca cancels the old order and places the new one at once.`) + bpNote;
     $('ordConfirm').hidden = false;
-    $('ordGo').textContent = c.place ? 'Confirm: place order' : c.recreate ? 'Confirm cancel & re-place' : 'Confirm change';
+    $('ordGo').textContent = c.conflicts?.length ? 'Confirm cancel & re-place' : c.place ? 'Confirm: place order' : c.recreate ? 'Confirm cancel & re-place' : 'Confirm change';
     return;
   }
   $('ordGo').disabled = true; $('ordGo').textContent = 'Sending…';
   const api = new Alpaca(lastCreds);
-  if (c.place) {
+  if (c.place && !c.conflicts?.length) {
     try {
       const res = await api.placeOrder(c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif));
       await afterOrderChange(`· ${c.und} ${c.buyNew ? `limit buy of ${c.qty} placed` : c.roll ? 'roll order placed' : c.opening ? 'new order placed' : c.closing ? (c.sl ? 'OCO closing order placed' : 'closing order placed') : 'order placed again'} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
@@ -2056,7 +2144,7 @@ $('ordGo').addEventListener('click', async () => {
     return;
   }
   let inPlaceRefused = '';
-  if (!c.recreate) {
+  if (!c.recreate && !c.conflicts?.length) {
     let changed = false;
     try {
       let res = null;
@@ -2089,13 +2177,23 @@ $('ordGo').addEventListener('click', async () => {
     }
     if (!inPlaceRefused) return;
   }
-  // cancel & re-place
-  try {
-    await api.cancelOrder(c.id);
-  } catch (e) {
-    showOrdErr(`${inPlaceRefused ? `Alpaca couldn't change it in place (${inPlaceRefused}) and refused to cancel it to place it again` : 'Alpaca refused to cancel the order'} (${e.message}). Nothing was changed.`);
-    $('ordGo').disabled = false; $('ordGo').textContent = 'Confirm cancel & re-place';
-    return;
+  // cancel & re-place (a new closing order: cancel every open order closing the same contracts first)
+  const killIds = c.conflicts?.length ? c.conflicts.map((x) => x.id) : [c.id];
+  const killed = [];
+  let killRefused = null;
+  for (const id of killIds) {
+    try {
+      await api.cancelOrder(id);
+      killed.push(id);
+    } catch (e) {
+      if (!killed.length) {
+        showOrdErr(`${inPlaceRefused ? `Alpaca couldn't change it in place (${inPlaceRefused}) and refused to cancel it to place it again` : `Alpaca refused to cancel the ${c.conflicts?.length ? 'open closing ' : ''}order`} (${e.message}). Nothing was changed.`);
+        $('ordGo').disabled = false; $('ordGo').textContent = 'Confirm cancel & re-place';
+        return;
+      }
+      killRefused = e;
+      break;
+    }
   }
   $('ordGo').textContent = 'Cancelling…';
   // From here the old order is (being) cancelled: every outcome that leaves no order keeps the popup open
@@ -2107,24 +2205,6 @@ $('ordGo').addEventListener('click', async () => {
     $('refreshStatus').classList.add('err'); $('refreshStatus').textContent = `· ${c.und}: ${msg}`;
     try { lastCancelled = await recentCancels(api, (await api.openOrders()) || []); renderCancelled(); } catch (_) { /* best effort */ }
   };
-  // wait for the cancel to be confirmed before placing the new order (an order at the exchange can take a
-  // while to cancel, most of all outside market hours): up to two minutes, then report it
-  // Outside market hours Alpaca holds the cancel ("pending_cancel") until the open: the order can't fill
-  // meanwhile, so the new order is placed right away and queues for the open.
-  let st = '', closedMkt = false;
-  try { closedMkt = (await api.clock())?.is_open === false; } catch (_) { /* unknown: wait for the cancel */ }
-  for (let i = 0, t0 = Date.now(); Date.now() - t0 < 120e3; i++) {
-    try { st = (await api.getOrder(c.id))?.status || ''; } catch (_) { st = ''; }
-    if (['canceled', 'filled', 'expired', 'rejected'].includes(st)) break;
-    if (st === 'pending_cancel' && closedMkt) break;
-    if (i >= 6) $('ordGo').textContent = `Waiting for Alpaca to confirm the cancel (${st || '…'})…`;
-    await new Promise((r) => setTimeout(r, i < 10 ? 500 : 2000));
-  }
-  if (st === 'filled') { await afterOrderChange(`· ${c.und} order filled before it could be cancelled; nothing new was placed`, true); return; }
-  if (st !== 'canceled' && st !== 'expired' && st !== 'rejected' && !(st === 'pending_cancel' && closedMkt)) {
-    await stuck(`Alpaca accepted the cancel but hasn't confirmed it after two minutes (status ${st || 'unknown'}), so the new order wasn't placed yet, to avoid two orders at once. Once it shows as cancelled, place it again from "Cancelled in the last day" below the report.`);
-    return;
-  }
   // Alpaca can briefly refuse a new order right after a cancel (e.g. buying power not yet released): an
   // explicit rejection means nothing was placed, so it is tried again a few times; a network error is not
   // retried (the order may have reached Alpaca)
@@ -2140,11 +2220,50 @@ $('ordGo').addEventListener('click', async () => {
     }
     throw err;
   };
+  // wait for the cancel to be confirmed before placing the new order (an order at the exchange can take a
+  // while to cancel, most of all outside market hours): up to two minutes, then report it
+  // Outside market hours Alpaca holds the cancel ("pending_cancel") until the open: the order can't fill
+  // meanwhile, so the new order is placed right away and queues for the open.
+  let st = '', closedMkt = false;
+  try { closedMkt = (await api.clock())?.is_open === false; } catch (_) { /* unknown: wait for the cancel */ }
+  const sts = [];
+  for (let k = 0, t0 = Date.now(); k < killed.length; k++) {
+    for (let i = 0; Date.now() - t0 < 120e3; i++) {
+      try { st = (await api.getOrder(killed[k]))?.status || ''; } catch (_) { st = ''; }
+      if (['canceled', 'filled', 'expired', 'rejected'].includes(st)) break;
+      if (st === 'pending_cancel' && closedMkt) break;
+      if (i >= 6) $('ordGo').textContent = `Waiting for Alpaca to confirm the cancel (${st || '…'})…`;
+      await new Promise((r) => setTimeout(r, i < 10 ? 500 : 2000));
+    }
+    sts.push(st);
+  }
+  // the worst outcome decides: a fill, then a cancel not yet confirmed, then pending until the open
+  const okSt = (x) => x === 'canceled' || x === 'expired' || x === 'rejected' || (x === 'pending_cancel' && closedMkt);
+  st = sts.find((x) => x === 'filled') ?? sts.find((x) => !okSt(x)) ?? sts.find((x) => x === 'pending_cancel') ?? sts[0] ?? '';
+  if (killRefused && st !== 'filled' && okSt(st)) {     // one of several couldn't be cancelled: put the others back
+    $('ordGo').textContent = 'Restoring…';
+    try {
+      for (const id of killed) { const x = c.conflicts.find((y) => y.id === id); await placeRetry(orderBody(x, +x.limit_price)); }
+      await afterOrderChange(`· ${c.und}: Alpaca refused to cancel one of the open closing orders (${killRefused.message}), so the others were placed again and nothing new was placed`, true);
+    } catch (e2) {
+      await stuck(`Alpaca refused to cancel one of the open closing orders (${killRefused.message}), and placing the cancelled ones again failed (${e2.message}). They are listed under "Cancelled in the last day" below the report.`);
+    }
+    return;
+  }
+  if (st === 'filled') { await afterOrderChange(`· ${c.und} order filled before it could be cancelled; nothing new was placed`, true); return; }
+  if (st !== 'canceled' && st !== 'expired' && st !== 'rejected' && !(st === 'pending_cancel' && closedMkt)) {
+    await stuck(`Alpaca accepted the cancel but hasn't confirmed it after two minutes (status ${st || 'unknown'}), so the new order wasn't placed yet, to avoid two orders at once. Once it shows as cancelled, place it again from "Cancelled in the last day" below the report.`);
+    return;
+  }
   $('ordGo').textContent = 'Placing…';
   try {
     const nb = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
     if (c.qtyChanged) nb.qty = String(c.qty);
     const res = await placeRetry(nb);
+    if (c.conflicts?.length) {
+      await afterOrderChange(`· ${c.und}: open closing ${c.conflicts.length === 1 ? 'order' : 'orders'} cancelled and the new closing order placed at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
+      return;
+    }
     await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
   } catch (e) {
     if (e.network) {
@@ -2155,6 +2274,11 @@ $('ordGo').addEventListener('click', async () => {
     $('ordGo').textContent = 'Restoring…';
     try {
       const old = c.stopLeg ? { stop: +c.stopLeg.stop_price, limit: c.stopLeg.limit_price != null ? +c.stopLeg.limit_price : null } : null;
+      if (c.conflicts?.length) {
+        for (const x of c.conflicts) await placeRetry(orderBody(x, +x.limit_price));
+        await afterOrderChange(`· ${c.und}: Alpaca rejected the new closing order (${e.message}); the cancelled ${c.conflicts.length === 1 ? 'order was' : 'orders were'} placed again at the old ${c.conflicts.length === 1 ? 'price' : 'prices'}`, true);
+        return;
+      }
       if (c.swap) {
         await placeRetry(orderBody(c.swap, +c.swap.limit_price));
         await afterOrderChange(`· ${c.und}: Alpaca rejected the changed order (${e.message}); the original order was placed again at ${dc(swapLim(c.swap), true)}`, true);
