@@ -409,8 +409,33 @@ export function initStrategies(loadScript, acct) {
     }
     return byExp;
   }
+  // Option quotes don't change while the options market is closed. Quotes downloaded after the close are kept
+  // until the next open (closedUntil), and asked for again only once the market has opened.
+  let clockAt = 0, clockUntil = null;
+  async function closedUntil() {
+    const now = Date.now();
+    if (now - clockAt >= 60e3 || (clockUntil && now >= Date.parse(clockUntil))) {
+      try {
+        const c = await acct.api()?.clock();
+        clockUntil = c && !c.is_open && c.next_open ? c.next_open : null;
+        clockAt = now;
+      } catch (_) { clockUntil = null; }
+    }
+    if (!clockUntil || now >= Date.parse(clockUntil)) return null;
+    // the 15 minutes after a close (regular or early) still move: the indicative feed runs 15 minutes late
+    const [h, m] = new Date(now).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number);
+    const min = (h % 24) * 60 + m;
+    if ((min >= 960 && min < 975) || (min >= 780 && min < 795)) return null;
+    return clockUntil;
+  }
+  const closedChains = new Map();    // 'und exp' -> { until, feed, q } downloaded after the close
+  const closedQuotes = new Map();    // contract -> { until, bid, ask, t } downloaded after the close
+  const copyQuotes = (q) => Object.fromEntries(Object.entries(q).map(([k, v]) => [k, { ...v }]));
   // live quotes for one expiration (OPRA when the account has it, else the indicative feed)
   async function loadQuotes(und, exp) {
+    const until = await closedUntil();
+    const kept = closedChains.get(`${und} ${exp}`);
+    if (until && kept?.until === until) { st.feed = kept.feed; return copyQuotes(kept.q); }
     const url = `${acct.data}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
     let rows;
     try { rows = await getAll(url, { expiration_date: exp, limit: 1000 }, 'snapshots'); st.feed = undefined; }
@@ -421,17 +446,32 @@ export function initStrategies(loadScript, acct) {
       q[sym] = { bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, iv: +s?.impliedVolatility > 0 ? +s.impliedVolatility : null,
         t: s?.latestQuote?.t || null, last: s?.latestTrade?.p > 0 ? { p: +s.latestTrade.p, t: s.latestTrade.t } : null };
     }
+    if (until) {
+      closedChains.set(`${und} ${exp}`, { until, feed: st.feed, q: copyQuotes(q) });
+      for (const [sym, x] of Object.entries(q)) closedQuotes.set(sym, { until, bid: x.bid, ask: x.ask, t: x.t });
+    }
     return q;
   }
   // latest quotes for the given contracts, merged into st.quotes (same feed as the chain)
   async function loadLatest(syms) {
     const api = acct.api();
     if (!api || !syms.length) return;
-    const r = await api.get(`${acct.data}/v1beta1/options/quotes/latest`, { symbols: syms.join(','), feed: st.feed });
-    for (const [sym, q] of Object.entries(r?.quotes || {})) {
-      const bid = +q?.bp, ask = +q?.ap;
+    const until = await closedUntil();
+    const put = (sym, bid, ask, t) => {
       const old = st.quotes[sym] || {};
-      st.quotes[sym] = { ...old, bid: bid > 0 ? bid : null, ask: ask > 0 ? ask : null, t: q?.t || old.t || null };
+      st.quotes[sym] = { ...old, bid, ask, t: t || old.t || null };
+    };
+    const need = [];
+    for (const sym of syms) {
+      const k = until && closedQuotes.get(sym);
+      if (k && k.until === until) put(sym, k.bid, k.ask, k.t); else need.push(sym);
+    }
+    if (!need.length) return;
+    const r = await api.get(`${acct.data}/v1beta1/options/quotes/latest`, { symbols: need.join(','), feed: st.feed });
+    for (const [sym, q] of Object.entries(r?.quotes || {})) {
+      const bid = +q?.bp > 0 ? +q.bp : null, ask = +q?.ap > 0 ? +q.ap : null;
+      put(sym, bid, ask, q?.t);
+      if (until) closedQuotes.set(sym, { until, bid, ask, t: q?.t || null });
     }
   }
   // the stock's latest print on any feed, after-hours and overnight included (the overnight feed comes back

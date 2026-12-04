@@ -131,7 +131,7 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
 * **Data cache**: past activities, daily bars and equity history are kept in IndexedDB (encrypted under their
   own non-extractable key), so a refresh downloads only what's new. While the market is closed since the last
   download, a refresh checks just positions and open orders (2 requests), plus stock prices while an
-  after-hours/overnight session trades; anything else comes from the saved copy. Bars are re-downloaded in
+  after-hours/overnight session trades; anything else comes from the saved copy. Option quotes downloaded after the close (from 15 minutes after it) are kept until the next open, by the report's refreshes and live updates and by the strategy explorer: only contracts and chains not loaded yet are downloaded. Bars are re-downloaded in
   full weekly and after splits. **Re-download everything** bypasses it; Lock and Forget delete it.
 * **Isolation**: a Content-Security-Policy limits network access to Alpaca's hosts and this site; the
   report's charting library comes from a pinned CDN with an SRI hash. The report is drawn straight into the

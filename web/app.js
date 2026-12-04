@@ -646,32 +646,55 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
   return { key, until: open ? null : clock.next_open, at: now, barsAt, complete, bars, tradesAt, untraded, trades };
 }
 
+// The next open that option quotes downloaded now stay unchanged until: set while the market is closed, except
+// in the 15 minutes after a close (the indicative feed runs 15 minutes late, and some index ETFs' options trade
+// to 16:15). null while the market is open or the clock is unknown.
+function closingQuotesFrom(clock, now = Date.now()) {
+  if (!clock || clock.is_open || !clock.next_open) return null;
+  const m = nyMinOf(now);
+  if ((m >= 16 * 60 && m < 16 * 60 + 15) || (m >= 13 * 60 && m < 13 * 60 + 15)) return null;   // regular and early closes
+  return clock.next_open;
+}
+// The saved option quotes are the closing quotes of the session the market is still closed after.
+function optionQuotesFinal(clock, prev) {
+  const f = prev?.option_quotes_final;
+  return f && clock && !clock.is_open && clock.next_open === f && Date.now() < Date.parse(f) ? f : null;
+}
+
 async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const orderOpts = orderOptionSymbols(orders);
   const orderUnds = [...orderOpts].map((s) => OCC.exec(s)[1]);
   const openOpts = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOpts])];
   const rpUnds = [...new Set([...orderUnds, ...openOpts.map((s) => OCC.exec(s)[1])])].sort();
+  let clock = null;
+  try { clock = await api.clock(); } catch (_) { clock = rpUnds.length ? prev?.clock || null : null; }
+  // Option quotes don't change while the options market is closed: once the session's closing quotes are in
+  // (option_quotes_final names the next open they hold until), only contracts not seen before are downloaded.
+  const final = optionQuotesFinal(clock, prev);
   let option_snapshots = {};
   if (openOpts.length) {
-    step(`Loading quotes and Greeks for ${openOpts.length} option contracts (positions + open orders)…`);
-    option_snapshots = await api.optionSnapshots(openOpts);
+    const have = final ? prev.option_snapshots || {} : {};
+    const need = openOpts.filter((s) => !have[s]);
+    for (const s of openOpts) if (have[s]) option_snapshots[s] = have[s];
+    if (need.length) {
+      step(final ? `Market closed: loading quotes and Greeks for ${need.length} new option contracts…`
+        : `Loading quotes and Greeks for ${need.length} option contracts (positions + open orders)…`);
+      Object.assign(option_snapshots, await api.optionSnapshots(need));
+    }
   }
   // stock order symbols with no price history (never traded), for the Orders tab's Price now
   const orderStocks = orders.filter((o) => o.symbol && !OCC.test(o.symbol) && !(o.legs || []).some((l) => OCC.test(l.symbol || '')) && !bars[o.symbol]).map((o) => o.symbol);
   const missing = [...new Set([...unds.filter((s) => !bars[s]), ...orderUnds, ...orderStocks])];
   const prices = missing.length ? await api.latestPrices(missing) : {};
-  let clock = null, stock_snapshots = {};
+  let stock_snapshots = {};
   if (rpUnds.length) {
     step('Checking after-hours and overnight prices for option underlyings…');
-    try { clock = await api.clock(); } catch (_) { clock = prev?.clock || null; }
     stock_snapshots = { default: await api.stockSnapshots(rpUnds) };
     const night = await api.stockSnapshots(rpUnds, 'overnight');
     if (Object.keys(night).length) stock_snapshots.overnight = night;
-  } else {
-    try { clock = await api.clock(); } catch (_) { clock = null; }
   }
   const last_trades = await lastTradeData(api, clock, openOpts, prev, option_snapshots);
-  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades };
+  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades, option_quotes_final: final || closingQuotesFrom(clock) };
   await addDayRanges(api, out, prev, rpUnds);
   return out;
 }
@@ -718,9 +741,19 @@ async function fetchBundle(creds, benchmarks, force = false) {
     if (posKey(positions) === posKey(cache.positions || [])) {
       const b = { ...cache, positions, orders, ...await legParents(api, cache, orders) };
       // order legs or benchmarks not seen before: fetch just those
-      const newOpts = [...orderOptionSymbols(orders)].filter((s) => !b.option_snapshots[s]);
+      // the saved quotes are the closing ones (fetch just new contracts), else fetch them all once more
+      let clockNow = null;
+      try { clockNow = await api.clock(); } catch (_) { /* keep the saved clock */ }
+      if (clockNow) b.clock = clockNow;
+      const final = optionQuotesFinal(b.clock, cache);
+      const allOpts = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders)])];
       b.option_snapshots = { ...(b.option_snapshots || {}) };
-      if (newOpts.length) Object.assign(b.option_snapshots, await api.optionSnapshots(newOpts));
+      const newOpts = final ? allOpts.filter((s) => !b.option_snapshots[s]) : allOpts;
+      if (newOpts.length) {
+        step(`Loading quotes and Greeks for ${newOpts.length} option contracts…`);
+        Object.assign(b.option_snapshots, await api.optionSnapshots(newOpts));
+      }
+      b.option_quotes_final = final || closingQuotesFrom(b.clock);
       const rpUnds = [...new Set([...orderOptionSymbols(orders)].map((s) => OCC.exec(s)[1]))];
       const newUnds = rpUnds.filter((u) => !(b.stock_snapshots?.default || {})[u]);
       if (stockSessionLive() || newUnds.length) {
@@ -1080,6 +1113,7 @@ function bundleJson(b) {
     const rest = { ...b };
     for (const k of LIVE_KEYS) delete rest[k];
     delete rest.session_hilo;     // only the app uses it (for day_range)
+    delete rest.option_quotes_final;
     histJson = { acts: b.activities, bars: b.bars, text: JSON.stringify(rest) };
   }
   const live = JSON.stringify(Object.fromEntries(LIVE_KEYS.map((k) => [k, b[k] ?? null])));
