@@ -304,12 +304,13 @@ class Alpaca {
 
   // Daily bars, split/dividend adjusted. Free plans can't query the last 15 min of SIP data, so end
   // 16 minutes ago; if SIP is refused altogether, fall back to the free IEX feed.
-  async dailyBars(symbols, startISO) {
+  // `adjustment` 'raw': the prices that actually traded (for valuing what was held on each day).
+  async dailyBars(symbols, startISO, adjustment = 'all') {
     const out = {};
     const end = iso(new Date(Date.now() - 16 * 60e3));
     let feed;
     const fetchChunk = async (chunk) => {
-      const params = { symbols: chunk.join(','), timeframe: '1Day', start: startISO, end, adjustment: 'all',
+      const params = { symbols: chunk.join(','), timeframe: '1Day', start: startISO, end, adjustment,
         limit: 10000, feed };
       for (;;) {
         const r = await this.get(`${DATA}/v2/stocks/bars`, params);
@@ -351,6 +352,29 @@ class Alpaca {
       } catch (e) {
         if (e.status !== 403 || feed) return out;
       }
+    }
+    return out;
+  }
+
+  // Daily bars of option contracts (each day's closing trade; days without trades have no bar). Alpaca has
+  // them since February 2024. `starts`: symbol -> ISO start.
+  async optionBars(starts) {
+    const out = {};
+    const end = iso(new Date(Date.now() - 16 * 60e3));
+    const syms = Object.keys(starts).sort((a, b) => starts[a].localeCompare(starts[b]));
+    const fetchChunk = async (chunk) => {
+      const params = { symbols: chunk.join(','), timeframe: '1Day', start: starts[chunk[0]], end, limit: 10000 };
+      for (;;) {
+        const r = await this.get(`${DATA}/v1beta1/options/bars`, params);
+        for (const [sym, bars] of Object.entries(r.bars || {})) (out[sym] ||= []).push(...bars.map((b) => ({ t: b.t, c: b.c })));
+        if (!r.next_page_token) break;
+        params.page_token = r.next_page_token;
+      }
+    };
+    for (let i = 0; i < syms.length; i += 100) {
+      const chunk = syms.slice(i, i + 100);
+      try { await fetchChunk(chunk); }
+      catch (_) { for (const s of chunk) { try { await fetchChunk([s]); } catch (_) { /* no data for it */ } } }
     }
     return out;
   }
@@ -481,6 +505,54 @@ function mergeBars(old, fresh) {
   return { bars: out, rescaled };
 }
 
+// Unadjusted daily closes of every stock traded and daily bars of every option contract held, from which the
+// engine rebuilds each day's equity at fair value. Only what is new since `prev` is downloaded: option
+// contracts that had expired or were no longer held when their bars were last downloaded are complete.
+async function addFairValueData(api, b, prev, barStart) {
+  const today = new Date().toISOString().slice(0, 10);
+  const back5 = (t) => new Date(Date.parse(t) - 5 * 864e5).toISOString().slice(0, 10) + 'T00:00:00Z';
+  const stocks = tradedUnderlyings(b.activities);
+  const raw = { ...(prev?.raw_bars || {}) };
+  const rawTried = new Set(prev?.raw_bars ? prev.rawTried || [] : []);
+  const fresh = stocks.filter((s) => !rawTried.has(s));
+  const inc = stocks.filter((s) => rawTried.has(s) && raw[s]?.length);
+  if (fresh.length || inc.length) step(`Downloading unadjusted daily prices (${stocks.length} symbols)…`);
+  if (fresh.length) Object.assign(raw, await api.dailyBars(fresh, barStart, 'raw'));
+  if (inc.length) {
+    const lastDay = inc.map((s) => raw[s].at(-1).t).sort()[0];
+    Object.assign(raw, mergeBars(raw, await api.dailyBars(inc, back5(lastDay), 'raw')).bars);
+  }
+  const first = {};
+  for (const a of b.activities) {
+    const d = actDate(a);
+    if (a.symbol && OCC.test(a.symbol) && d && !(first[a.symbol] <= d)) first[a.symbol] = d;
+  }
+  const opt = { ...(prev?.raw_bars ? prev.option_bars || {} : {}) };
+  const done = new Set(prev?.raw_bars ? prev.optDone || [] : []);
+  const held = new Set((b.positions || []).map((p) => p.symbol));
+  const starts = {};
+  for (const [sym, d] of Object.entries(first)) {
+    if (done.has(sym) && !held.has(sym)) continue;
+    const last = opt[sym]?.at(-1)?.t;
+    starts[sym] = last ? back5(last) : `${d}T00:00:00Z`;
+  }
+  const n = Object.keys(starts).length;
+  if (n) {
+    step(`Downloading daily option prices (${n} contracts)…`);
+    const got = await api.optionBars(starts);
+    Object.assign(opt, mergeBars(opt, got).bars);
+    for (const sym of Object.keys(starts)) {
+      const [, , ymd] = OCC.exec(sym);
+      // complete once expired or no longer held (a contract held again is downloaded again from its last bar)
+      if (`20${ymd.slice(0, 2)}-${ymd.slice(2, 4)}-${ymd.slice(4, 6)}` < today || !held.has(sym)) done.add(sym);
+      else done.delete(sym);
+    }
+  }
+  b.raw_bars = raw;
+  b.option_bars = opt;
+  return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done] };
+}
+
 async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const orderOpts = orderOptionSymbols(orders);
   const orderUnds = [...orderOpts].map((s) => OCC.exec(s)[1]);
@@ -550,7 +622,8 @@ async function fetchBundle(creds, benchmarks, force = false) {
         b.barsTried = [...tried, ...needBars];
       }
       await addIntraday(api, b);
-      await saveCache(creds, { ...b, savedAt: cache.savedAt });
+      const fv = await addFairValueData(api, b, cache, b.barStart);
+      await saveCache(creds, { ...b, ...fv, savedAt: cache.savedAt });
       return { bundle: b, meta: { mode: 'closed', calls: api.calls, savedAt: cache.savedAt } };
     }
     step('Positions changed since the last download (expiration, assignment or a fill): updating…');
@@ -624,7 +697,8 @@ async function fetchBundle(creds, benchmarks, force = false) {
   const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(activities), bars, cache);
   const bundle = { account, activities, portfolio_history, positions, bars, orders, ...snaps };
   await addIntraday(api, bundle);
-  await saveCache(creds, { ...bundle, barStart, barsFullAt, barsTried, savedAt: now });
+  const fv = await addFairValueData(api, bundle, cache, barStart);
+  await saveCache(creds, { ...bundle, ...fv, barStart, barsFullAt, barsTried, savedAt: now });
   return { bundle, meta: { mode: cache ? 'update' : 'full', calls: api.calls, newActs: newActs.length } };
 }
 

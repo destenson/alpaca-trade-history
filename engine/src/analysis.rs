@@ -19,6 +19,10 @@ pub struct Bundle {
     pub positions: Vec<Value>,
     pub account: Option<Value>,
     pub bars: Value,
+    /// unadjusted daily closes of every stock held (null when the data predates them: equity then stays on Alpaca's)
+    pub raw_bars: Value,
+    /// daily closing trades of every option contract held
+    pub option_bars: Value,
     /// recent 5-minute closes for underlyings whose option legs have no quotes yet
     pub intraday: Value,
     pub prices: IndexMap<String, f64>,
@@ -279,6 +283,12 @@ pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Op
         Some(Ok(eq)) => {
             a.alerts.extend(coverage_alerts(&eq, &a.ledger));
             let mut eq = append_live_point(eq, &a.bundle, &a.ledger);
+            if let Some(r) = crate::fairvalue::rebuild(&eq.dates, &a.ledger, &a.bundle, &a.open_positions) {
+                eq.equity = r.equity;
+                if let Some(g) = r.cash_gap.filter(|g| g.abs() >= 1.0) {
+                    a.warnings.push(format!("Equity is rebuilt from your activity, but the cash it adds up to differs from the cash Alpaca reports by {}.", crate::util::money(g, true, 2)));
+                }
+            }
             if let Some(sd) = start_d {
                 if let Some(i) = eq.dates.iter().position(|d| *d >= sd) {
                     eq = eq.slice_from(i);

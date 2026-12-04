@@ -435,6 +435,8 @@ pub struct Ledger {
     pub open_lots: IndexMap<String, Vec<Lot>>,
     pub combos: Vec<Combo>, // id = index + 1
     pub warnings: Vec<String>,
+    /// what was held at the end of each day that had events (symbol, quantity), for rebuilding daily equity
+    pub daily_qty: BTreeMap<NaiveDate, Vec<(String, f64)>>,
 }
 
 impl Ledger {
@@ -586,9 +588,26 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
         }
     }
     let mut adj_done: HashSet<usize> = HashSet::new();
+    let mut daily_qty: BTreeMap<NaiveDate, Vec<(String, f64)>> = BTreeMap::new();
+    let mut cur_day: Option<NaiveDate> = None;
+    fn holdings(book: &Book) -> Vec<(String, f64)> {
+        book.lots.iter().map(|(k, v)| (k.clone(), v.iter().map(|l| l.qty).sum::<f64>())).filter(|(_, q)| q.abs() > EPS).collect()
+    }
 
     for idx in 0..events.len() {
         let ev = &events[idx];
+        let day = ev.ny_date();
+        if let Some(pd) = cur_day.filter(|pd| *pd != day) {
+            // the day is over: apply its pending splits (as the next event would) and record what is held
+            let keys: Vec<String> = pending.keys().cloned().collect();
+            for s in keys {
+                if s != ev.symbol || ev.kind != Kind::Split {
+                    flush_split(&s, &mut pending, &mut book, &events, &mut warnings);
+                }
+            }
+            daily_qty.insert(pd, holdings(&book));
+        }
+        cur_day = Some(day);
         if ev.kind == Kind::OptAdjust {
             if adj_done.contains(&idx) {
                 continue;
@@ -769,6 +788,9 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
     for s in keys {
         flush_split(&s, &mut pending, &mut book, &events, &mut warnings);
     }
+    if let Some(pd) = cur_day {
+        daily_qty.insert(pd, holdings(&book));
+    }
 
     // roll detection: a combo opening within the window of a *trade* closing another combo on the same underlying
     for ci in 0..combos.len() {
@@ -796,7 +818,7 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
     }
     let open_lots: IndexMap<String, Vec<Lot>> =
         book.lots.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k, v.into_iter().collect())).collect();
-    Ledger { events, closed, open_lots, combos, warnings }
+    Ledger { events, closed, open_lots, combos, warnings, daily_qty }
 }
 
 /// datetime.isoformat() of a UTC instant ('2026-01-05T15:00:00+00:00').

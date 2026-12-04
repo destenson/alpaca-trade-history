@@ -629,3 +629,54 @@ fn dividends_without_price_history_buy_nothing() {
     let r = &dividend_table(&[(d("2026-01-05"), "ABC".to_string(), 50.0)], &[], &json!({}), &|_| None)[0];
     assert!(r.shares == 0 && r.cash == 50.0 && r.unpriced == 1 && r.value.is_nan());
 }
+
+// ------------------------------------------------------------------------- fair-value equity
+fn ts_of(d: &str) -> i64 {
+    from_ny(chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap(), 16, 0, 0).timestamp()
+}
+
+fn fair_bundle(with_raw: bool) -> Value {
+    let days = ["2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05"];
+    let mut b = json!({
+        "activities": [
+            {"activity_type": "CSD", "date": "2026-03-02", "net_amount": "10000"},
+            {"activity_type": "FILL", "transaction_time": "2026-03-02T15:00:00Z", "symbol": "XYZ", "side": "buy", "qty": "10", "price": "50", "order_id": "a"},
+            {"activity_type": "FILL", "transaction_time": "2026-03-02T15:01:00Z", "symbol": "XYZ260417C00055000", "side": "sell", "qty": "1", "price": "2", "order_id": "b"},
+            {"activity_type": "FILL", "transaction_time": "2026-03-04T15:00:00Z", "symbol": "XYZ", "side": "sell", "qty": "5", "price": "54", "order_id": "c"}
+        ],
+        "portfolio_history": {"timestamp": days.iter().map(|d| ts_of(d)).collect::<Vec<_>>(), "equity": [9000.0, 9000.0, 9000.0, 9000.0], "cashflow": {}, "timeframe": "1D"},
+        "positions": [
+            {"symbol": "XYZ", "qty": "5", "market_value": "260", "current_price": "52", "cost_basis": "250", "asset_class": "us_equity"},
+            {"symbol": "XYZ260417C00055000", "qty": "-1", "market_value": "-400", "current_price": "4", "cost_basis": "-200", "asset_class": "us_option"}
+        ],
+        "account": {"equity": "9000", "cash": "9970"},
+        "bars": {"XYZ": [{"t": "2026-03-02T05:00:00Z", "c": 25.0}]},
+        "option_snapshots": {"XYZ260417C00055000": {"latestQuote": {"bp": 1.0, "ap": 5.0}}}
+    });
+    if with_raw {
+        b["raw_bars"] = json!({"XYZ": days.iter().zip([51.0, 52.0, 53.0, 52.0]).map(|(d, c)| json!({"t": format!("{d}T05:00:00Z"), "c": c})).collect::<Vec<_>>()});
+        b["option_bars"] = json!({"XYZ260417C00055000": [{"t": "2026-03-03T05:00:00Z", "c": 2.5}]});
+    }
+    b
+}
+
+#[test]
+fn equity_is_rebuilt_at_fair_value_from_activity() {
+    let a = analyze(&fair_bundle(true), &[]);
+    let e = a.equity.as_ref().unwrap();
+    let cash1 = 10000.0 - 500.0 + 200.0;
+    // day 1: shares at the close, the call at the model (its own fill's volatility), never Alpaca's equity
+    assert!(e.equity[0] > cash1 + 510.0 - 300.0 && e.equity[0] < cash1 + 510.0 - 150.0, "{}", e.equity[0]);
+    // day 2: the call traded, so its closing trade counts
+    assert!(approx(e.equity[1], cash1 + 520.0 - 250.0), "{}", e.equity[1]);
+    // last day: live values, the option at its quote mid (3), shares at the current price
+    let cash_end = cash1 + 270.0;
+    assert!(approx(e.equity[3], cash_end + 260.0 - 300.0), "{}", e.equity[3]);
+    assert!(a.warnings.iter().all(|w| !w.contains("differs from the cash")), "{:?}", a.warnings);
+}
+
+#[test]
+fn equity_stays_on_alpaca_without_unadjusted_closes() {
+    let a = analyze(&fair_bundle(false), &[]);
+    assert!(a.equity.as_ref().unwrap().equity.iter().all(|v| approx(*v, 9000.0)));
+}

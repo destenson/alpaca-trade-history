@@ -4,6 +4,7 @@
 //! bundle, and gets back both the full and the shareable report HTML (see ``build_reports``).
 
 pub mod analysis;
+pub mod fairvalue;
 pub mod fillodds;
 pub mod fullypaid;
 pub mod glossary;
@@ -49,6 +50,8 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         positions: arr("positions"),
         account: opt("account"),
         bars: obj_or_empty("bars"),
+        raw_bars: opt("raw_bars").unwrap_or(Value::Null),
+        option_bars: obj_or_empty("option_bars"),
         intraday: obj_or_empty("intraday"),
         prices,
         option_snapshots: obj_or_empty("option_snapshots"),

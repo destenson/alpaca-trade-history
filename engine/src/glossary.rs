@@ -3,7 +3,7 @@
 pub fn tip(label: &str) -> Option<&'static str> {
     let l = crate::util::unescape(label);
     Some(match l.as_str() {
-        "Equity" => "Account value at the last daily snapshot: cash plus positions at market prices.",
+        "Equity" => "Account value at each day's close, rebuilt from your activity: cash plus shares at the close and option contracts at their closing trade, or at a Black-Scholes estimate from their last trade on days they didn't trade. The latest day uses live prices (option quote mids).",
         "Total P&L" => "Equity minus net deposits: everything the account has gained or lost, realized or not.",
         "P&L" => "Profit or loss in dollars, fees included.",
         "Realized P&L" => "Profit or loss locked in by closing positions (fees included). Open positions don't count.",
