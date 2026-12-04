@@ -41,6 +41,7 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Broker avg" => "Alpaca's average entry price (excludes fees) for comparison.",
         "Cost basis" => "What the open position cost, fees included. Red = paid; blue = credit received (shorts).",
         "P&L at natural" => "What closing now at the natural price would make (or lose) against the cost basis, before fees: longs sell at the bid, shorts buy back at the ask. – without a two-sided quote, and for closed positions.",
+        "P&L at model" => "What closing now at each contract's model price would make (or lose) against the cost basis, before fees: Black-Scholes at the stock's latest price with the volatility the contract's last trade in the latest session implies (at the stock's price in that minute), or the volatility of the strikes around it that traded then. – when a contract has neither, and for closed positions.",
         "P&L if filled" => "What closing at the open closing order's limit would make (or lose) against the cost basis, before fees. – when no open order closes exactly these legs.",
         "Unrealized" => "Current value minus cost basis. Options are valued at the quote mid (Alpaca's own marks can sit at the closing side of wide quotes), and a strategy's value is kept within what its payoff allows.",
         "%" => "Unrealized P&L as a percentage of the cost basis.",

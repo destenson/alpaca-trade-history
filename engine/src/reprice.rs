@@ -183,7 +183,8 @@ pub struct Market {
     pub asof: Ts,
     pub valuation: Ts,
     pub underlyings: BTreeMap<String, Underlying>,
-    /// market closed: IVs from the contracts' last trades in the latest session (see ``trade_ivs``)
+    /// IVs from the contracts' last trades in the latest session (see ``trade_ivs``): the model prices, and
+    /// the re-pricing legs while the market is closed
     pub trade_iv: HashMap<String, (f64, &'static str)>,
 }
 
@@ -339,7 +340,7 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
     Some(LegModel { symbol: symbol.to_string(), strike: c.strike, right: c.right, expiry: c.expiry, iv, iv_source: src, t: years(&market.valuation, c.expiry) })
 }
 
-/// While the market is closed: each contract's IV from its last trade in the latest session, solved at the
+/// Each contract's IV from its last trade in the latest session, solved at the
 /// stock's price in that trade's minute (``bars``: underlying -> regular-hours 1-minute closes of the latest
 /// session, [{t, c}]; ``trades``: contract -> {p, t}, every strike of the held and ordered expirations).
 /// A contract that didn't trade then takes the smile of the strikes that did (out-of-the-money side; straight
@@ -366,10 +367,17 @@ pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String])
         if ny_date(&tt) != *d || tt >= expiry_time(c.expiry) {
             continue;
         }
-        // the stock's close in that trade's minute; a trade after the last bar (recent bars can be missing on
-        // free plans) uses the session close
+        // the stock's close in that trade's minute
         let i = b.partition_point(|x| x.0 <= tt);
-        let s0 = if i == 0 { None } else if tt > b[i - 1].0 + Duration::seconds(60) { u.close.or(Some(b[i - 1].1)) } else { Some(b[i - 1].1) };
+        let s0 = if i == 0 {
+            None
+        } else if tt > b[i - 1].0 + Duration::seconds(60) {
+            // a trade after the last bar (recent bars can be missing on free plans): the price now while the
+            // market is open, the session close once it has closed
+            if market.is_open { u.spot } else { u.close }.or(Some(b[i - 1].1))
+        } else {
+            Some(b[i - 1].1)
+        };
         let Some(s0) = s0 else { continue };
         if let Some(v) = implied_vol(p, s0, c.strike, years(&tt, c.expiry), c.right) {
             own.insert(sym.clone(), v);
@@ -398,6 +406,15 @@ pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String])
         out.insert(sym.clone(), (va + (vb - va) * (c.strike - a) / (b - a), "smile of last trades"));
     }
     out
+}
+
+/// A contract's model price: Black-Scholes at the stock's latest price, now, with the IV of its last trade in
+/// the latest session (``Market::trade_iv``). None without one.
+pub fn model_value(market: &Market, sym: &str) -> Option<f64> {
+    let c = parse_occ(sym)?;
+    let s = market.underlyings.get(&c.underlying)?.spot.filter(|s| *s > 0.0)?;
+    let (iv, _) = market.trade_iv.get(sym)?;
+    Some(bs(s, c.strike, years(&market.asof, c.expiry), *iv, c.right))
 }
 
 pub fn underlying_ivs(snapshots: &Value) -> HashMap<String, f64> {

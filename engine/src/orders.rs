@@ -98,6 +98,8 @@ pub struct PendingOrder {
     pub spot: Option<f64>,
     pub mid_now: Option<f64>,
     pub natural: Option<f64>,
+    /// the legs at their model prices (``rp::model_value``), per unit like ``natural``
+    pub model_px: Option<f64>,
     pub max_gain: f64,
     pub max_loss: f64,
     pub breakevens: Vec<f64>,
@@ -191,6 +193,7 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
             spot: None,
             mid_now: None,
             natural: None,
+            model_px: None,
             max_gain: f64::NAN,
             max_loss: f64::NAN,
             breakevens: vec![],
@@ -425,6 +428,12 @@ pub fn evaluate(
         if po.legs.iter().all(|l| nat(l).map(|v| v != 0.0).unwrap_or(false)) {
             po.natural = Some(po.legs.iter().map(|l| l.ratio * nat(l).unwrap()).sum());
         }
+        // each leg kept within its bid/ask, like the Strategy explorer's scan: no fill happens outside them
+        let within = |l: &OrderLeg, v: f64| match (l.bid, l.ask) {
+            (Some(b), Some(a)) if a >= b => v.clamp(b, a),
+            _ => v,
+        };
+        po.model_px = market.filter(|_| po.is_option).and_then(|m| po.legs.iter().map(|l| if l.is_option() { rp::model_value(m, &l.symbol).map(|v| l.ratio * within(l, v)) } else { None }).sum());
         if po.net.is_none() && po.mid_now.is_some() {
             po.net = po.mid_now;
             po.net_is_estimate = true;

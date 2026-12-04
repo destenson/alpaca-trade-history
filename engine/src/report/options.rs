@@ -197,12 +197,13 @@ impl<'a> Report<'a> {
         let (reprice_card, underlying_cards) = self.open_options();
         parts.push(reprice_card);
 
-        let mut tb = Tbl::new(&["Opened", "Underlying", "Strategy", "Legs", "DTE (open)", "Net premium", "Max risk", "Outcome", "Days", "P&L", "P&L at natural", "P&L if filled", "Return on risk"])
+        let mut tb = Tbl::new(&["Opened", "Underlying", "Strategy", "Legs", "DTE (open)", "Net premium", "Max risk", "Outcome", "Days", "P&L", "P&L at natural", "P&L at model", "P&L if filled", "Return on risk"])
             .f("Net premium", super::fm(true, 2))
             .f("Max risk", super::fm(false, 2))
             .f("Days", super::fnum(1))
             .f("P&L", super::fm(true, 2))
             .f("P&L at natural", super::fm(true, 2))
+            .f("P&L at model", super::fm(true, 2))
             .tip("Days", "Calendar days held: from opening to closing, or to now while still open.")
             .f("P&L if filled", super::fm(true, 2))
             .f("Return on risk", super::fp(true, 0));
@@ -211,6 +212,7 @@ impl<'a> Report<'a> {
         let closers = if self.share { HashMap::new() } else { self.close_targets() };
         // open strategies: the P&L with what they still hold closed at the natural instead of the mid
         let mark: HashMap<&str, f64> = self.a.open_positions.iter().map(|p| (p.symbol.as_str(), p.price)).collect();
+        let models = if self.share { HashMap::new() } else { self.model_prices() };
         let mut held_by: HashMap<usize, BTreeMap<String, f64>> = HashMap::new();
         for (sym, lots) in &self.a.ledger.open_lots {
             if crate::occ::parse_occ(sym).is_none() {
@@ -225,6 +227,11 @@ impl<'a> Report<'a> {
         for r in rows {
             let natural = match held_by.get(&r.combo_id).filter(|_| r.is_open) {
                 Some(h) => r.pnl + h.iter().filter(|(_, q)| q.abs() > 1e-9).map(|(s, q)| q * (natural_px(self.a, s, *q) - mark.get(s.as_str()).copied().unwrap_or(f64::NAN)) * 100.0).sum::<f64>(),
+                None => f64::NAN,
+            };
+            // and at their model prices (each contract's last trade in the latest session)
+            let model = match held_by.get(&r.combo_id).filter(|_| r.is_open) {
+                Some(h) => r.pnl + h.iter().filter(|(_, q)| q.abs() > 1e-9).map(|(s, q)| q * (models.get(s).copied().unwrap_or(f64::NAN) - mark.get(s.as_str()).copied().unwrap_or(f64::NAN)) * 100.0).sum::<f64>(),
                 None => f64::NAN,
             };
             tb.push(vec![
@@ -242,6 +249,7 @@ impl<'a> Report<'a> {
                     None => Cell::F(r.pnl),
                 },
                 if natural.is_nan() { Cell::N } else { Cell::F(natural) },
+                if model.is_nan() { Cell::N } else { Cell::F(model) },
                 // realized so far + closing the rest at the open closing order's limit
                 match closers.get(&r.combo_id) {
                     Some((id, refs, Some(f))) => {
@@ -270,10 +278,10 @@ impl<'a> Report<'a> {
         }
         let mut sub = "Net premium: blue = credit received, red = debit paid, fees included. Open positions include unrealized P&L; click an open position's row to see it in its underlying's card below, or its P&L to close it (or change its closing order) at a chosen profit. P&L if filled: realized so far + closing the rest at the open closing order's limit.";
         if self.share {
-            tb.drop_cols(&["Net premium", "Max risk", "P&L", "P&L at natural", "P&L if filled"]);
+            tb.drop_cols(&["Net premium", "Max risk", "P&L", "P&L at natural", "P&L at model", "P&L if filled"]);
             sub = "Return on risk = P&L ÷ max risk at entry. Per-position dollar amounts are omitted in the shared view.";
         }
-        parts.push(format!("<figure class=\"card wide\"><h3>All option strategies</h3><p class=\"sub\">{}</p>{}</figure>", sub, table(&tb, "t_strats", &["P&L", "P&L at natural", "P&L if filled", "Return on risk"])));
+        parts.push(format!("<figure class=\"card wide\"><h3>All option strategies</h3><p class=\"sub\">{}</p>{}</figure>", sub, table(&tb, "t_strats", &["P&L", "P&L at natural", "P&L at model", "P&L if filled", "Return on risk"])));
         // the underlying cards below the table
         parts.push(underlying_cards);
         self.section("options", "Options", parts.concat());
@@ -678,6 +686,7 @@ impl<'a> Report<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn readings_card(&mut self, i: usize, und: &str, g: &[&OpenPos], spot: f64, today: NaiveDate, shares: f64, share_cost: f64, share_value: f64) -> String {
+        let mprices = if self.share { HashMap::new() } else { self.model_prices() };
         let a = self.a;
         let rows: Vec<OptRow> = g
             .iter()
@@ -904,11 +913,12 @@ impl<'a> Report<'a> {
                 "xaxis": {"tickprefix": "$", "title": {"text": format!("{} price at expiration", und)}}, "yaxis": {"tickprefix": "$"},
                 "annotations": [{"x": spot, "yref": "paper", "y": 1, "text": format!("spot ${}", util::commas(spot, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
                 380, "", "", "", false);
-            let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L at natural", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
+            let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L at natural", "P&L at model", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
                 .f("Cost", super::fm(true, 2))
                 .f("Value", super::fm(true, 2))
                 .f("Unrealized", super::fm(true, 2))
                 .f("P&L at natural", super::fm(true, 2))
+                .f("P&L at model", super::fm(true, 2))
                 .f("P&L if filled", super::fm(true, 2))
                 .f("Max gain", super::flim())
                 .f("Max loss", super::flim_loss())
@@ -929,6 +939,7 @@ impl<'a> Report<'a> {
                         None => Cell::F(grp.value - gb),
                     },
                     Cell::F(natural_units(a, und, &grp.units) - gb),
+                    Cell::F(model_units(&mprices, und, &grp.units) - gb),
                     // the open order that closes exactly these legs, if it fills at its limit
                     match legs_of(&grp.units).filter(|_| !self.share) {
                         Some(l) => match closer(&l, gb, f64::NAN, &orders, "0") {
@@ -967,7 +978,7 @@ impl<'a> Report<'a> {
                 vid,
                 if j == 0 { "" } else { " hidden" },
                 summary,
-                table(&tb, &format!("t_read_{}_{}", i, j), &["Unrealized", "P&L at natural", "P&L if filled"]),
+                table(&tb, &format!("t_read_{}_{}", i, j), &["Unrealized", "P&L at natural", "P&L at model", "P&L if filled"]),
                 fig
             ));
         }
@@ -1084,11 +1095,12 @@ impl<'a> Report<'a> {
                     "xaxis": {"tickprefix": "$", "title": {"text": format!("{} price at expiration", und)}}, "yaxis": {"tickprefix": "$"},
                     "annotations": [{"x": spot, "yref": "paper", "y": 1, "text": format!("spot ${}", util::commas(spot, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
                     380, "", "", "", false);
-                let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L at natural", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
+                let mut tb = Tbl::new(&["Strategy", "Legs", "Cost", "Value", "Unrealized", "P&L at natural", "P&L at model", "P&L if filled", "Max gain", "Max loss", "Profit zone", "Δ sh", "Θ $/day"])
                     .f("Cost", super::fm(true, 2))
                     .f("Value", super::fm(true, 2))
                     .f("Unrealized", super::fm(true, 2))
                     .f("P&L at natural", super::fm(true, 2))
+                    .f("P&L at model", super::fm(true, 2))
                     .f("P&L if filled", super::fm(true, 2))
                     .f("Max gain", super::flim())
                     .f("Max loss", super::flim_loss())
@@ -1101,6 +1113,7 @@ impl<'a> Report<'a> {
                     Cell::F(grp.value),
                     unreal_cell,
                     Cell::F(natural_units(a, und, &grp.units) - gb),
+                    Cell::F(model_units(&mprices, und, &grp.units) - gb),
                     close_cell,
                     Cell::F(grp.max_gain),
                     Cell::F(grp.max_loss),
@@ -1113,7 +1126,7 @@ impl<'a> Report<'a> {
                     "<div class=\"interp-view\" id=\"{}\" hidden><p class=\"sub\">{}</p>{}{}</div>",
                     vid,
                     stats,
-                    table(&tb, &format!("t_readg_{}_{}", i, k), &["Unrealized", "P&L at natural", "P&L if filled"]),
+                    table(&tb, &format!("t_readg_{}_{}", i, k), &["Unrealized", "P&L at natural", "P&L at model", "P&L if filled"]),
                     fig
                 ));
             }
@@ -1252,6 +1265,14 @@ fn natural_units(a: &crate::analysis::Analysis, und: &str, units: &[crate::inter
     units
         .iter()
         .map(|u| if u.symbol == crate::interpret::STOCK { u.qty * natural_px(a, und, u.qty) } else { u.qty * natural_px(a, &u.symbol, u.qty) * 100.0 })
+        .sum()
+}
+
+/// What a group's units are worth at their model prices (``Report::model_prices``); NaN when one has none.
+fn model_units(models: &HashMap<String, f64>, und: &str, units: &[crate::interpret::Unit]) -> f64 {
+    units
+        .iter()
+        .map(|u| if u.symbol == crate::interpret::STOCK { u.qty * models.get(und).copied().unwrap_or(f64::NAN) } else { u.qty * models.get(&u.symbol).copied().unwrap_or(f64::NAN) * 100.0 })
         .sum()
 }
 

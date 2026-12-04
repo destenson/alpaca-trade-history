@@ -719,11 +719,13 @@ impl<'a> Report<'a> {
                 }
             }
         }
-        // the same legs filled at the quoted mid and at the natural instead of your limit, like the Strategy
-        // explorer's "Filled at mid" / "Filled at natural" (a fill at a different price shifts the curve)
+        // the same legs filled at the quoted mid, at the natural and at the model price instead of your limit, like
+        // the Strategy explorer's "Filled at mid" / "Filled at natural" / "Filled at model" (a fill at a different
+        // price shifts the curve)
         for (name, get, line) in [
             ("Filled at mid", (|o: &PendingOrder| o.mid_now) as fn(&PendingOrder) -> Option<f64>, json!({"color": S[0], "width": 1.5, "dash": "dot"})),
             ("Filled at natural", (|o: &PendingOrder| o.natural) as fn(&PendingOrder) -> Option<f64>, json!({"color": "var:series-2", "width": 1.8, "dash": "dash"})),
+            ("Filled at model", (|o: &PendingOrder| o.model_px) as fn(&PendingOrder) -> Option<f64>, json!({"color": "var:series-3", "width": 1.5, "dash": "dashdot"})),
         ] {
             let shift: Option<f64> = os.iter().map(|&i| {
                 let o = &opening[i];
@@ -877,7 +879,7 @@ impl<'a> Report<'a> {
             parts.push(self.fig("f_conc", data, json!({"yaxis": {"tickformat": ".0%"}, "bargap": 0.3}), 280, "", "Stock concentration (share of long stock value)", &sub, false));
         }
         let orders = O::parse_orders(&a.bundle.orders);
-        let cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Cost basis", "Unrealized", "P&L at natural", "%"];
+        let cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Cost basis", "Unrealized", "P&L at natural", "P&L at model", "%"];
         let mk = || {
             Tbl::new(&cols)
                 .f("Qty", |c| match c {
@@ -892,6 +894,7 @@ impl<'a> Report<'a> {
                 .f("Cost basis", super::fm(false, 2))
                 .f("Unrealized", super::fm(true, 2))
                 .f("P&L at natural", super::fm(true, 2))
+                .f("P&L at model", super::fm(true, 2))
                 .f("%", super::fp(true, 1))
         };
         let this_year = chrono::Datelike::year(&self.today());
@@ -910,6 +913,9 @@ impl<'a> Report<'a> {
         let basis = |x: &crate::analysis::OpenPos| a.close_basis(&[(x.symbol.clone(), x.qty)]);
         // what a position is worth closed at the natural (a long sells at the bid, a short buys at the ask)
         let nat = |x: &crate::analysis::OpenPos| x.qty * super::options::natural_px(a, &x.symbol, x.qty) * x.multiplier;
+        // and at its model price (an option's last trade in the latest session, a stock at its latest price)
+        let models = self.model_prices();
+        let model = |x: &crate::analysis::OpenPos| models.get(&x.symbol).map(|p| x.qty * p * x.multiplier).unwrap_or(f64::NAN);
         let row = |x: &crate::analysis::OpenPos| {
             let b = basis(x);
             vec![
@@ -922,6 +928,7 @@ impl<'a> Report<'a> {
                 Cell::F(b),
                 position_close_cell(x, b, &orders),
                 Cell::F(nat(x) - b),
+                Cell::F(model(x) - b),
                 Cell::F(if b != 0.0 { (x.market_value - b) / b.abs() } else { f64::NAN }),
             ]
         };

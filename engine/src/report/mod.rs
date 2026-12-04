@@ -773,16 +773,46 @@ impl<'a> Report<'a> {
             for u in m.underlyings.values_mut() {
                 u.realized_vol = a.bundle.intraday.get(&u.symbol).and_then(rp::realized_vol);
             }
-            if !m.is_open {
-                let lt = &a.bundle.last_trades;
-                let want: Vec<String> = jv_keys(&a.bundle.option_snapshots);
-                m.trade_iv = rp::trade_ivs(&m, lt.get("bars").unwrap_or(&serde_json::Value::Null), lt.get("trades").unwrap_or(&serde_json::Value::Null), &want);
+            // the last trades of other strikes, and the open contracts' own (with their quotes), the newer one
+            let lt = &a.bundle.last_trades;
+            let mut trades = lt.get("trades").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            if let Some(o) = a.bundle.option_snapshots.as_object() {
+                for (sym, s) in o {
+                    let Some(t) = s.get("latestTrade").filter(|t| crate::jv::fpos(t, "p").is_some()) else { continue };
+                    let newer = match trades.get(sym).and_then(|x| rp::ts(&crate::jv::s(x, "t"))) {
+                        Some(old) => rp::ts(&crate::jv::s(t, "t")).map(|n| n > old).unwrap_or(false),
+                        None => true,
+                    };
+                    if newer {
+                        trades.insert(sym.clone(), t.clone());
+                    }
+                }
             }
+            let want: Vec<String> = jv_keys(&a.bundle.option_snapshots);
+            m.trade_iv = rp::trade_ivs(&m, lt.get("bars").unwrap_or(&serde_json::Value::Null), &serde_json::Value::Object(trades), &want);
             self.market = Some(m);
             self.market_ready = true;
             self.rp_views = vec![];
         }
         self.market.as_ref()
+    }
+
+    /// Model prices: each option contract with a last trade in the latest session (``rp::model_value``), and
+    /// each option underlying at its latest price.
+    pub fn model_prices(&mut self) -> std::collections::HashMap<String, f64> {
+        let mut out = std::collections::HashMap::new();
+        let Some(m) = self.market().cloned() else { return out };
+        for sym in m.trade_iv.keys() {
+            if let Some(v) = rp::model_value(&m, sym) {
+                out.insert(sym.clone(), v);
+            }
+        }
+        for (u, x) in &m.underlyings {
+            if let Some(s) = x.spot.filter(|s| *s > 0.0) {
+                out.insert(u.clone(), s);
+            }
+        }
+        out
     }
 
     pub fn build(&mut self) {

@@ -293,6 +293,9 @@ fn closed_market_uses_last_trade_ivs_and_their_smile() {
     let wide = json!({"latestQuote": {"bp": 1.0, "ap": 4.0}, "impliedVolatility": 2.0});
     let lm = rp::calibrate("XYZ261123P00105000", &wide, &m.underlyings["XYZ"], &m, None).unwrap();
     assert!(lm.iv_source == "last trade" && (lm.iv - 0.5).abs() < 1e-3);
+    let mv = rp::model_value(&m, "XYZ261123P00105000").unwrap();
+    assert!((mv - rp::bs(101.0, 105.0, rp::years(&m.asof, date_ymd(2026, 11, 23)), lm.iv, 'P')).abs() < 1e-9);
+    assert!(rp::model_value(&m, "XYZ261123P00090000").is_none());
     // the same contract with the market open keeps the usual rule
     m.is_open = true;
     assert_eq!(rp::calibrate("XYZ261123P00105000", &wide, &m.underlyings["XYZ"], &m, None).unwrap().iv_source, "Alpaca IV");

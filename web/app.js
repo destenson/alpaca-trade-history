@@ -555,16 +555,22 @@ async function addFairValueData(api, b, prev, barStart) {
   return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done] };
 }
 
-// While the market is closed: the option underlyings' regular-hours 1-minute closes in their latest session
-// and the last trade of every strike in the held and ordered expirations, so the engine takes each leg's IV
-// from its last trade, as the strategy explorer's model value does. Kept until the next open; fetched again
-// (at most once a minute) only while the session's last bars may still be missing (free plans can't query
-// the latest 15 minutes).
+// The data for each option leg's model price (Black-Scholes at the stock's latest price with the IV of the
+// leg's last trade in the latest session, at the stock's price in that minute): the option underlyings'
+// regular-hours 1-minute closes in their latest session, and last trades of other strikes for legs that
+// didn't trade then (their IV comes from the strikes around them). The open legs' own last trades come with
+// their quotes. While the market is closed: every strike of the held and ordered expirations, kept until the
+// next open (the bars again at most once a minute while the session's last ones may still be missing: free
+// plans can't query the latest 15 minutes). While it's open: the bars once a minute, and for a leg with no
+// trade yet today only the strikes within 5% of its own, every 5 minutes.
 const nyDayOf = (ms) => new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 const nyMinOf = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number); return (h % 24) * 60 + m; };
-async function lastTradeData(api, clock, optSyms, prev) {
-  if (!clock || clock.is_open || !clock.next_open) return null;
-  const today = nyDayOf(Date.now());
+async function lastTradeData(api, clock, optSyms, prev, snaps) {
+  const p = prev?.last_trades;
+  if (!clock) return p || null;
+  const open = !!clock.is_open;
+  if (!open && !clock.next_open) return null;
+  const now = Date.now(), today = nyDayOf(now);
   const exps = {};
   for (const sym of optSyms) {
     const m = OCC.exec(sym);
@@ -573,41 +579,54 @@ async function lastTradeData(api, clock, optSyms, prev) {
   }
   const unds = Object.keys(exps).sort();
   if (!unds.length) return null;
-  const key = JSON.stringify(unds.map((u) => [u, [...exps[u]].sort()]));
-  const p = prev?.last_trades;
-  if (p && p.until === clock.next_open && p.key === key && (p.complete || Date.now() - p.at < 60e3)) return p;
-  step('Market closed: loading the options\' last trades and the stock prices at those times…');
-  const start = iso(new Date(Date.now() - 6 * 864e5));
-  const pullBars = async (feed, end) => {
-    const out = {};
-    const params = { symbols: unds.join(','), timeframe: '1Min', start, end: iso(end), limit: 10000, feed };
-    for (let i = 0; i < 50; i++) {
-      const r = await api.get(`${DATA}/v2/stocks/bars`, params);
-      for (const [sym, bars] of Object.entries(r.bars || {})) (out[sym] ||= []).push(...bars);
-      if (!r.next_page_token) break;
-      params.page_token = r.next_page_token;
+  const key = (open ? `open ${today} ` : `closed ${clock.next_open} `) + JSON.stringify(unds.map((u) => [u, [...exps[u]].sort()]));
+  const same = p && p.key === key;
+  const needBars = !same || (!p.complete && now - p.barsAt >= 60e3);
+  // while open: the legs with no trade today (by their quotes' last trade), and whether that set changed
+  const untraded = open ? optSyms.filter((x) => { const t = Date.parse(snaps?.[x]?.latestTrade?.t || ''); return !(Number.isFinite(t) && nyDayOf(t) === today); }).sort() : [];
+  const needTrades = !same || (open && (untraded.join() !== (p.untraded || []).join() || (untraded.length && now - p.tradesAt >= 300e3)));
+  if (!needBars && !needTrades) return p;
+  if (!open) step('Market closed: loading the options\' last trades and the stock prices at those times…');
+  let bars = same ? p.bars : {}, complete = same ? p.complete : false, barsAt = same ? p.barsAt : 0;
+  if (needBars) {
+    const start = iso(new Date(now - (open ? 1 : 6) * 864e5));
+    const pullBars = async (feed, end) => {
+      const out = {};
+      const params = { symbols: unds.join(','), timeframe: '1Min', start, end: iso(end), limit: 10000, feed };
+      for (let i = 0; i < 50; i++) {
+        const r = await api.get(`${DATA}/v2/stocks/bars`, params);
+        for (const [sym, rows] of Object.entries(r.bars || {})) (out[sym] ||= []).push(...rows);
+        if (!r.next_page_token) break;
+        params.page_token = r.next_page_token;
+      }
+      return out;
+    };
+    let raw = {}, end = new Date(now - 16 * 6e4);
+    try { raw = await pullBars(undefined, end); }
+    catch (_) { end = new Date(); try { raw = await pullBars('iex', end); } catch (_) { raw = {}; } }
+    bars = {};
+    complete = !open;
+    for (const [sym, rows] of Object.entries(raw)) {
+      const reg = rows.map((b) => [Date.parse(b.t), +b.c]).filter(([t, c]) => Number.isFinite(t) && c > 0 && nyMinOf(t) >= 570 && nyMinOf(t) < 960).sort((a, b) => a[0] - b[0]);
+      if (!reg.length) continue;
+      const session = nyDayOf(reg[reg.length - 1][0]);
+      bars[sym] = reg.filter(([t]) => nyDayOf(t) === session).map(([t, c]) => ({ t: new Date(t).toISOString(), c }));
+      if (nyDayOf(end.getTime()) === session && nyMinOf(end.getTime()) < 960) complete = false;
     }
-    return out;
-  };
-  let raw = {}, end = new Date(Date.now() - 16 * 6e4);
-  try { raw = await pullBars(undefined, end); }
-  catch (_) { end = new Date(); try { raw = await pullBars('iex', end); } catch (_) { raw = {}; } }
-  const bars = {};
-  let complete = true;
-  for (const [sym, rows] of Object.entries(raw)) {
-    const reg = rows.map((b) => [Date.parse(b.t), +b.c]).filter(([t, c]) => Number.isFinite(t) && c > 0 && nyMinOf(t) >= 570 && nyMinOf(t) < 960).sort((a, b) => a[0] - b[0]);
-    if (!reg.length) continue;
-    const session = nyDayOf(reg[reg.length - 1][0]);
-    bars[sym] = reg.filter(([t]) => nyDayOf(t) === session).map(([t, c]) => ({ t: new Date(t).toISOString(), c }));
-    if (nyDayOf(end.getTime()) === session && nyMinOf(end.getTime()) < 960) complete = false;
+    barsAt = now;
   }
-  const trades = {};
-  for (const und of unds) {
-    for (const exp of exps[und]) {
+  let trades = same ? p.trades : {}, tradesAt = same ? p.tradesAt : 0;
+  if (needTrades) {
+    trades = {};
+    // closed: every strike of each expiration; open: the strikes within 5% of each untraded leg's
+    const jobs = [];
+    if (open) for (const x of untraded) { const m = OCC.exec(x), k = +m[4] / 1000; jobs.push([m[1], `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, k * 0.95, k * 1.05]); }
+    else for (const und of unds) for (const exp of exps[und]) jobs.push([und, exp]);
+    for (const [und, exp, lo, hi] of jobs) {
       const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
       for (const feed of [undefined, 'indicative']) {
         try {
-          const params = { expiration_date: exp, limit: 1000, feed };
+          const params = { expiration_date: exp, limit: 1000, feed, strike_price_gte: lo?.toFixed(2), strike_price_lte: hi?.toFixed(2) };
           for (let i = 0; i < 20; i++) {
             const r = await api.get(url, params);
             for (const [sym, sn] of Object.entries(r.snapshots || {})) {
@@ -617,11 +636,12 @@ async function lastTradeData(api, clock, optSyms, prev) {
             params.page_token = r.next_page_token;
           }
           break;
-        } catch (_) { /* try the indicative feed, else leave this expiration out */ }
+        } catch (_) { /* try the indicative feed, else leave these strikes out */ }
       }
     }
+    tradesAt = now;
   }
-  return { until: clock.next_open, key, at: Date.now(), complete, bars, trades };
+  return { key, until: open ? null : clock.next_open, at: now, barsAt, complete, bars, tradesAt, untraded, trades };
 }
 
 async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
@@ -648,7 +668,7 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   } else {
     try { clock = await api.clock(); } catch (_) { clock = null; }
   }
-  const last_trades = await lastTradeData(api, clock, openOpts, prev);
+  const last_trades = await lastTradeData(api, clock, openOpts, prev, option_snapshots);
   const out = { option_snapshots, prices, clock, stock_snapshots, last_trades };
   await addDayRanges(api, out, prev, rpUnds);
   return out;
@@ -717,7 +737,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
         b.barsTried = [...tried, ...needBars];
       }
       const optSyms = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders)])];
-      b.last_trades = await lastTradeData(api, b.clock, optSyms, cache);
+      b.last_trades = await lastTradeData(api, b.clock, optSyms, cache, b.option_snapshots);
       await addIntraday(api, b);
       const fv = await addFairValueData(api, b, cache, b.barStart);
       await saveCache(creds, { ...b, ...fv, savedAt: cache.savedAt });
