@@ -221,6 +221,27 @@ impl Analysis {
         basis
     }
 
+    /// The option contracts held now, grouped by the order that opened them (one strategy each, oldest first):
+    /// for each, its underlying and every held leg's symbol, signed quantity and cost (its lots' price × quantity
+    /// × multiplier, debit positive). Contracts held outside any opening order are left out.
+    pub fn open_groups(&self) -> Vec<(usize, String, Vec<(String, f64, f64)>)> {
+        let mut by: BTreeMap<usize, Vec<(String, f64, f64)>> = BTreeMap::new();
+        for (sym, lots) in &self.ledger.open_lots {
+            for l in lots {
+                let Some(g) = l.combo_id else { continue };
+                let legs = by.entry(g).or_default();
+                match legs.iter_mut().find(|x| &x.0 == sym) {
+                    Some(x) => { x.1 += l.qty; x.2 += l.qty * l.price * l.multiplier; }
+                    None => legs.push((sym.clone(), l.qty, l.qty * l.price * l.multiplier)),
+                }
+            }
+        }
+        by.into_iter()
+            .map(|(g, legs)| (g, self.ledger.combo(g).underlying.clone(), legs.into_iter().filter(|x| x.1.abs() > 1e-9).collect::<Vec<_>>()))
+            .filter(|x| !x.2.is_empty())
+            .collect()
+    }
+
     /// One contract's (or share position's) part of its cost group's cash in, for payoff curves and other
     /// per-leg sums: its own lots' cost, less its share (by contracts held) of what the group's
     /// already-closed legs made. A group's held legs add up to its close_basis.

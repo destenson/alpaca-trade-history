@@ -675,32 +675,61 @@ export function initStrategies(loadScript, acct) {
     }
   }
   // ------------------------------------------------------------------ open positions
-  // Option positions in `und`, one group per expiration (ratios reduced, quantity = their common factor),
-  // plus the shares when they back the group as a covered call, protective put or collar.
+  // Option positions in `und`, one group per order that opened them (ratios reduced, quantity = their common
+  // factor), from the report's lots; contracts no opening order accounts for, one group per expiration. Shares
+  // join a group when they back it as a covered call, protective put or collar.
   function positionGroups(und) {
-    const byExp = new Map();
+    const held = new Map();
     let shares = null;
     for (const p of acct.positions() || []) {
       const m = OCC.exec(p.symbol || ''), qty = +p.qty;
       if (!Number.isFinite(qty) || !qty) continue;
       if (!m) { if (p.symbol === und) shares = p; continue; }
       if (m[1] !== und) continue;
-      const d = m[2], exp = `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`;
-      if (!byExp.has(exp)) byExp.set(exp, []);
-      byExp.get(exp).push({ symbol: p.symbol, exp, t: m[3], strike: +m[4] / 1000, n: qty, cost: +p.avg_entry_price,
-        basis: +p.cost_basis, value: +p.market_value, upl: +p.unrealized_pl });
+      const d = m[2];
+      held.set(p.symbol, { p, left: qty, exp: `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`, t: m[3], strike: +m[4] / 1000 });
     }
+    // a leg of `n` contracts of a held position: its share of the position's value, at `basis` (its own cost)
+    const leg = (sym, n, basis) => {
+      const h = held.get(sym), q = +h.p.qty, value = +h.p.market_value * n / q;
+      return { symbol: sym, exp: h.exp, t: h.t, strike: h.strike, n, cost: basis / (n * 100), basis, value, upl: value - basis };
+    };
+    const raw = [];
+    for (const g of (acct.openGroups?.() || [])) {
+      if (g?.und !== und) continue;
+      const legs = [];
+      for (const l of g.legs || []) {
+        const h = held.get(l.symbol), n = +l.qty;
+        // only what Alpaca still shows as held, the same way round
+        if (!h || !n || Math.sign(n) !== Math.sign(h.left)) continue;
+        const take = Math.sign(n) * Math.min(Math.abs(n), Math.abs(h.left));
+        h.left -= take;
+        legs.push(leg(l.symbol, take, (+l.cost || 0) * take / n));
+      }
+      if (legs.length) raw.push({ key: `${und}:o${g.id}`, legs });
+    }
+    // what's left: one group per expiration, at Alpaca's average cost
+    const byExp = new Map();
+    for (const [sym, h] of held) {
+      if (Math.abs(h.left) < 1e-9) continue;
+      if (!byExp.has(h.exp)) byExp.set(h.exp, []);
+      byExp.get(h.exp).push(leg(sym, h.left, +h.p.cost_basis * h.left / +h.p.qty));
+    }
+    for (const [exp, legs] of [...byExp].sort()) raw.push({ key: `${und}:${exp}`, legs });
     const out = [];
-    for (const [exp, raw] of [...byExp].sort()) {
-      const g = raw.reduce((a, l) => gcd(a, Math.round(Math.abs(l.n))), 0) || 1;
-      const legs = raw.map((l) => ({ ...l, r: Math.round(l.n / g) })).sort((a, b) => a.strike - b.strike || a.t.localeCompare(b.t));
-      const x = { key: `${und}:${exp}`, und, exp, exps: [exp], legs, qty: g,
+    let sharesLeft = shares ? +shares.qty : 0;
+    for (const { key, legs: rl } of raw) {
+      const g = rl.reduce((a, l) => gcd(a, Math.round(Math.abs(l.n))), 0) || 1;
+      const legs = rl.map((l) => ({ ...l, r: Math.round(l.n / g) })).sort((a, b) => a.exp.localeCompare(b.exp) || a.strike - b.strike || a.t.localeCompare(b.t));
+      const exps = [...new Set(legs.map((l) => l.exp))].sort();
+      const x = { key, und, exp: exps[0], exps, legs, qty: g,
         basis: legs.reduce((a, l) => a + l.basis, 0), value: legs.reduce((a, l) => a + l.value, 0), upl: legs.reduce((a, l) => a + l.upl, 0) };
       // shares backing it: short calls only, long puts only, or one of each with equal size
       const sc = legs.filter((l) => l.t === 'C' && l.r < 0), lp = legs.filter((l) => l.t === 'P' && l.r > 0);
       const backed = legs.length === 1 ? Math.abs(legs[0].r) === 1 && (sc.length || lp.length)
         : legs.length === 2 && sc.length === 1 && lp.length === 1 && sc[0].r === -1 && lp[0].r === 1;
-      if (shares && backed && +shares.qty >= g * 100) {
+      if (shares && backed && sharesLeft >= g * 100) {
+        sharesLeft -= g * 100;
         x.stock = { qty: g * 100, cost: +shares.avg_entry_price };
         x.legs = [{ t: 'S', r: 1, symbol: und, strike: null }, ...legs];
         x.basis += x.stock.qty * x.stock.cost;
@@ -713,6 +742,7 @@ export function initStrategies(loadScript, acct) {
     return out;
   }
   const legTxtP = (legs) => legs.map((l) => (l.t === 'S' ? `${100 * l.r}× shares` : `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`)).join(' ');
+  const expsTxt = (x) => x.exps.map(expLabel).join(' / ');
   let posQuoteSeq = 0;
   function renderPositions(fetchQuotes = true) {
     const groups = st.showPos && st.und ? positionGroups(st.und) : [];
@@ -739,17 +769,18 @@ export function initStrategies(loadScript, acct) {
       const value = legsVal === null || !opt.length ? x.value : x.value - optBroker + legsVal;
       const upl = Number.isFinite(x.upl) ? x.upl + (value - x.value) : null;
       const li = el('li', {}, el('div', { class: 'soline' },
-        el('b', { text: `${name} · ${legTxtP(x.legs)} · ${expLabel(x.exp)} · ×${x.qty}` }, ...[dteBadge(x.exp)].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
+        el('b', { text: `${name} · ${legTxtP(x.legs)} · ${expsTxt(x)} · ×${x.qty}` }, ...[dteBadge(soonest(x.exps))].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
         el('span', { class: 'muted' }, `cost ${usd(x.basis, 0)} · value ${usd(value, 0)} · `,
           el('span', { class: upl === null ? '' : upl >= 0 ? 'gain' : 'loss', text: `P/L ${upl === null ? '–' : (upl >= 0 ? '+' : '') + usd(upl, 0)}` }),
           ` · close now: ${entName} ${dcTxt(ent)}, natural ${dcTxt(nat)}${x.stock ? ' (options only)' : ''}`)));
-      const can = opt.length >= 1 && opt.length <= 4;
-      const b = (text, title, fn) => { const e = el('button', { type: 'button', text, title }); e.disabled = !can; e.addEventListener('click', fn); return e; };
-      li.append(b('Load', 'Show this position in the builder, at its cost', () => loadPosition(x, 'pos')),
+      const can = opt.length >= 1 && opt.length <= 4, one = x.exps.length === 1;
+      const b = (text, title, fn, ok = can) => { const e = el('button', { type: 'button', text, title }); e.disabled = !ok; e.addEventListener('click', fn); return e; };
+      li.append(b('Load', 'Show this position in the builder, at its cost', () => loadPosition(x, 'pos'), can && one),
         b('Close…', 'Close the option legs (the existing closing-order popup)', () => closePosition(x)),
-        b('Roll…', 'Close it and open the strategy you set up in the builder, in one order', () => loadPosition(x, 'roll')));
+        b('Roll…', 'Close it and open the strategy you set up in the builder, in one order', () => loadPosition(x, 'roll'), can && one));
       li.classList.toggle('on', st.posx?.key === x.key);
       if (!can) li.append(el('span', { class: 'muted', text: '(more than 4 option legs: use the Options tab)' }));
+      else if (!one) li.append(el('span', { class: 'muted', text: '(several expirations: use the Options tab)' }));
       return li;
     }));
     if (fetchQuotes && groups.length) {
@@ -769,7 +800,7 @@ export function initStrategies(loadScript, acct) {
     const extra = {};
     if (mid !== null) { extra.mid = single ? Math.abs(mid) : mid; extra.natural = single ? Math.abs(nat) : nat; extra.prefill = Math.round((single ? Math.abs(ent) : ent) * 100) / 100; }
     acct.close(opt.map((l) => ({ symbol: l.symbol, qty: l.n })), basis, value,
-      `${x.und} close · ${legTxtP(opt)} · ${expLabel(x.exp)}${x.stock ? ' (the shares stay)' : ''}`, extra);
+      `${x.und} close · ${legTxtP(opt)} · ${expsTxt(x)}${x.stock ? ' (the shares stay)' : ''}`, extra);
   }
 
   // which named strategy (and side) an order's legs are, if any: a leg-for-leg match of type and ratio whose
@@ -849,8 +880,8 @@ export function initStrategies(loadScript, acct) {
     $('sOrder').textContent = st.mode === 'edit' ? 'Update order…' : st.mode === 'roll' ? 'Roll…' : 'Place order…';
     $('sEditStop').textContent = st.mode === 'roll' ? 'Cancel roll' : st.mode === 'pos' ? 'Close this view' : 'Stop editing';
     $('sEditing').firstChild.textContent = st.mode === 'edit' ? `Editing your open order: ${legTxt(x.legs)} · ×${x.qty} at ${dcTxt(x.net)} ${x.tif}.`
-      : st.mode === 'roll' ? `Rolling your position ${legTxtP(p.legs)} · ${expLabel(p.exp)} · ×${p.qty}: set up the new strategy below (expiration, strikes, strategy), then Roll… closes the old one and opens it in one order.`
-      : st.mode === 'pos' ? `Your position ${legTxtP(p.legs)} · ${expLabel(p.exp)} · ×${p.qty}, shown at its cost. Place order… would add a new one like it.`
+      : st.mode === 'roll' ? `Rolling your position ${legTxtP(p.legs)} · ${expsTxt(p)} · ×${p.qty}: set up the new strategy below (expiration, strikes, strategy), then Roll… closes the old one and opens it in one order.`
+      : st.mode === 'pos' ? `Your position ${legTxtP(p.legs)} · ${expsTxt(p)} · ×${p.qty}, shown at its cost. Place order… would add a new one like it.`
       : '';
   }
   function stopEditing() { st.order = null; st.posx = null; st.mode = null; st.stockCost = null; st.limitName = null; editingBanner(); renderOrders(false); renderPositions(false); }

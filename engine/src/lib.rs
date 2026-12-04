@@ -168,7 +168,10 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let due_today = fullypaid::by_day(&a.ledger.events, &a.bundle.positions).into_iter().find(|d| d.date == Some(today)).map(|d| d.required()).unwrap_or(0.0);
     let (open_need, _, _) = fullypaid::open_order_need(&a.bundle.orders, &a.bundle.option_snapshots, &a.open_positions, &a.bundle.positions);
     let fully_paid = json!({"due_today": report::jf(due_today), "open_need": report::jf(open_need)});
-    let out = json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid}).to_string();
+    // the option contracts held now, by the order that opened them, for the Strategy explorer's open positions
+    let open_groups: Vec<Value> = a.open_groups().into_iter().map(|(id, und, legs)| json!({"id": id, "und": und,
+        "legs": legs.into_iter().map(|(s, q, c)| json!({"symbol": s, "qty": q, "cost": report::jf(c)})).collect::<Vec<_>>()})).collect();
+    let out = json!({"full": full, "share": shared, "summary": summary, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups}).to_string();
     CACHE.with(|cc| *cc.borrow_mut() = cache);
     Ok(out)
 }

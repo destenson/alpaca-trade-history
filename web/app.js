@@ -1331,6 +1331,8 @@ const strategies = initStrategies(loadScript, {
   positions: () => lastPositions,
   place: (order, ref) => openOrderDialog({ id: 'strat', order, ref }, true),
   orders: () => lastOrders,
+  // the option contracts held, by the order that opened them (the engine's lots), for the open positions list
+  openGroups: () => reports?.open_groups || [],
   // an open order changed in the explorer: a new limit only -> the usual change popup (replaced in place);
   // other legs or quantity -> cancel it and place the new order, putting the original back if that fails
   edit: (id, ref) => openOrderDialog({ id, ref }),
