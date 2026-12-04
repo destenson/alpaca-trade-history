@@ -324,7 +324,7 @@ pub fn legs_html(txt: &str) -> String {
         }
     }
     let strike = |w: &str| w.trim_end_matches(['C', 'P']).parse::<f64>().unwrap_or(0.0);
-    legs.sort_by(|a, b| {
+    crate::util::sort_by(&mut legs, |a, b| {
         let (ia, ib) = (dates.iter().position(|d| *d == a.date), dates.iter().position(|d| *d == b.date));
         ia.cmp(&ib).then(strike(&a.what).total_cmp(&strike(&b.what)))
     });

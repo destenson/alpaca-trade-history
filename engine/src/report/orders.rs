@@ -210,7 +210,7 @@ impl<'a> Report<'a> {
             self.section("orders", "Orders", format!("{}<p class=\"empty\">No open option strategy orders.</p>{}", stock_card, skip_note));
             return;
         }
-        opening.sort_by(|x, y| {
+        crate::util::sort_by(&mut opening, |x, y| {
             (x.expiry.unwrap_or(NaiveDate::MAX), x.underlying.clone(), x.submitted.map(|s| s.timestamp_micros()).unwrap_or(0))
                 .cmp(&(y.expiry.unwrap_or(NaiveDate::MAX), y.underlying.clone(), y.submitted.map(|s| s.timestamp_micros()).unwrap_or(0)))
         });
@@ -238,7 +238,7 @@ impl<'a> Report<'a> {
             v
         };
         let mut stale: Vec<&rp::Underlying> = market.underlyings.values().filter(|u| u.stale() && und_set.contains(&u.symbol.as_str())).collect();
-        stale.sort_by(|x, y| util::fcmp_desc(x.mv().abs(), y.mv().abs()));
+        crate::util::sort_by(&mut stale, |x, y| util::fcmp_desc(x.mv().abs(), y.mv().abs()));
         let sfl: f64 = fin_loss.iter().sum();
         let sfg: f64 = fin_gain.iter().sum();
         let any_fill = opening.iter().any(|o| o.fill.is_some());
@@ -536,7 +536,7 @@ impl<'a> Report<'a> {
         }
         // ---- one card per underlying, alphabetical: every order on it together or one at a time
         let mut by_sym: Vec<&(String, Vec<usize>)> = groups.iter().collect();
-        by_sym.sort_by(|x, y| x.0.cmp(&y.0));
+        crate::util::sort_by(&mut by_sym, |x, y| x.0.cmp(&y.0));
         for (gi, (und, os)) in by_sym.into_iter().enumerate() {
             parts.push(self.underlying_card(gi, und, os, &opening, today, &market));
         }
@@ -553,7 +553,7 @@ impl<'a> Report<'a> {
             .f("Margin required", super::fm(false, 2))
             .tip("Margin required", "What a buy would require under Reg T at the close of the session it fills in, at your limit: 50% initial margin, or 100% when the stock isn't marginable. Sells require none.");
         let mut stocks: Vec<&PendingOrder> = allo.iter().filter(|o| !o.is_option).collect();
-        stocks.sort_by(|x, y| (x.underlying.clone(), x.submitted.map(|s| s.timestamp_micros()).unwrap_or(0)).cmp(&(y.underlying.clone(), y.submitted.map(|s| s.timestamp_micros()).unwrap_or(0))));
+        crate::util::sort_by(&mut stocks, |x, y| (x.underlying.clone(), x.submitted.map(|s| s.timestamp_micros()).unwrap_or(0)).cmp(&(y.underlying.clone(), y.submitted.map(|s| s.timestamp_micros()).unwrap_or(0))));
         for (k, o) in stocks.iter().enumerate() {
             let kind = match (o.order_type.as_str(), o.stop) {
                 (t, Some(sp)) if t.contains("stop") => format!("{} · stop ${} · {}", t.replace('_', " "), commas(sp, 2), o.tif.to_uppercase()),
@@ -778,7 +778,7 @@ impl<'a> Report<'a> {
     pub fn rp_card(&mut self, unds: &[String], how: &str) -> String {
         let Some(market) = self.market().cloned() else { return String::new() };
         let mut unds: Vec<&String> = unds.iter().collect();
-        unds.sort_by(|x, y| {
+        crate::util::sort_by(&mut unds, |x, y| {
             let k = |u: &String| market.underlyings.get(u).map(|m| -m.mv().abs()).unwrap_or(0.0);
             util::fcmp(k(x), k(y)).then(x.cmp(y))
         });
@@ -860,7 +860,7 @@ impl<'a> Report<'a> {
         // unrealized against what closing each position is measured by (its cost group's cash in), as in the tables
         let upl_of = |x: &crate::analysis::OpenPos| x.market_value - a.close_basis(&[(x.symbol.clone(), x.qty)]);
         let mut p: Vec<_> = op.iter().filter(|x| !x.unrealized_pl.is_nan() && !upl_of(x).is_nan()).collect();
-        p.sort_by(|x, y| util::fcmp(upl_of(x), upl_of(y)));
+        crate::util::sort_by(&mut p, |x, y| util::fcmp(upl_of(x), upl_of(y)));
         let data = vec![json!({"type": "bar", "orientation": "h", "y": p.iter().map(|x| format!("{}{}", leg(&x.symbol), xb_txt(&x.symbol))).collect::<Vec<_>>(),
             "x": jvec(&p.iter().map(|x| upl_of(x)).collect::<Vec<_>>(), 2),
             "marker": {"color": p.iter().map(|x| pn(upl_of(x))).collect::<Vec<_>>()}, "showlegend": false,
@@ -873,7 +873,7 @@ impl<'a> Report<'a> {
         );
         parts.push(self.fig("f_unreal", data, json!({"xaxis": {"tickprefix": "$"}, "margin": {"l": 150}}), (22 * p.len() as i64 + 60).max(300), "", "Unrealized P&L by position", &sub, false));
         let mut stocks: Vec<_> = op.iter().filter(|x| !x.is_option && !x.market_value.is_nan()).collect();
-        stocks.sort_by(|x, y| util::fcmp_desc(x.market_value, y.market_value));
+        crate::util::sort_by(&mut stocks, |x, y| util::fcmp_desc(x.market_value, y.market_value));
         if !stocks.is_empty() {
             let tot: f64 = stocks.iter().map(|x| x.market_value).sum();
             let data = vec![json!({"type": "bar", "x": stocks.iter().map(|x| x.symbol.clone()).collect::<Vec<_>>(),

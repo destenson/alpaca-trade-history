@@ -73,7 +73,7 @@ impl<'a> Report<'a> {
             return;
         }
         let mut t: Vec<&Trade> = a.trades.iter().collect();
-        t.sort_by(|x, y| x.close_time.cmp(&y.close_time));
+        crate::util::sort_by(&mut t, |x, y| x.close_time.cmp(&y.close_time));
         let pnl: Vec<f64> = t.iter().map(|x| x.pnl).collect();
         let w: Vec<f64> = pnl.iter().copied().filter(|p| *p > 0.0).collect();
         let l: Vec<f64> = pnl.iter().copied().filter(|p| *p < 0.0).collect();
@@ -131,7 +131,7 @@ impl<'a> Report<'a> {
         let sy = &a.symbols;
         if !sy.is_empty() {
             let mut s2: Vec<_> = sy.iter().filter(|r| r.trades > 0.0).collect();
-            s2.sort_by(|x, y| util::fcmp(x.realized, y.realized));
+            crate::util::sort_by(&mut s2, |x, y| util::fcmp(x.realized, y.realized));
             let data = vec![json!({"type": "bar", "orientation": "h", "y": s2.iter().map(|r| r.underlying.clone()).collect::<Vec<_>>(),
                 "x": jvec(&s2.iter().map(|r| r.realized).collect::<Vec<_>>(), 2),
                 "marker": {"color": s2.iter().map(|r| pn(r.realized)).collect::<Vec<_>>()}, "showlegend": false,
@@ -145,7 +145,7 @@ impl<'a> Report<'a> {
             parts.push(self.fig("f_bysym", data, json!({"xaxis": {"tickprefix": "$"}, "margin": {"l": 84}}), (22 * s2.len() as i64 + 60).max(300), "", "Realized P&L by underlying", &sub, false));
             let mut s3: Vec<_> = s2.iter().filter(|r| r.bhc_pnl.is_some()).collect();
             if !s3.is_empty() {
-                s3.sort_by(|x, y| util::fcmp(x.edge_closed.unwrap(), y.edge_closed.unwrap()));
+                crate::util::sort_by(&mut s3, |x, y| util::fcmp(x.edge_closed.unwrap(), y.edge_closed.unwrap()));
                 let ys: Vec<String> = s3.iter().map(|r| r.underlying.clone()).collect();
                 let data = vec![
                     json!({"type": "bar", "orientation": "h", "name": "Your realized P&L", "y": ys, "x": jvec(&s3.iter().map(|r| r.realized).collect::<Vec<_>>(), 2), "marker": {"color": S[0]}}),
@@ -194,7 +194,7 @@ impl<'a> Report<'a> {
             }
         }
         let mut order: Vec<(&str, &util::Ts)> = first.into_iter().collect();
-        order.sort_by(|x, y| y.1.cmp(x.1));
+        crate::util::sort_by(&mut order, |x, y| y.1.cmp(x.1));
         let order: Vec<&str> = order.into_iter().map(|x| x.0).collect();
         let mut data = Vec::new();
         for (win, col, name) in [(true, GAIN, "Winning lot"), (false, LOSS, "Losing lot")] {
@@ -368,6 +368,6 @@ impl<'a> Report<'a> {
 /// Newest first; ties keep their original order (pandas' descending sort).
 fn desc_by_close<'b>(t: &[&'b Trade]) -> Vec<&'b Trade> {
     let mut v: Vec<&Trade> = t.to_vec();
-    v.sort_by(|x, y| y.close_time.cmp(&x.close_time));
+    crate::util::sort_by(&mut v, |x, y| y.close_time.cmp(&x.close_time));
     v
 }

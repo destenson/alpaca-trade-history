@@ -97,7 +97,7 @@ pub fn legs_label(units: &[Unit]) -> String {
         *merged.entry(u.symbol.clone()).or_insert(0.0) += u.qty;
     }
     let mut items: Vec<(String, f64)> = merged.into_iter().collect();
-    items.sort_by(|a, b| cmp_ls(&leg_sort(&a.0), &leg_sort(&b.0)));
+    crate::util::sort_by(&mut items, |a, b| cmp_ls(&leg_sort(&a.0), &leg_sort(&b.0)));
     items
         .iter()
         .map(|(sym, q)| {
@@ -233,7 +233,7 @@ pub fn grid(units: &[&Unit], spot: f64) -> (Vec<f64>, Vec<f64>) {
     let with_strikes = |mut v: Vec<f64>| {
         let (a, b) = (v[0], v[v.len() - 1]);
         v.extend(strikes.iter().copied().filter(|k| *k > a && *k < b));
-        v.sort_by(|x, y| crate::util::fcmp(*x, *y));
+        crate::util::sort_by(&mut v, |x, y| crate::util::fcmp(*x, *y));
         v.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
         v
     };
@@ -328,7 +328,7 @@ pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Ve
         .into_iter()
         .map(|(canon, groups, names)| {
             let mut gs: Vec<Group> = groups.iter().zip(&names).map(|(g, n)| evaluate(g, n, spot, today, &xs, &risk_xs)).collect();
-            gs.sort_by(|a, b| {
+            crate::util::sort_by(&mut gs, |a, b| {
                 let ma = a.units.iter().map(|u| leg_sort(&u.symbol)).min_by(cmp_ls).unwrap();
                 let mb = b.units.iter().map(|u| leg_sort(&u.symbol)).min_by(cmp_ls).unwrap();
                 cmp_ls(&ma, &mb)
@@ -336,7 +336,7 @@ pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Ve
             Reading { groups: gs, as_opened: opened_canon.as_ref() == Some(&canon) }
         })
         .collect();
-    rs.sort_by(|a, b| {
+    crate::util::sort_by(&mut rs, |a, b| {
         (!a.as_opened, a.undefined(), a.groups.len())
             .cmp(&(!b.as_opened, b.undefined(), b.groups.len()))
             .then_with(|| a.label().cmp(&b.label()))

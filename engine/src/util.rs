@@ -11,6 +11,45 @@ pub fn finite(x: f64) -> bool {
     x.is_finite()
 }
 
+/// Sorts ``v`` stably by ``cmp`` and never panics, whatever ``cmp`` answers. The standard library's sort stops the
+/// program when it notices a comparison that isn't a consistent order (and with it the whole engine run), so every
+/// sort with a hand-written comparison in the engine goes through this one (a bottom-up merge sort of positions).
+pub fn sort_by<T, F: FnMut(&T, &T) -> std::cmp::Ordering>(v: &mut Vec<T>, mut cmp: F) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut buf = idx.clone();
+    let mut width = 1;
+    while width < n {
+        let mut i = 0;
+        while i < n {
+            let mid = (i + width).min(n);
+            let end = (i + 2 * width).min(n);
+            let (mut a, mut b, mut k) = (i, mid, i);
+            while a < mid && b < end {
+                if cmp(&v[idx[b]], &v[idx[a]]) == std::cmp::Ordering::Less {
+                    buf[k] = idx[b];
+                    b += 1;
+                } else {
+                    buf[k] = idx[a];
+                    a += 1;
+                }
+                k += 1;
+            }
+            buf[k..k + (mid - a)].copy_from_slice(&idx[a..mid]);
+            k += mid - a;
+            buf[k..k + (end - b)].copy_from_slice(&idx[b..end]);
+            i = end;
+        }
+        std::mem::swap(&mut idx, &mut buf);
+        width *= 2;
+    }
+    let mut slots: Vec<Option<T>> = v.drain(..).map(Some).collect();
+    v.extend(idx.into_iter().filter_map(|i| slots[i].take()));
+}
+
 /// A total order on floats for sorting: numbers in ascending order, NaN after every number (and equal to another
 /// NaN). A comparison that calls NaN equal to everything is not a total order, and Rust's sort panics on one.
 pub fn fcmp(a: f64, b: f64) -> std::cmp::Ordering {
@@ -69,7 +108,7 @@ pub fn median(v: &[f64]) -> f64 {
     if s.is_empty() {
         return NAN;
     }
-    s.sort_by(|a, b| fcmp(*a, *b));
+    sort_by(&mut s, |a, b| fcmp(*a, *b));
     let n = s.len();
     if n % 2 == 1 {
         s[n / 2]
@@ -555,4 +594,26 @@ mod tests {
         assert!(nums.windows(2).all(|w| w[0] >= w[1]));
         assert!(d[nums.len()..].iter().all(|x| x.is_nan()));
     }
+
+    #[test]
+    fn sort_by_matches_a_stable_sort_and_survives_a_bad_comparison() {
+        let v0: Vec<(i64, usize)> = (0..500).map(|i| ((i * 7919) % 37, i as usize)).collect();
+        let (mut a, mut b) = (v0.clone(), v0.clone());
+        sort_by(&mut a, |x, y| x.0.cmp(&y.0));
+        b.sort_by_key(|x| x.0);
+        assert_eq!(a, b);
+        // a comparison that is no order at all: the standard sort may stop the program on it, this one doesn't
+        let mut c: Vec<f64> = (0..300).map(|i| if i % 4 == 0 { NAN } else { (i % 13) as f64 }).collect();
+        sort_by(&mut c, |x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        assert_eq!(c.len(), 300);
+        let mut n = 0u64;
+        let mut d: Vec<usize> = (0..200).collect();
+        sort_by(&mut d, |_, _| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            [std::cmp::Ordering::Less, std::cmp::Ordering::Equal, std::cmp::Ordering::Greater][(n >> 33) as usize % 3]
+        });
+        d.sort();
+        assert_eq!(d, (0..200).collect::<Vec<_>>());
+    }
 }
+

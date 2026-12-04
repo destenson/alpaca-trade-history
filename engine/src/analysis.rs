@@ -626,7 +626,7 @@ fn combos(ledger: &Ledger, open_pos: &[OpenPos], b: &Bundle, start_d: Option<Nai
     if let Some(sd) = start_d {
         rows.retain(|r| r.is_open || r.close_time.map(|c| ny_date(&c) >= sd).unwrap_or(false));
     }
-    rows.sort_by(|a, b| a.open_time.cmp(&b.open_time));
+    crate::util::sort_by(&mut rows, |a, b| a.open_time.cmp(&b.open_time));
     rows
 }
 
@@ -826,7 +826,7 @@ fn symbol_scorecard(a: &Analysis) -> Vec<SymRow> {
         }
     }
     let mut out: Vec<SymRow> = df.into_values().collect();
-    out.sort_by(|a, b| util::fcmp(a.total_pnl, b.total_pnl));
+    crate::util::sort_by(&mut out, |a, b| util::fcmp(a.total_pnl, b.total_pnl));
     out
 }
 

@@ -48,7 +48,7 @@ impl<'a> Report<'a> {
                 *m.entry(key(r)).or_insert(0.0) += r.pnl;
             }
             let mut v: Vec<(String, f64)> = m.into_iter().collect();
-            v.sort_by(|x, y| util::fcmp(x.1, y.1));
+            crate::util::sort_by(&mut v, |x, y| util::fcmp(x.1, y.1));
             v
         };
         let grp = |key: &dyn Fn(&ComboRow) -> bool, lab: &str| Group { lab: lab.into(), tk: lab.into(), pnl: c.iter().filter(|r| key(r)).map(|r| r.pnl).collect() };
@@ -63,14 +63,14 @@ impl<'a> Report<'a> {
             *absum.entry(r.strategy.clone()).or_insert(0.0) += r.pnl.abs();
         }
         let mut top: Vec<(String, f64)> = absum.into_iter().collect();
-        top.sort_by(|x, y| util::fcmp_desc(x.1, y.1));
+        crate::util::sort_by(&mut top, |x, y| util::fcmp_desc(x.1, y.1));
         let top: Vec<String> = top.into_iter().take(5).map(|x| x.0).collect();
         let now = self.now;
         let mut cc: Vec<(&ComboRow, String, util::Ts)> = c
             .iter()
             .map(|r| (r, if top.contains(&r.strategy) { r.strategy.clone() } else { "Other".to_string() }, r.close_time.unwrap_or(now)))
             .collect();
-        cc.sort_by(|x, y| x.2.cmp(&y.2));
+        crate::util::sort_by(&mut cc, |x, y| x.2.cmp(&y.2));
         let mut names = top.clone();
         if cc.iter().any(|x| x.1 == "Other") {
             names.push("Other".into());
@@ -129,7 +129,7 @@ impl<'a> Report<'a> {
             *oc.entry(r.outcome).or_insert(0) += 1;
         }
         let mut oc: Vec<(&str, usize)> = oc.into_iter().collect();
-        oc.sort_by(|x, y| y.1.cmp(&x.1));
+        crate::util::sort_by(&mut oc, |x, y| y.1.cmp(&x.1));
         let g: Vec<Group> = oc.iter().map(|(k, _)| grp(&|r| r.outcome == *k, k)).collect();
         parts.push(self.dist_fig("f_outcome", g, "How positions ended", "", false, "trades", "", "", Some(340)));
 
@@ -208,7 +208,7 @@ impl<'a> Report<'a> {
             .f("Return on risk", super::fp(true, 0))
             .priced(self.priced_cols(&["P&L", "Return on risk"]));
         let mut rows: Vec<&ComboRow> = c.iter().collect();
-        rows.sort_by(|x, y| y.open_time.cmp(&x.open_time));
+        crate::util::sort_by(&mut rows, |x, y| y.open_time.cmp(&x.open_time));
         let closers = if self.share { HashMap::new() } else { self.close_targets() };
         // open strategies: the P&L with what they still hold closed at the natural instead of the mid
         let mark: HashMap<&str, f64> = self.a.open_positions.iter().map(|p| (p.symbol.as_str(), p.price)).collect();
@@ -645,7 +645,7 @@ impl<'a> Report<'a> {
             for (und, v) in tot {
                 greek_rows.push(GRow { sym: String::new(), und, contract: "TOTAL".into(), qty: f64::NAN, iv: None, d: v[0], g: v[1], t: v[2], v: v[3] });
             }
-            greek_rows.sort_by(|x, y| (x.und.clone(), x.contract != "TOTAL", x.contract.clone()).cmp(&(y.und.clone(), y.contract != "TOTAL", y.contract.clone())));
+            crate::util::sort_by(&mut greek_rows, |x, y| (x.und.clone(), x.contract != "TOTAL", x.contract.clone()).cmp(&(y.und.clone(), y.contract != "TOTAL", y.contract.clone())));
             let mut tb = Tbl::new(&["Underlying", "Contract", "Qty", "IV", "Δ shares", "Γ", "Θ $/day", "Vega $/vol-pt"])
                 .f("Qty", |c| if c.f().is_nan() { String::new() } else { util::g(c.f()) })
                 .f("IV", |c| if c.f().is_nan() { String::new() } else { pct(c.f(), false, 0) })
@@ -1224,7 +1224,7 @@ impl<'a> Report<'a> {
         let mut cids: Vec<usize> = held.keys().copied().collect();
         cids.sort_by_key(|c| (open_time(*c), *c));
         let mut orders: Vec<O::PendingOrder> = O::parse_orders(&a.bundle.orders).into_iter().filter(|o| o.is_option && o.legs.iter().all(|l| l.is_option())).collect();
-        orders.sort_by(|x, y| x.submitted.cmp(&y.submitted).then(x.id.cmp(&y.id)));
+        crate::util::sort_by(&mut orders, |x, y| x.submitted.cmp(&y.submitted).then(x.id.cmp(&y.id)));
         let mut left = held.clone();
         let mut groups: HashMap<usize, Vec<IndexMap<String, f64>>> = HashMap::new();
         for o in &orders {
@@ -1252,7 +1252,7 @@ impl<'a> Report<'a> {
                 }
                 if !g.is_empty() {
                     let order: Vec<&String> = held[cid].keys().collect();
-                    g.sort_by(|k1, _, k2, _| order.iter().position(|s| *s == k1).cmp(&order.iter().position(|s| *s == k2)));
+                    g.sort_by_cached_key(|k, _| order.iter().position(|s| *s == k));
                     groups.entry(*cid).or_default().push(g);
                 }
             }

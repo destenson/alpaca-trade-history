@@ -57,7 +57,7 @@ pub struct Row {
 
 pub fn reinvest_table(combos: &[ComboRow], bars: &Value, price_now: &dyn Fn(&str) -> Option<f64>, held: &IndexMap<String, f64>) -> Vec<Row> {
     let mut done: Vec<&ComboRow> = combos.iter().filter(|c| !c.is_open && c.close_time.is_some()).collect();
-    done.sort_by(|a, b| a.close_time.cmp(&b.close_time));
+    crate::util::sort_by(&mut done, |a, b| a.close_time.cmp(&b.close_time));
     let mut groups: IndexMap<&str, Vec<&ComboRow>> = IndexMap::new();
     for c in done {
         groups.entry(c.underlying.as_str()).or_default().push(c);
@@ -105,7 +105,7 @@ pub fn reinvest_table(combos: &[ComboRow], bars: &Value, price_now: &dyn Fn(&str
             short_by: wins.shares as f64 - held_q,
         });
     }
-    rows.sort_by(|a, b| b.profits.total_cmp(&a.profits).then(b.net.total_cmp(&a.net)));
+    crate::util::sort_by(&mut rows, |a, b| b.profits.total_cmp(&a.profits).then(b.net.total_cmp(&a.net)));
     rows
 }
 
@@ -175,6 +175,6 @@ pub fn dividend_table(divs: &[(NaiveDate, String, f64)], buys: &[(NaiveDate, Str
             short_by: plan.shares as f64 - bought_since,
         });
     }
-    rows.sort_by(|a, b| b.paid.total_cmp(&a.paid));
+    crate::util::sort_by(&mut rows, |a, b| b.paid.total_cmp(&a.paid));
     rows
 }

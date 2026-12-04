@@ -102,7 +102,7 @@ pub fn make_shareable(a: &Analysis, notional: f64) -> Analysis {
         r.edge_closed = None;
     }
     s.symbols.retain(|r| r.trades > 0.0);
-    s.symbols.sort_by(|a, b| util::fcmp(a.total_pnl, b.total_pnl));
+    crate::util::sort_by(&mut s.symbols, |a, b| util::fcmp(a.total_pnl, b.total_pnl));
 
     let unreal: f64 = {
         let v: Vec<f64> = a.open_positions.iter().map(|p| p.unrealized_pl).filter(|x| !x.is_nan()).collect();

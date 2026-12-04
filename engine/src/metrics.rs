@@ -408,7 +408,7 @@ pub fn drawdown_periods(df: &EqFrame, top: usize) -> Vec<Drawdown> {
             start = None;
         }
     }
-    rows.sort_by(|a, b| util::fcmp(a.depth, b.depth));
+    crate::util::sort_by(&mut rows, |a, b| util::fcmp(a.depth, b.depth));
     rows.truncate(top);
     rows
 }
