@@ -1966,15 +1966,19 @@ $('ordGo').addEventListener('click', async () => {
   };
   // wait for the cancel to be confirmed before placing the new order (an order at the exchange can take a
   // while to cancel, most of all outside market hours): up to two minutes, then report it
-  let st = '';
+  // Outside market hours Alpaca holds the cancel ("pending_cancel") until the open: the order can't fill
+  // meanwhile, so the new order is placed right away and queues for the open.
+  let st = '', closedMkt = false;
+  try { closedMkt = (await api.clock())?.is_open === false; } catch (_) { /* unknown: wait for the cancel */ }
   for (let i = 0, t0 = Date.now(); Date.now() - t0 < 120e3; i++) {
     try { st = (await api.getOrder(c.id))?.status || ''; } catch (_) { st = ''; }
     if (['canceled', 'filled', 'expired', 'rejected'].includes(st)) break;
+    if (st === 'pending_cancel' && closedMkt) break;
     if (i >= 6) $('ordGo').textContent = `Waiting for Alpaca to confirm the cancel (${st || '…'})…`;
     await new Promise((r) => setTimeout(r, i < 10 ? 500 : 2000));
   }
   if (st === 'filled') { await afterOrderChange(`· ${c.und} order filled before it could be cancelled; nothing new was placed`, true); return; }
-  if (st !== 'canceled' && st !== 'expired' && st !== 'rejected') {
+  if (st !== 'canceled' && st !== 'expired' && st !== 'rejected' && !(st === 'pending_cancel' && closedMkt)) {
     await stuck(`Alpaca accepted the cancel but hasn't confirmed it after two minutes (status ${st || 'unknown'}), so the new order wasn't placed yet, to avoid two orders at once. Once it shows as cancelled, place it again from "Cancelled in the last day" below the report.`);
     return;
   }
@@ -1998,7 +2002,7 @@ $('ordGo').addEventListener('click', async () => {
     const nb = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
     if (c.qtyChanged) nb.qty = String(c.qty);
     const res = await placeRetry(nb);
-    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
+    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
   } catch (e) {
     if (e.network) {
       await stuck(`The old order was cancelled, and the new one may or may not have reached Alpaca (${e.message}). Check the open orders before placing it again.`);
