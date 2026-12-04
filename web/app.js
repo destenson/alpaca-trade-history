@@ -1700,6 +1700,9 @@ function uncoveredBy(o) {
   const calls = extra('C'), puts = extra('P');
   return { calls: [...new Set(calls.map((x) => x.s))], puts: [...new Set(puts.map((x) => x.s))], putCash: puts.reduce((s, x) => s + x.k * 100, 0) };
 }
+// An order that closes (sells or buys back) a position: Alpaca keeps those contracts or shares reserved for
+// it until its cancel completes, so a new order closing them is refused while the cancel is pending
+const holdsQty = (o) => (o.legs?.length ? o.legs : [o]).some((l) => /_to_close$/.test(l.position_intent || '') || (!OCC.test(l.symbol || '') && l.side === 'sell'));
 // Contracts the cancelled closing orders close that the new one doesn't: left with no closing order
 function leftOpen(c) {
   const n = new Map();
@@ -2043,6 +2046,19 @@ $('ordGo').addEventListener('click', async () => {
     c.convert = !!sl && !c.isOco && !c.place;
     c.recreate = c.recreate0 || c.convert || tifRecreate(c);
     if (nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
+    // Outside market hours Alpaca holds the cancel of an order already at the exchange until the open, and
+    // keeps what it closes reserved meanwhile: a new order closing the same contracts would be refused, and
+    // the old one couldn't be put back either, so nothing is cancelled
+    const kill = c.conflicts?.length ? c.conflicts : c.recreate && !c.place ? [c.order] : [];
+    if (kill.some(holdsQty)) {
+      let closed = false;
+      try { closed = (await new Alpaca(lastCreds).clock())?.is_open === false; } catch (_) { /* unknown: let Alpaca decide */ }
+      const atExchange = kill.filter((x) => holdsQty(x) && x.status !== 'accepted');
+      if (closed && atExchange.length) {
+        showOrdErr(`The market is closed, and Alpaca holds the cancel of ${atExchange.length === 1 ? 'an order' : 'orders'} already at the exchange (${atExchange.map((x) => legText(x)).join('; ')}) until the open, keeping ${atExchange.length === 1 ? 'its' : 'their'} contracts reserved, so it would refuse the new order. Try again once the market opens. Nothing was sent.`);
+        return;
+      }
+    }
     // a closing order that would leave a short leg uncovered: Alpaca rejects it, so it is stopped here
     const unc = c.closing ? uncoveredBy(c.order) : null;
     if (unc?.calls.length) {
@@ -2231,14 +2247,16 @@ $('ordGo').addEventListener('click', async () => {
     for (let i = 0; Date.now() - t0 < 120e3; i++) {
       try { st = (await api.getOrder(killed[k]))?.status || ''; } catch (_) { st = ''; }
       if (['canceled', 'filled', 'expired', 'rejected'].includes(st)) break;
-      if (st === 'pending_cancel' && closedMkt) break;
+      if (st === 'pending_cancel' && closedMkt) break;      // held until the open: waiting won't change it
       if (i >= 6) $('ordGo').textContent = `Waiting for Alpaca to confirm the cancel (${st || '…'})…`;
       await new Promise((r) => setTimeout(r, i < 10 ? 500 : 2000));
     }
     sts.push(st);
   }
   // the worst outcome decides: a fill, then a cancel not yet confirmed, then pending until the open
-  const okSt = (x) => x === 'canceled' || x === 'expired' || x === 'rejected' || (x === 'pending_cancel' && closedMkt);
+  // a pending cancel of an order that closes a position keeps its contracts reserved: no new order can close them
+  const holding = (c.conflicts?.length ? c.conflicts : [c.swap || c.order]).some(holdsQty);
+  const okSt = (x) => x === 'canceled' || x === 'expired' || x === 'rejected' || (x === 'pending_cancel' && closedMkt && !holding);
   st = sts.find((x) => x === 'filled') ?? sts.find((x) => !okSt(x)) ?? sts.find((x) => x === 'pending_cancel') ?? sts[0] ?? '';
   if (killRefused && st !== 'filled' && okSt(st)) {     // one of several couldn't be cancelled: put the others back
     $('ordGo').textContent = 'Restoring…';
@@ -2251,7 +2269,11 @@ $('ordGo').addEventListener('click', async () => {
     return;
   }
   if (st === 'filled') { await afterOrderChange(`· ${c.und} order filled before it could be cancelled; nothing new was placed`, true); return; }
-  if (st !== 'canceled' && st !== 'expired' && st !== 'rejected' && !(st === 'pending_cancel' && closedMkt)) {
+  if (st === 'pending_cancel' && closedMkt && holding) {
+    await stuck(`Alpaca accepted the cancel but holds it until the market opens, and keeps the contracts reserved for the old order until then, so the new order couldn't be placed. The old order won't fill meanwhile; once the market opens it is cancelled, and you can place the new one then.`);
+    return;
+  }
+  if (!okSt(st)) {
     await stuck(`Alpaca accepted the cancel but hasn't confirmed it after two minutes (status ${st || 'unknown'}), so the new order wasn't placed yet, to avoid two orders at once. Once it shows as cancelled, place it again from "Cancelled in the last day" below the report.`);
     return;
   }
