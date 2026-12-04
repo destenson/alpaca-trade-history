@@ -267,7 +267,7 @@ export function initStrategies(loadScript, acct) {
   }
   async function fillSymbols() {
     const counts = {};
-    for (const o of openingOrders()) counts[o.und] = (counts[o.und] || 0) + 1;
+    for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
     const held = [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort();
     const posN = {};
     if (st.showPos) for (const u of held) { const n = positionGroups(u).length; if (n) posN[u] = n; }
@@ -330,8 +330,11 @@ export function initStrategies(loadScript, acct) {
       }
       const exp = x.exps.length === 1 ? expLabel(x.exps[0]) : x.exps.map(expLabel).join(' / ');
       const mkt = mid === null ? 'no quote now' : `now mid ${dcTxt(mid)} · natural ${dcTxt(nat)}`;
-      const li = el('li', {}, el('div', { class: 'soline' }, el('b', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty}` }, ...[dteBadge(soonest(x.exps))].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
-        el('span', { class: 'muted', text: `limit ${dcTxt(x.net)} ${x.tif} · ${mkt}` })));
+      // an order whose cancel Alpaca holds until the open: marked, and only Load is offered (it can't be changed)
+      const pend = x.status === 'pending_cancel';
+      const pendBadge = pend ? el('span', { class: 'xbadge dn', title: 'Alpaca holds the cancel until the market opens; this order can\'t fill meanwhile', text: 'cancel pending' }) : null;
+      const li = el('li', {}, el('div', { class: 'soline' }, el('b', { text: `${legTxt(x.legs)} · ${exp} · ×${x.qty}` }, ...[dteBadge(soonest(x.exps)), pendBadge].filter(Boolean).map((b) => (b.style.marginLeft = '6px', b))),
+        el('span', { class: 'muted', text: `limit ${dcTxt(x.net)} ${x.tif}${pend ? ' · cancelled at the open' : ''} · ${mkt}` })));
       const editing = st.order?.id === x.id;
       li.classList.toggle('on', editing);
       if (x.exps.length > 1) li.append(el('span', { class: 'muted', text: '(several expirations: change it on the Orders tab)' }));
@@ -346,7 +349,7 @@ export function initStrategies(loadScript, acct) {
         const one = x.legs.length === 1;
         const kl = el('button', { type: 'button', text: 'Cancel', title: 'Cancel this order at Alpaca' });
         kl.addEventListener('click', () => acct.edit(x.id, { kill: true, ...(mid === null ? {} : { mid: one ? Math.abs(mid) : mid, natural: one ? Math.abs(nat) : nat }) }));
-        li.append(ld, ed, kl);
+        if (pend) li.append(ld); else li.append(ld, ed, kl);
       }
       return li;
     }));
