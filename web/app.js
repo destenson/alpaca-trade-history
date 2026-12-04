@@ -254,8 +254,10 @@ class Alpaca {
   cancelOrder(id) { return this.send('DELETE', `/v2/orders/${encodeURIComponent(id)}`); }
   getOrder(id) { return this.send('GET', `/v2/orders/${encodeURIComponent(id)}?nested=true`); }
   placeOrder(body) { return this.send('POST', '/v2/orders', body); }
-  closedOrders(after) {
-    return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, after, limit: 100, direction: 'desc' });
+  // the latest closed orders, newest submitted first (Alpaca's "after" filters on when an order was
+  // submitted, not when it was cancelled, so it can't select recent cancels)
+  closedOrders() {
+    return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc' });
   }
   positions() { return this.get(`${this.base}/v2/positions`); }
   clock() { return this.get(`${this.base}/v2/clock`); }
@@ -1992,11 +1994,13 @@ $('ordGo').addEventListener('click', async () => {
 const legSig = (o) => (o.legs?.length ? o.legs : [o]).map((l) => `${l.symbol}:${l.side}:${l.ratio_qty || 1}`).sort().join(',') + '×' + o.qty;
 async function recentCancels(api, open) {
   try {
-    const after = new Date(Date.now() - 24 * 3600e3).toISOString();
-    const closed = await api.closedOrders(after);
+    // cancelled in the last day, whenever it was placed; newest cancel first
+    const since = Date.now() - 24 * 3600e3;
+    const closed = ((await api.closedOrders()) || []).filter((o) => Date.parse(o.canceled_at || '') >= since)
+      .sort((a, b) => Date.parse(b.canceled_at) - Date.parse(a.canceled_at));
     const openSigs = new Set(open.map(legSig));
     const seen = new Set(), out = [];
-    for (const o of closed || []) {
+    for (const o of closed) {
       const legs = o.legs?.length ? o.legs : [o];
       if (o.status !== 'canceled' || o.type !== 'limit' || o.limit_price == null || +o.filled_qty > 0) continue;
       if (!legs.every((l) => OCC.test(l.symbol || ''))) continue;      // option orders only
