@@ -722,8 +722,8 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   }
   if (needSnap.length) {
     step('Checking after-hours and overnight prices for option underlyings…');
-    Object.assign(stock_snapshots.default, await api.stockSnapshots(needSnap));
-    const night = await api.stockSnapshots(needSnap, 'overnight');
+    const [dflt, night] = await Promise.all([api.stockSnapshots(needSnap), api.stockSnapshots(needSnap, 'overnight')]);
+    Object.assign(stock_snapshots.default, dflt);
     if (Object.keys(night).length) stock_snapshots.overnight = { ...(stock_snapshots.overnight || {}), ...night };
   }
   const last_trades = await lastTradeData(api, clock, openOpts, prev, option_snapshots);
@@ -782,17 +782,15 @@ async function fetchBundle(creds, benchmarks, force = false) {
   if (closedSince) {
     step('Market closed since the last download: checking open orders and positions…');
     let positions, orders;
-    try { [positions, orders] = [await api.positions(), await api.openOrders()]; }
+    try { [positions, orders] = await Promise.all([api.positions(), api.openOrders()]); }
     catch (e) {
       if (e.status === 401 || e.status === 403) throw new Error(`Alpaca rejected these keys for the ${creds.env} endpoint.`);
       throw e;
     }
     if (posKey(positions) === posKey(cache.positions || [])) {
-      const b = { ...cache, positions, orders, ...await legParents(api, cache, orders) };
-      // order legs or benchmarks not seen before: fetch just those
+      const [parents, clockNow] = await Promise.all([legParents(api, cache, orders), api.clock().catch(() => null)]);
+      const b = { ...cache, positions, orders, ...parents };
       // the saved quotes are the closing ones (fetch just new contracts), else fetch them all once more
-      let clockNow = null;
-      try { clockNow = await api.clock(); } catch (_) { /* keep the saved clock */ }
       if (clockNow) b.clock = clockNow;
       const final = optionQuotesFinal(b.clock, cache);
       const allOpts = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders)])];
@@ -808,8 +806,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
       if (stockSessionLive() || newUnds.length) {
         const want = stockSessionLive() ? [...new Set([...rpUnds, ...Object.keys(b.stock_snapshots?.default || {})])] : newUnds;
         step('Checking after-hours / overnight prices…');
-        const dflt = await api.stockSnapshots(want);
-        const night = await api.stockSnapshots(want, 'overnight');
+        const [dflt, night] = await Promise.all([api.stockSnapshots(want), api.stockSnapshots(want, 'overnight')]);
         b.stock_snapshots = { default: { ...(b.stock_snapshots?.default || {}), ...dflt },
                               overnight: { ...(b.stock_snapshots?.overnight || {}), ...night } };
       }
@@ -1195,7 +1192,7 @@ async function liveTick() {
   stepSink = () => {};
   try {
     const api = new Alpaca(lastCreds);
-    const [positions, orders] = [await api.positions(), await api.openOrders()];
+    const [positions, orders] = await Promise.all([api.positions(), api.openOrders()]);
     if (posKey(positions) !== posKey(lastBundle.positions || [])) { stepSink = sink; liveBusy = false; return refresh(false, true); }
     const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(lastBundle.activities), lastBundle.bars, lastBundle);
     const b = { ...lastBundle, positions, orders, ...snaps, prices: { ...(lastBundle.prices || {}), ...snaps.prices } };

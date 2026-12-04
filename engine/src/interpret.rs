@@ -274,7 +274,7 @@ pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Ve
     let (xs, risk_xs) = grid(&all, spot);
     let whole = evaluate(&all, "Whole position", spot, today, &xs, &risk_xs);
     let mut seen: HashSet<Vec<Key>> = HashSet::new();
-    let mut out: Vec<(Vec<Key>, Vec<Vec<&Unit>>, Vec<String>)> = Vec::new();
+    let mut out: Vec<(Vec<Key>, Vec<Vec<&Unit>>, Vec<String>, Vec<Vec<usize>>)> = Vec::new();
     for part in set_partitions(units.len(), 0) {
         let groups: Vec<Vec<&Unit>> = part.iter().map(|g| g.iter().map(|&i| &units[i]).collect()).collect();
         let mut canon: Vec<Key> = groups.iter().map(|g| key(g)).collect();
@@ -295,7 +295,7 @@ pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Ve
         if names.iter().any(|n| n.is_empty()) {
             continue;
         }
-        out.push((canon, groups, names));
+        out.push((canon, groups, names, part));
     }
     let mut opened_canon: Option<Vec<Key>> = None;
     if let Some(opened) = opened.filter(|o| !o.is_empty()) {
@@ -324,10 +324,19 @@ pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Ve
             opened_canon = Some(c);
         }
     }
+    // the same group of units comes up in many readings: each one is evaluated once
+    let mut memo: std::collections::HashMap<Vec<usize>, Group> = std::collections::HashMap::new();
     let mut rs: Vec<Reading> = out
         .into_iter()
-        .map(|(canon, groups, names)| {
-            let mut gs: Vec<Group> = groups.iter().zip(&names).map(|(g, n)| evaluate(g, n, spot, today, &xs, &risk_xs)).collect();
+        .map(|(canon, groups, names, part)| {
+            let mut gs: Vec<Group> = groups
+                .iter()
+                .zip(&names)
+                .zip(&part)
+                .map(|((g, n), ix)| {
+                    memo.entry(ix.clone()).or_insert_with(|| evaluate(g, n, spot, today, &xs, &risk_xs)).clone()
+                })
+                .collect();
             crate::util::sort_by(&mut gs, |a, b| {
                 let ma = a.units.iter().map(|u| leg_sort(&u.symbol)).min_by(cmp_ls).unwrap();
                 let mb = b.units.iter().map(|u| leg_sort(&u.symbol)).min_by(cmp_ls).unwrap();
