@@ -47,6 +47,39 @@ export function bs(s, k, t, sigma, right, r) {
   const d1 = (Math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / v, d2 = d1 - v;
   return right === 'C' ? s * ncdf(d1) - k * Math.exp(-r * t) * ncdf(d2) : k * Math.exp(-r * t) * ncdf(-d2) - s * ncdf(-d1);
 }
+// The volatility smile of one expiration: each strike's IV, from the out-of-the-money side (puts below the
+// price, calls above it; the other side when that one has none), as [strike, iv] in strike order.
+export function smile(ivs, spot) {
+  const out = [];
+  for (const [k, c, p] of ivs) {
+    const v = k < spot ? (p || c) : k > spot ? (c || p) : (c && p ? (c + p) / 2 : c || p);
+    if (v > 0) out.push([k, v]);
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+/** IV at strike x: straight lines between the smile's strikes, flat beyond them. */
+export function volAt(sm, x) {
+  if (!sm.length) return null;
+  if (x <= sm[0][0]) return sm[0][1];
+  for (let i = 1; i < sm.length; i++) {
+    if (x <= sm[i][0]) { const [a, va] = sm[i - 1], [b, vb] = sm[i]; return va + (vb - va) * (x - a) / (b - a); }
+  }
+  return sm[sm.length - 1][1];
+}
+/** P(S_T < x) under the distribution the smile prices in (no drift): the slope of the put price in the strike,
+ *  N(−d2) plus vega times the smile's slope there. The slope is taken over a quarter of a standard move either
+ *  side, so noise between neighboring strikes doesn't swing it. */
+export function smileCdf(sm, spot, t, x) {
+  if (!(x > 0)) return 0;
+  if (!Number.isFinite(x)) return 1;
+  const v = volAt(sm, x);
+  if (!(v > 0) || !(t > 0)) return x > spot ? 1 : 0;
+  const sd = v * Math.sqrt(t), h = Math.max(0.25 * spot * sd, 1e-6);
+  const slope = (volAt(sm, x + h) - volAt(sm, Math.max(x - h, 1e-9))) / (x + h - Math.max(x - h, 1e-9));
+  const d1 = Math.log(spot / x) / sd + sd / 2, d2 = d1 - sd;
+  const vega = spot * Math.exp(-d1 * d1 / 2) / Math.sqrt(2 * Math.PI) * Math.sqrt(t);
+  return Math.min(1, Math.max(0, ncdf(-d2) + vega * slope));
+}
 const intrinsic = (t, k, x) => (t === 'C' ? Math.max(x - k, 0) : Math.max(k - x, 0));
 const gcd = (a, b) => (b ? gcd(b, a % b) : Math.abs(a));
 
@@ -1143,11 +1176,10 @@ export function initStrategies(loadScript, acct) {
 
   // ------------------------------------------------------------------ scanner
   // Every defined-risk strategy on the listed, quoted contracts of every listed expiration, both
-  // sides, quantity 1, ranked by expected P/L under a lognormal at that expiration's at-the-money IV.
+  // sides, quantity 1, ranked by expected P/L under the distribution that expiration's smile prices in.
   const sc = { run: 0, rows: [], key: 'ev', dir: -1, qcache: {} };
   const SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
   const RR_UP = 1.1, RR_DOWN = 0.9;     // the reward/risk cap: 10% a session up, 10% a session down
-  const lnCdf = (spot, sig, x) => (x <= 0 ? 0 : ncdf(Math.log(x / spot) / sig + sig / 2));   // P(S_T < x), no drift
   function strikeCombos(id, ks, spot) {
     const n = ks.length, out = [];
     const lo = ks.filter((k) => k <= spot), hi = ks.filter((k) => k >= spot);
@@ -1184,7 +1216,8 @@ export function initStrategies(loadScript, acct) {
   }
   function scanExp(exp, quotes, spot) {
     const chain = st.chain[exp];
-    const T = Math.max(dteOf(exp), 0.5) / 365;
+    // time to the expiration's close, to the minute (whole days are off by up to half a day: a lot for a short expiration)
+    const T = Math.max((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5, 0.5) / 365;
     const q = (t, k) => quotes[chain[t].get(k)];
     const ok = (x) => x && x.bid > 0 && x.ask > 0;
     // at-the-money IV of this expiration
@@ -1203,7 +1236,11 @@ export function initStrategies(loadScript, acct) {
       for (let i = i0; i >= 0; i -= step) keep.add(ks[Math.round(i)]);
       ks = ks.filter((k) => keep.has(k));
     }
-    const ev0 = (t, k) => bs(spot, k, T, iv, t, 0);   // expected payoff per share
+    // the market's smile: every strike's own IV (chance of profit and expected P/L price each strike at its
+    // own IV, not the at-the-money one for all)
+    const sm = smile(all.map((k) => [k, q('C', k)?.iv, chain.P.has(k) ? q('P', k)?.iv : null]), spot);
+    const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t, 0);   // expected payoff per share
+    const cdf = (x) => smileCdf(sm, spot, T, x);
     const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
     const out = [];
     for (const s0 of STRATEGIES) {
@@ -1238,11 +1275,14 @@ export function initStrategies(loadScript, acct) {
           const swing = Math.abs(pu - p0) + Math.abs(pd - p0), tilt = swing / 3;
           const outlook = swing > 0.01 && pu - pd > tilt ? 'Bullish' : swing > 0.01 && pd - pu > tilt ? 'Bearish' : p0 >= (pu + pd) / 2 ? 'Neutral' : 'Volatile';
           // chance of profit: the stretches between breakevens where the P/L is positive
+          // (probabilities from the smile, kept in order so no stretch counts below zero)
           const edges = [0, ...a.be, Infinity];
+          const F = edges.map(cdf);
+          for (let i = 1; i < F.length; i++) F[i] = Math.max(F[i], F[i - 1]);
           let pop = 0;
           for (let i = 0; i < edges.length - 1; i++) {
             const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
-            if (pnlAt(legs, m, -net * 100) > 0) pop += (edges[i + 1] === Infinity ? 1 : lnCdf(spot, sig, edges[i + 1])) - lnCdf(spot, sig, edges[i]);
+            if (pnlAt(legs, m, -net * 100) > 0) pop += F[i + 1] - F[i];
           }
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
             rr: capP / -a.maxL, rrCap: capped, pop, ev: (exp0 - net) * 100,
