@@ -1148,7 +1148,8 @@ export function initStrategies(loadScript, acct) {
     }
     if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
     const shapes = [];
-    if (st.range) shapes.push(rangeShape(st.range, c.muted));
+    // the current price is part of the day: an overnight print outside the range widens it
+    if (st.range) shapes.push(rangeShape(st.spot > 0 ? [Math.min(st.range[0], st.spot), Math.max(st.range[1], st.spot)] : st.range, c.muted));
     if (st.spot) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: st.spot, x1: st.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
     legShapes = [];
     const tag = (l) => `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`;

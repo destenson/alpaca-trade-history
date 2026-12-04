@@ -565,10 +565,14 @@ pub fn spot_from(a: &Analysis, und: &str) -> Option<f64> {
 }
 
 /// The shaded band of `und`'s range over the last day on a P&L chart (behind the curves, with a legend entry),
-/// when the app supplied one.
-pub fn day_range_shape(a: &Analysis, und: &str) -> Option<Value> {
+/// when the app supplied one, widened to take in the chart's current price `spot` (an overnight print can be outside it).
+pub fn day_range_shape(a: &Analysis, und: &str, spot: f64) -> Option<Value> {
     let r = crate::jv::arr(a.bundle.day_range.get(und));
-    let (lo, hi) = (r.first().and_then(crate::jv::float_of)?, r.get(1).and_then(crate::jv::float_of)?);
+    let (mut lo, mut hi) = (r.first().and_then(crate::jv::float_of)?, r.get(1).and_then(crate::jv::float_of)?);
+    if spot > 0.0 {
+        lo = lo.min(spot);
+        hi = hi.max(spot);
+    }
     if !(lo > 0.0 && hi >= lo) {
         return None;
     }

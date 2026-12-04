@@ -738,7 +738,7 @@ impl<'a> Report<'a> {
         }
         let mut shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
                             {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
-        if let Some(r) = super::day_range_shape(a, und) {
+        if let Some(r) = super::day_range_shape(a, und, sp) {
             shapes.as_array_mut().unwrap().push(r);
         }
         let mu = market.underlyings.get(und);
