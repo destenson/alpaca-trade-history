@@ -509,6 +509,19 @@ function mergeBars(old, fresh) {
   return { bars: out, rescaled };
 }
 
+// Daily bars from a few days before each symbol's own last saved bar, one download per start date, so a symbol
+// whose bars stopped long ago (delisted or renamed) doesn't pull every other symbol's whole history again.
+async function dailyBarsSince(api, syms, lastOf, from, adjustment) {
+  const groups = {};
+  for (const s of syms) {
+    const last = lastOf(s);
+    const start = last ? new Date(Date.parse(last) - 5 * 864e5).toISOString().slice(0, 10) + 'T00:00:00Z' : from;
+    (groups[start] ||= []).push(s);
+  }
+  const out = {};
+  for (const [start, list] of Object.entries(groups)) Object.assign(out, await api.dailyBars(list, start, adjustment));
+  return out;
+}
 // Unadjusted daily closes of every stock traded and daily bars of every option contract held, from which the
 // engine rebuilds each day's equity at fair value. Only what is new since `prev` is downloaded: option
 // contracts that had expired or were no longer held when their bars were last downloaded are complete.
@@ -522,10 +535,7 @@ async function addFairValueData(api, b, prev, barStart) {
   const inc = stocks.filter((s) => rawTried.has(s) && raw[s]?.length);
   if (fresh.length || inc.length) step(`Downloading unadjusted daily prices (${stocks.length} symbols)…`);
   if (fresh.length) Object.assign(raw, await api.dailyBars(fresh, barStart, 'raw'));
-  if (inc.length) {
-    const lastDay = inc.map((s) => raw[s].at(-1).t).sort()[0];
-    Object.assign(raw, mergeBars(raw, await api.dailyBars(inc, back5(lastDay), 'raw')).bars);
-  }
+  if (inc.length) Object.assign(raw, mergeBars(raw, await dailyBarsSince(api, inc, (s) => raw[s].at(-1)?.t, barStart, 'raw')).bars);
   const first = {};
   for (const a of b.activities) {
     const d = actDate(a);
@@ -835,9 +845,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
     const inc = allSyms.filter((s) => !full.includes(s) && cache.bars[s]);   // symbols with no bars stay skipped
     barsTried = [...new Set([...tried, ...allSyms])];
     step(`Updating daily prices (${inc.length} symbols${full.length ? `, ${full.length} in full` : ''})…`);
-    const lastDay = inc.map((s) => cache.bars[s]?.at(-1)?.t).filter(Boolean).sort()[0];
-    const incStart = lastDay ? new Date(Date.parse(lastDay) - 5 * 864e5).toISOString().slice(0, 10) + 'T00:00:00Z' : barStart;
-    const merged = mergeBars(cache.bars, inc.length ? await api.dailyBars(inc, incStart) : {});
+    const merged = mergeBars(cache.bars, inc.length ? await dailyBarsSince(api, inc, (s) => cache.bars[s].at(-1)?.t, barStart) : {});
     bars = merged.bars;
     const redo = [...new Set([...full, ...merged.rescaled])];
     if (merged.rescaled.length) note(`(re-adjusted history: ${merged.rescaled.join(', ')})`);
