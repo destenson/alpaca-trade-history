@@ -227,7 +227,9 @@ impl<'a> Report<'a> {
         let fin_gain: Vec<f64> = priced.iter().map(|&i| opening[i].max_gain).filter(|v| !v.is_infinite()).collect();
         let n_unl = priced.iter().filter(|&&i| opening[i].max_loss.is_infinite()).count();
         let pops: Vec<f64> = priced.iter().filter_map(|&i| opening[i].pop).collect();
-        let edge: Vec<f64> = opening.iter().filter(|o| o.mid_now.is_some() && o.net.is_some() && !o.net_is_estimate).map(|o| o.mid_now.unwrap() - o.net.unwrap()).collect();
+        // against the entry price now (the mid, or the model value as the Pricing setting says)
+        let ep = if market.use_model() { "model" } else { "mid" };
+        let edge: Vec<f64> = opening.iter().filter(|o| o.entry_now.is_some() && o.net.is_some() && !o.net_is_estimate).map(|o| o.entry_now.unwrap() - o.net.unwrap()).collect();
         let nearest = opening.iter().filter_map(|o| o.expiry).min();
         let und_set: Vec<&str> = {
             let mut v: Vec<&str> = opening.iter().map(|o| o.underlying.as_str()).collect();
@@ -253,8 +255,8 @@ impl<'a> Report<'a> {
             ("Combined max profit".into(), if fin_gain.is_empty() { "–".into() } else { money(sfg, false, 0) },
                 if !fin_loss.is_empty() && sfl != 0.0 { format!("reward/risk {:.2}", sfg / -sfl) } else { String::new() }),
             ("Median prob. of profit".into(), if pops.is_empty() { "–".into() } else { pct(util::median(&pops), false, 0) }, "at first expiry, from implied vol".into()),
-            ("Limits vs mid".into(), if edge.is_empty() { "–".into() } else { format!("{}/{}", edge.iter().filter(|e| **e >= -0.005).count(), edge.len()) },
-                "priced at or better than the quoted mid (less likely to fill)".into()),
+            (format!("Limits vs {}", ep), if edge.is_empty() { "–".into() } else { format!("{}/{}", edge.iter().filter(|e| **e >= -0.005).count(), edge.len()) },
+                format!("priced at or better than the {} (less likely to fill)", if ep == "mid" { "quoted mid" } else { "model value" })),
             ("Likely to fill".into(),
                 if any_fill { format!("{}/{}", opening.iter().filter(|o| o.fill.as_ref().and_then(|f| f.h[0]).unwrap_or(0.0) >= 0.5).count(), opening.iter().filter(|o| o.fill.is_some()).count()) } else { "–".into() },
                 "<a href=\"#fillodds\" class=\"tilelink\">50%+ chance in the next session: see which</a>".into()),
@@ -328,10 +330,11 @@ impl<'a> Report<'a> {
             }
             None => Cell::s("–"),
         };
-        let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", "Mid (quoted)", "Natural", "Edge vs mid", est_col, "Edge vs est.", "Margin required", "TIF", "Placed"])
+        let edge_col = format!("Edge vs {}", ep);
+        let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", "Mid (quoted)", "Natural", &edge_col, est_col, "Edge vs est.", "Margin required", "TIF", "Placed"])
             .f("Margin required", super::fm(false, 2))
             .tip("Margin required", "What this order would require under Reg T at the close of the session it fills in: its bought legs that open positions in full (long options have no loan value), at the price each would fill at when the order fills at your limit (each leg starts at its mid, and the gap to your limit is shared out in proportion to each leg's bid/ask spread). These add up to the Overview tab's Reg T for open orders.")
-            .f("Edge vs mid", super::fm(true, 2))
+            .f(&edge_col, super::fm(true, 2))
             .f("Edge vs est.", super::fm(true, 2));
         let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", "Natural", "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])
             .f("Max profit", super::flim())
@@ -342,7 +345,7 @@ impl<'a> Report<'a> {
             .f("Exp. profit", super::flim());
         let held: HashMap<&str, f64> = a.open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();
         for (k, o) in opening.iter().enumerate() {
-            let em = match (o.mid_now, o.net) {
+            let em = match (o.entry_now, o.net) {
                 (Some(m), Some(n)) if !o.net_is_estimate => (m - n) * o.units * o.mult(),
                 _ => f64::NAN,
             };
@@ -391,10 +394,11 @@ impl<'a> Report<'a> {
         }
         let legs_note = "<b>Legs</b>: blue = buy, red = sell, a quantity only when it isn't 1, each expiry written once.";
         parts.push(format!(
-            "<figure class=\"card wide\"><h3>Entry: prices and estimates</h3><p class=\"sub\">Net price per spread: debit you pay or credit you receive. Mid/natural are the last quotes (stale while the market is closed); <b>Est.</b> is the model value at {} from the re-pricing inputs above. <b>Edge</b> = dollars your limit is better than the mid / estimate (blue: a better price, but less likely to fill; red: you are paying up). {}</p>{}</figure>",
+            "<figure class=\"card wide\"><h3>Entry: prices and estimates</h3><p class=\"sub\">Net price per spread: debit you pay or credit you receive. Mid/natural are the last quotes (stale while the market is closed); <b>Est.</b> is the model value at {} from the re-pricing inputs above. <b>Edge</b> = dollars your limit is better than the {} / estimate (blue: a better price, but less likely to fill; red: you are paying up). {}</p>{}</figure>",
             w,
+            if ep == "mid" { "mid" } else { "model value (the header's Pricing)" },
             legs_note,
-            table(&entry, "t_orders", &["Edge vs mid", "Edge vs est."])
+            table(&entry, "t_orders", &[edge_col.as_str(), "Edge vs est."])
         ));
         parts.push(format!(
             "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (lognormal at the legs' IV, no drift). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide. {}{}</p>{}</figure>",

@@ -177,15 +177,48 @@ impl Underlying {
     }
 }
 
+/// The web app's Pricing setting: what a strategy not traded yet is priced at, for every figure computed from
+/// that price. Auto: the model value while the market is closed, the mid while it's open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pricing {
+    #[default]
+    Auto,
+    Mid,
+    Model,
+}
+
+impl Pricing {
+    pub fn parse(s: &str) -> Pricing {
+        match s {
+            "mid" => Pricing::Mid,
+            "model" => Pricing::Model,
+            _ => Pricing::Auto,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Market {
     pub is_open: bool,
+    /// the Pricing setting (see ``use_model``)
+    pub pricing: Pricing,
     pub asof: Ts,
     pub valuation: Ts,
     pub underlyings: BTreeMap<String, Underlying>,
     /// IVs from the contracts' last trades in the latest session (see ``trade_ivs``): the model prices, and
     /// the re-pricing legs while the market is closed
     pub trade_iv: HashMap<String, (f64, &'static str)>,
+}
+
+impl Market {
+    /// Whether entry prices are model values (``model_value``, kept within the bid/ask) rather than mids.
+    pub fn use_model(&self) -> bool {
+        match self.pricing {
+            Pricing::Model => true,
+            Pricing::Mid => false,
+            Pricing::Auto => !self.is_open,
+        }
+    }
 }
 
 pub fn next_open(now: &Ts) -> Ts {
@@ -272,7 +305,7 @@ pub fn market_state(
         }
         out.insert(sym, u);
     }
-    Market { is_open, asof: now, valuation, underlyings: out, trade_iv: HashMap::new() }
+    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new() }
 }
 
 // --------------------------------------------------------------------------------------- legs
@@ -457,6 +490,21 @@ mod tests {
         let mon = from_ny(util::date_ymd(2026, 11, 23), 9, 30, 0);
         let td = trading_days(&fri, &mon);
         assert!((td - (8.0 / 24.0 + 9.5 / 24.0)).abs() < 1e-9, "{}", td);
+    }
+    #[test]
+    fn pricing_setting() {
+        let now = from_ny(util::date_ymd(2026, 11, 23), 12, 0, 0);
+        let mut m = market_state(Some(&serde_json::json!({"is_open": true})), None, &[], &HashMap::new(), &HashMap::new(), &now);
+        assert_eq!(Pricing::parse("auto"), Pricing::Auto);
+        assert_eq!(Pricing::parse(""), Pricing::Auto);
+        assert!(!m.use_model());
+        m.is_open = false;
+        assert!(m.use_model());
+        m.pricing = Pricing::parse("mid");
+        assert!(!m.use_model());
+        m.pricing = Pricing::parse("model");
+        m.is_open = true;
+        assert!(m.use_model());
     }
 }
 

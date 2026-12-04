@@ -206,6 +206,25 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
     x.model = x.miv ? bs(spot, k, T, x.miv, t, 0) : null;
   }
 }
+/** The header's Pricing setting: what a strategy not traded yet is priced at, for every figure computed from
+ *  that price. 'auto': the model value while the market is closed, the mid while it's open; 'mid'; 'model'. */
+export const PRICING_KEY = 'alpaca-analyzer.pricing';
+export const PRICINGS = ['auto', 'mid', 'model'];
+export const pricing = { mode: (() => { try { const v = localStorage.getItem(PRICING_KEY); return PRICINGS.includes(v) ? v : 'auto'; } catch (_) { return 'auto'; } })() };
+/** Whether to price at the model value, given whether the market is closed. */
+export const useModel = (closed) => pricing.mode === 'model' || (pricing.mode === 'auto' && !!closed);
+/** One contract's model price (`q`: bid, ask, model): its model value kept within its bid/ask (no fill
+ *  happens outside them); null without a model value. */
+export function modelPx(q) {
+  if (!q || !(q.model > 0)) return null;
+  return q.bid != null && q.ask != null ? Math.min(Math.max(q.model, q.bid), q.ask) : q.model;
+}
+/** One contract's entry price: its model price when pricing at the model and it has one, else the mid; null
+ *  without a bid and ask. */
+export function entryPx(q, closed) {
+  if (!q || q.bid == null || q.ask == null) return null;
+  return (useModel(closed) && modelPx(q)) || (q.bid + q.ask) / 2;
+}
 const intrinsic = (t, k, x) => (t === 'C' ? Math.max(x - k, 0) : Math.max(k - x, 0));
 const gcd = (a, b) => (b ? gcd(b, a % b) : Math.abs(a));
 
@@ -305,11 +324,12 @@ export function initStrategies(loadScript, acct) {
       if (n.offsetParent !== null && (n.scrollTop !== t || n.scrollLeft !== l)) { n.scrollTop = t; n.scrollLeft = l; }
     }
   }
-  if (!box) return { mount() {}, shown() {} };
+  if (!box) return { mount() {}, shown() {}, repriced() {} };
   const st = {
     pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
     side: null, und: null, spot: null, chain: null, exp: null, quotes: {}, legs: [], qty: 1, showPos: false, loading: 0, view: null,
-    limit: null,      // your limit, per unit (debit positive); null = follow the mid
+    limit: null,      // your limit, per unit (debit positive); null = follow the entry price (entryPx)
+    closed: false,    // the market is closed (for the header's Pricing at Auto)
     sig: '', hist: [], feed: undefined,   // live price samples of the current legs
   };
   st.side = st.pick.side;
@@ -731,6 +751,7 @@ export function initStrategies(loadScript, acct) {
     st.sig = legSig(); st.hist = [];
     // an order at its limit; a position at its cost (a roll starts from the mid of the new strategy)
     st.limit = mode === 'roll' ? null : mode === 'pos' ? x.net : x.net * unitOf();
+    st.limitAuto = null;
     st.limitName = mode === 'pos' ? 'your cost' : null;
     editingBanner();
     renderOrders(false); renderPositions(false);
@@ -780,6 +801,7 @@ export function initStrategies(loadScript, acct) {
   // quotes of one expiration with each contract's model value (see modelExp)
   async function withModel(exp, q) {
     let mb = null;
+    try { st.closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: keep what we had */ }
     try { mb = await loadMinuteBars(st.und); } catch (_) { /* no model values */ }
     if (st.chain?.[exp] && st.spot) modelExp(st.chain[exp], q, st.spot, mb);
     return q;
@@ -901,21 +923,24 @@ export function initStrategies(loadScript, acct) {
     return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, sym, model: q.model ?? null, last: q.last ?? null };
   }
   const midOf = (q) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : null);
-  // net premium of the option legs per unit (per share; debit positive): at the mid, and at the natural
-  // price (pay the ask, take the bid)
+  // net premium of the option legs per unit (per share; debit positive): at the mid, at the natural price
+  // (pay the ask, take the bid), at the model value, and at the entry price (entryPx: the mid or the model
+  // value, as the header's Pricing says)
   // (far: the other side of every leg, the best price the market shows)
   function nets(legs = st.legs) {
-    let mid = 0, nat = 0, far = 0, model = 0;
+    let mid = 0, nat = 0, far = 0, model = 0, entry = 0;
     for (const l of legs) {
       if (l.t === 'S') continue;
       const q = legQuote(l);
-      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask;
+      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask, e = entryPx(q, st.closed);
       mid = mid === null || m === null ? null : mid + l.r * m;
-      model = model === null || !(q.model > 0) ? null : model + l.r * q.model;
+      entry = entry === null || e === null ? null : entry + l.r * e;
+      const mp = modelPx(q);
+      model = model === null || mp === null ? null : model + l.r * mp;
       nat = nat === null || n == null ? null : nat + l.r * n;
       far = far === null || f == null ? null : far + l.r * f;
     }
-    return { mid, nat, far, model };
+    return { mid, nat, far, model, entry };
   }
   // the strategy's price as an order is written: per spread (or per contract for one leg), as a positive
   // debit or credit
@@ -930,16 +955,16 @@ export function initStrategies(loadScript, acct) {
   function limDir(n) { return st.limit !== null && Math.abs(st.limit) > 0.0049 ? Math.sign(st.limit) : dirOf(n); }
   const shown = (v, n) => (v === null ? null : limDir(n) * v / unitOf());
   const fromShown = (v, n) => limDir(n) * v * unitOf();
-  const limitOf = (n) => (st.limit ?? n.mid);
+  const limitOf = (n) => (st.limit ?? n.entry);
   const legSig = () => [st.und, st.exp, ...st.legs.map((l) => `${l.t}${l.r}@${l.strike}`)].join('|');
   function sample(n) {
     const sig = legSig();
     if (sig !== st.sig) {
-      st.sig = sig; st.hist = []; st.limit = null; st.limitName = null;
-      st.limitSet = false;     // set once, at the first mid for these legs; after that only you change it
+      st.sig = sig; st.hist = []; st.limit = null; st.limitName = null; st.limitAuto = null;
+      st.limitSet = false;     // set once, at the first entry price for these legs; after that only you (or Pricing) change it
       if (st.mode === 'pos') { st.posx = null; st.mode = null; st.stockCost = null; editingBanner(); renderPositions(false); }
     }
-    if (!st.limitSet && st.limit === null && n.mid !== null) st.limit = n.mid;
+    if (!st.limitSet && st.limit === null && n.entry !== null) st.limit = st.limitAuto = n.entry;
     if (st.limit !== null) st.limitSet = true;
     if (n.mid === null || n.nat === null || n.far === null) return;
     const now = Date.now(), last = st.hist[st.hist.length - 1];
@@ -1068,7 +1093,7 @@ export function initStrategies(loadScript, acct) {
     const shownLim = st.chain && lim !== null ? shown(lim, n) : null;
     if (document.activeElement !== inp) inp.value = shownLim === null ? '' : shownLim.toFixed(2);
     inp.disabled = shownLim === null;
-    $('sLimitSide').textContent = shownLim === null ? '' : `${limDir(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? ' (mid)' : ''}`;
+    $('sLimitSide').textContent = shownLim === null ? '' : `${limDir(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? (useModel(st.closed) && n.model !== null ? ' (model)' : ' (mid)') : ''}`;
     $('sLimitMid').disabled = st.limit === null;
     $('sLimitModel').disabled = !st.chain || n.model === null || (st.limit !== null && Math.abs(st.limit - n.model) < 0.005);
     $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
@@ -1249,14 +1274,14 @@ export function initStrategies(loadScript, acct) {
     const n = nets();
     if (n.mid === null) return;
     const v = Math.max(0, Math.round(+y * 100) / 100);
-    st.limit = dirOf(n) * v * unitOf();     // the chart's axis is per spread on the market's side
+    st.limit = dirOf(n) * v * unitOf(); st.limitAuto = null;     // the chart's axis is per spread on the market's side
     update();
   }
   function setLimitFromInput() {
     const n = nets();
     const v = Number($('sLimit').value);
     if (n.mid === null || $('sLimit').value === '' || !(v >= 0)) { update(); return; }
-    st.limit = fromShown(Math.round(v * 100) / 100, n);
+    st.limit = fromShown(Math.round(v * 100) / 100, n); st.limitAuto = null;
     update();
   }
 
@@ -1426,10 +1451,11 @@ export function initStrategies(loadScript, acct) {
     if (id === 'put-fly') return out.filter((x) => eq(x[0] - x[1], x[1] - x[2]));
     return out;
   }
-  // `closed`: the market is closed, so each contract is priced at its model value (its last trade in the
-  // latest session, at the stock's price now) instead of the mid of a quote that can be very wide by now,
-  // and the smile is the one those trades imply; the mid where a contract has no model value
+  // `closed`: whether the market is closed. Each contract is priced at its entry price (entryPx: the model
+  // value, from its last trade in the latest session at the stock's price now, or the mid, as the header's
+  // Pricing says); at the model, the smile is the one those trades imply
   function scanExp(exp, quotes, spot, closed, rv) {
+    const model = useModel(closed);
     const chain = st.chain[exp];
     // time to the expiration's close, to the minute (whole days are off by up to half a day: a lot for a short expiration)
     const T = Math.max((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5, 0.5) / 365;
@@ -1439,9 +1465,7 @@ export function initStrategies(loadScript, acct) {
     const all = [...chain.C.keys()].sort((a, b) => a - b);
     if (!all.length) return [];
     const atm = nearest(all, spot);
-    const ivOf = (x) => (closed ? x?.miv || x?.iv : x?.iv);
-    // the model value kept within the leg's bid/ask: no fill happens outside it, so Net stays between the naturals
-    const pxOf = (x) => (closed && x.model > 0 ? Math.min(Math.max(x.model, x.bid), x.ask) : (x.bid + x.ask) / 2);
+    const ivOf = (x) => (model ? x?.miv || x?.iv : x?.iv);
     const iv = ivOf(q('C', atm)) || ivOf(q('P', atm));
     if (!iv) return [];
     const sig = iv * Math.sqrt(T);
@@ -1468,12 +1492,12 @@ export function initStrategies(loadScript, acct) {
           const sign = side === 'buy' ? 1 : -1;
           // defined risk: every sold call and every sold put is covered by a bought one
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
-          // priced at the mid (the model value when closed); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
+          // priced at the entry price (entryPx); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
           // width as a share of its mid, for the Natural, Spread and Max spread figures
           let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0;
           const legs = s0.legs.map((l, i) => {
             const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
-            net += r * pxOf(x); nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
+            net += r * entryPx(x, closed); nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
             if (rv) expRv += r * bs(spot, ksets[i], T, rv, l.t, 0);
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
@@ -1520,6 +1544,44 @@ export function initStrategies(loadScript, acct) {
     const spr = num('scMaxSpr'), nat = num('scMaxNat');
     return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxBe: num('scMaxBe'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
   };
+  // the pool: the best SCAN_POOL by expected P/L at implied volatility, and the best by it at realized volatility
+  function topOf(rs, rv) {
+    const a = [...rs].sort((x, y) => y.evIv - x.evIv).slice(0, SCAN_POOL);
+    if (!rv) return a;
+    const keep = new Set(a);
+    for (const r of [...rs].sort((x, y) => y.evRv - x.evRv).slice(0, SCAN_POOL)) keep.add(r);
+    return [...keep];
+  }
+  // the fixed ranks, and the line under the scan saying how it's priced
+  function finishScan(rows, inp) {
+    const { und, exps, spot, closed, mb, rv, at } = inp;
+    rows = topOf(rows, rv);
+    // the fixed ranks: by expected P/L at implied volatility, and at realized volatility
+    rows.sort((a, b) => b.evRv - a.evRv).forEach((r, i) => { r.rankRv = rv ? i + 1 : null; });
+    rows.sort((a, b) => b.evIv - a.evIv).forEach((r, i) => { r.rankIv = i + 1; r.rank = r.rankIv; });
+    sc.rows = rows;
+    sc.rv = rv;
+    let modeled = 0, quoted = 0;
+    if (useModel(closed)) {
+      for (const exp of exps) for (const x of Object.values(sc.qcache[und + exp] || {})) if (x.bid > 0 && x.ask > 0) { quoted++; if (x.model > 0) modeled++; }
+    }
+    const mkt = closed ? 'market closed: ' : '';
+    sc.about = useModel(closed)
+      ? `${und} over ${exps.length} expirations, ${mkt}priced at the model value from each contract's last trade in the ${mb?.session ? `${new Date(mb.session + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })} ` : ''}session at ${und} $${spot.toFixed(2)} (${modeled.toLocaleString()} of ${quoted.toLocaleString()} quoted contracts; the mid for the rest), as of ${at}`
+      : `${und} over ${exps.length} expirations, ${mkt}priced at the mid, quotes as of ${at}`;
+    renderScan();
+  }
+  // the header's Pricing changed: the last scan again, from the quotes it downloaded
+  function repriceScan() {
+    const inp = sc.inputs;
+    if (!inp || inp.und !== st.und || inp.run !== sc.run || !st.chain) return;
+    const rows = [];
+    for (const exp of inp.exps) {
+      const quotes = sc.qcache[inp.und + exp];
+      if (quotes && st.chain[exp]) rows.push(...scanExp(exp, quotes, inp.spot, inp.closed, inp.rv));
+    }
+    finishScan(rows, inp);
+  }
   async function runScan() {
     if (!st.chain || !st.spot) return;
     const run = ++sc.run, und = st.und;
@@ -1530,22 +1592,14 @@ export function initStrategies(loadScript, acct) {
     if (!exps.length) { $('scStatus').textContent = `No ${und} expiration within that DTE range.`; return; }
     $('scRun').disabled = true; $('scStop').hidden = false;
     sc.qcache = {};                           // fresh quotes on every scan
+    sc.inputs = null;
     let rows = [], done = 0, closed = false, mb = null;
-    try { closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: price at the mid */ }
+    try { closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: open */ }
     try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
     if (closed) { try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ } }
-    let modeled = 0, quoted = 0;
     let rv = null;
     try { rv = await loadRealizedVol(und); } catch (_) { rv = null; }
-    // the pool: the best SCAN_POOL by expected P/L at implied volatility, and the best by it at realized volatility
-    const topOf = (rs) => {
-      const a = [...rs].sort((x, y) => y.evIv - x.evIv).slice(0, SCAN_POOL);
-      if (!rv) return a;
-      const keep = new Set(a);
-      for (const r of [...rs].sort((x, y) => y.evRv - x.evRv).slice(0, SCAN_POOL)) keep.add(r);
-      return [...keep];
-    };
-    const keepTop = () => { if (rows.length > SCAN_POOL * 3) rows = topOf(rows); };
+    const keepTop = () => { if (rows.length > SCAN_POOL * 3) rows = topOf(rows, rv); };
     try {
       for (const exp of exps) {
         if (run !== sc.run || und !== st.und) return;
@@ -1554,22 +1608,13 @@ export function initStrategies(loadScript, acct) {
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
         modelExp(st.chain[exp], quotes, spot, mb);
-        if (closed) for (const x of Object.values(quotes)) if (x.bid > 0 && x.ask > 0) { quoted++; if (x.model > 0) modeled++; }
         rows.push(...scanExp(exp, quotes, spot, closed, rv));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
       }
-      rows = topOf(rows);
-      // the fixed ranks: by expected P/L at implied volatility, and at realized volatility
-      rows.sort((a, b) => b.evRv - a.evRv).forEach((r, i) => { r.rankRv = rv ? i + 1 : null; });
-      rows.sort((a, b) => b.evIv - a.evIv).forEach((r, i) => { r.rankIv = i + 1; r.rank = r.rankIv; });
-      sc.rows = rows;
-      sc.rv = rv;
       const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-      sc.about = closed
-        ? `${und} over ${exps.length} expirations, market closed: priced at the model value from each contract's last trade in the ${mb?.session ? `${new Date(mb.session + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })} ` : ''}session at ${und} $${spot.toFixed(2)} (${modeled.toLocaleString()} of ${quoted.toLocaleString()} quoted contracts; the mid for the rest), as of ${at}`
-        : `${und} over ${exps.length} expirations, priced at the mid, quotes as of ${at}`;
-      renderScan();
+      sc.inputs = { run, und, exps, spot, closed, mb, rv, at };
+      finishScan(rows, sc.inputs);
     } catch (e) {
       if (run === sc.run) $('scStatus').textContent = `Scan failed: ${e.message || e}`;
     } finally {
@@ -1697,6 +1742,7 @@ export function initStrategies(loadScript, acct) {
     if (!q || !st.chain?.[r.exp]) return;
     st.pick = STRATEGIES.find((x) => x.id === r.id); st.side = r.side; store.set(PICK_KEY, r.id);
     st.exp = r.exp; st.quotes = q; $('sExp').value = r.exp;
+    if (sc.inputs) st.closed = sc.inputs.closed;
     build(true);
     st.legs.forEach((l, i) => { if (l.t !== 'S') l.strike = r.ks[i]; });
     renderLegs(); update();     // the page stays where it is: the builder below updates in place
@@ -1736,13 +1782,13 @@ export function initStrategies(loadScript, acct) {
     const n = nets();
     const v = Number($('sLimit').value);
     if (n.mid === null || $('sLimit').value === '' || !(v >= 0)) return;
-    st.limit = fromShown(Math.round(v * 100) / 100, n);
+    st.limit = fromShown(Math.round(v * 100) / 100, n); st.limitAuto = null;
     update();
   });
   $('sLimit').addEventListener('change', setLimitFromInput);
   $('sLimit').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('sLimit').blur(); setLimitFromInput(); } });
-  $('sLimitMid').addEventListener('click', () => { const n = nets(); if (n.mid !== null) st.limit = n.mid; update(); });
-  $('sLimitModel').addEventListener('click', () => { const n = nets(); if (n.model !== null) st.limit = Math.round(n.model * 100) / 100; update(); });
+  $('sLimitMid').addEventListener('click', () => { const n = nets(); if (n.mid !== null) { st.limit = n.mid; st.limitAuto = null; } update(); });
+  $('sLimitModel').addEventListener('click', () => { const n = nets(); if (n.model !== null) { st.limit = Math.round(n.model * 100) / 100; st.limitAuto = null; } update(); });
   box.addEventListener('pointerdown', (e) => { if (e.target.closest('.js-plotly-plot')) dragging = true; });
   addEventListener('pointerup', () => { if (dragging) { dragging = false; } }, true);
   const redraw = () => { if (drawn) update(); };
@@ -1784,6 +1830,15 @@ export function initStrategies(loadScript, acct) {
         box.scrollIntoView({ block: 'start' });
       })();
       return true;
+    },
+    /** The header's Pricing changed (pricing.mode): the scan and the builder again, with no new download. A
+     *  limit that was only following the entry price follows the new one. */
+    repriced() {
+      repriceScan();
+      if (!st.chain) return;
+      const n = nets();
+      if (st.limitAuto !== null && st.limitAuto !== undefined && st.limit === st.limitAuto && n.entry !== null) st.limit = st.limitAuto = n.entry;
+      update();
     },
     /** The report switched to tab `id`. */
     shown(id) {

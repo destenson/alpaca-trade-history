@@ -2,7 +2,7 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
-import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange } from './strategies.js';
+import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY } from './strategies.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -1138,7 +1138,7 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   const mod = await engine;
   step(`Rebuilding ${bundle.activities.length} activities into lots, strategies and charts…`);
   await new Promise((r) => setTimeout(r, 30));  // let the progress text paint
-  const opts = { benchmarks, start: $('start').value || null };
+  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode };
   const out = await runEngine(mod, JSON.stringify(bundle), JSON.stringify(opts));
   lastBundle = bundle;
   return out;
@@ -1250,6 +1250,24 @@ function setTheme(t) {
 }
 
 $('themeBtn').addEventListener('click', () => setTheme(effectiveTheme() === 'dark' ? 'light' : 'dark'));
+
+// ------------------------------------------------------------------------------- pricing
+// The header's Pricing (mid, model, or auto: the model while the market is closed): the explorer and the
+// report again at once, from what's already downloaded
+$('pricingSel').value = pricing.mode;
+$('pricingSel').addEventListener('change', async (e) => {
+  const v = e.target.value;
+  if (!PRICINGS.includes(v)) return;
+  pricing.mode = v;
+  try { localStorage.setItem(PRICING_KEY, v); } catch (_) { /* storage unavailable */ }
+  strategies.repriced();
+  if (!lastBundle || refreshing) return;       // a refresh under way picks it up itself
+  try {
+    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const out = await runEngine(await loadEngine(), JSON.stringify(lastBundle), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode }));
+    if (pricing.mode === v) applyResult(out);
+  } catch (err) { console.error(err); }
+});
 // charts the viewer switched to log scale (ids only), restored into every report
 const LOG_STORE = 'alpaca-analyzer.logcharts';
 function logCharts() {

@@ -82,7 +82,10 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let a = analysis::run(b, &benchmarks, window, start, 0.0);
     let local = now.naive_utc() + Duration::minutes(tz_offset_min);
     let generated = local.format("%Y-%m-%d %H:%M").to_string();
-    let full = report::Report::new(&a, now, generated.clone()).to_html();
+    let pricing = reprice::Pricing::parse(&jv::opt_s(&opts, "pricing").unwrap_or_default());
+    let mut rep = report::Report::new(&a, now, generated.clone());
+    rep.pricing = pricing;
+    let full = rep.to_html();
     let sh = share::make_shareable(&a, notional);
     let shared = report::Report::new(&sh, now, generated).to_html();
     let summary = a.stats.as_ref().map(|s| {

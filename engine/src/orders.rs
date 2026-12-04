@@ -100,6 +100,10 @@ pub struct PendingOrder {
     pub natural: Option<f64>,
     /// the legs at their model prices (``rp::model_value``), per unit like ``natural``
     pub model_px: Option<f64>,
+    /// the entry price now, as the Pricing setting says (``Market::use_model``): ``model_px`` when pricing at the
+    /// model and every leg has one, else ``mid_now``
+    pub entry_now: Option<f64>,
+    pub entry_is_model: bool,
     pub max_gain: f64,
     pub max_loss: f64,
     pub breakevens: Vec<f64>,
@@ -194,6 +198,8 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
             mid_now: None,
             natural: None,
             model_px: None,
+            entry_now: None,
+            entry_is_model: false,
             max_gain: f64::NAN,
             max_loss: f64::NAN,
             breakevens: vec![],
@@ -434,8 +440,10 @@ pub fn evaluate(
             _ => v,
         };
         po.model_px = market.filter(|_| po.is_option).and_then(|m| po.legs.iter().map(|l| if l.is_option() { rp::model_value(m, &l.symbol).map(|v| l.ratio * within(l, v)) } else { None }).sum());
-        if po.net.is_none() && po.mid_now.is_some() {
-            po.net = po.mid_now;
+        po.entry_is_model = po.model_px.is_some() && market.map(|m| m.use_model()).unwrap_or(false);
+        po.entry_now = if po.entry_is_model { po.model_px } else { po.mid_now };
+        if po.net.is_none() && po.entry_now.is_some() {
+            po.net = po.entry_now;
             po.net_is_estimate = true;
         }
         let mut effects: Vec<String> = Vec::new();

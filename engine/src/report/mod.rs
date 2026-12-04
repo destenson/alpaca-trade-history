@@ -619,6 +619,8 @@ pub struct Report<'a> {
     pub rp_views: Vec<Value>,
     pub now: Ts,
     pub generated: String,
+    /// the web app's Pricing setting, for the market state (``Market::use_model``)
+    pub pricing: rp::Pricing,
 }
 
 impl<'a> Report<'a> {
@@ -635,6 +637,7 @@ impl<'a> Report<'a> {
             rp_views: vec![],
             now,
             generated,
+            pricing: rp::Pricing::Auto,
         }
     }
 
@@ -770,6 +773,7 @@ impl<'a> Report<'a> {
             let qt = rp::quote_times(&a.bundle.option_snapshots);
             let fb: std::collections::HashMap<String, Option<f64>> = unds.iter().map(|u| (u.clone(), spot_from(a, u))).collect();
             let mut m = rp::market_state(a.bundle.clock.as_ref(), Some(&a.bundle.stock_snapshots), &unds, &qt, &fb, &self.now);
+            m.pricing = self.pricing;
             for u in m.underlyings.values_mut() {
                 u.realized_vol = a.bundle.intraday.get(&u.symbol).and_then(rp::realized_vol);
             }
