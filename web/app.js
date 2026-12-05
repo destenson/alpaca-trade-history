@@ -1123,9 +1123,12 @@ window.addEventListener('focus', () => {
 });
 let refreshing = false;
 
-// Keep the report current without a manual Refresh: on switching report tabs or coming back to the page, re-check orders, positions and quotes (at most every 30 s) and redraw only if something changed.
+// Keep the report current without a manual Refresh: on coming back to the page, re-check orders, positions and quotes (at most every 30 s, every 10 minutes while the market is closed) and redraw only if something changed. Switching report tabs reuses what's already loaded.
 // Skipped while the order popup is open or the re-pricing inputs hold edits (a redraw would drop them).
 let lastAutoAt = 0;
+// While the market is closed, automatic updates (live updates and coming back to the page) run at most every 10 minutes.
+const CLOSED_EVERY = 10 * 60e3;
+const marketClosed = () => lastBundle?.clock?.is_open === false;
 const rpEdited = () => Boolean(rep && rep.edited());
 // Update once more a minute after the next market open (fresh quotes), whatever the page is doing.
 let openTimer = null;
@@ -1143,15 +1146,16 @@ function scheduleOpen(clock) {
 }
 function autoRefresh() {
   if (!lastCreds || refreshing || $('result').hidden || $('ordDlg').open || rpEdited()) return;
-  if (Date.now() - lastAutoAt < 30e3) return;
+  if (Date.now() - lastAutoAt < (marketClosed() ? CLOSED_EVERY : 30e3)) return;
   refresh(false, true);
 }
 
-// Live updates, like the strategy explorer's: every 5 seconds, on every tab and at any hour, fetch fresh
+// Live updates, like the strategy explorer's: every 5 seconds on every tab (every 10 minutes while the market is closed), fetch fresh
 // positions, open orders and quotes (nothing else) and rebuild the report from the saved history when any
 // of them moved. A changed position means a fill or expiration: that takes a full refresh instead.
 // The reader's view (tab, scroll, dropdowns, row checkboxes, sorting, re-pricing edits) is kept by render().
 let liveBusy = false;
+let lastLiveAt = 0;
 // The bundle as JSON: the history part (activities, bars, equity history...) only changes on a full
 // refresh, so its text is kept and the live part (positions, orders, quotes, clock) is spliced in.
 const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock', 'last_trades', 'day_range'];
@@ -1187,6 +1191,8 @@ async function whenStill(ms = 1200) {
 async function liveTick() {
   if (liveBusy || refreshing || !lastCreds || !lastBundle || document.hidden || $('result').hidden || currentView !== 'full'
       || $('ordDlg').open || rpEdited()) return;
+  if (marketClosed() && Date.now() - Math.max(lastLiveAt, lastAutoAt) < CLOSED_EVERY) return;
+  lastLiveAt = Date.now();
   liveBusy = true;
   const sink = stepSink;
   stepSink = () => {};
@@ -1404,10 +1410,8 @@ window.AA_EMBED = true;              // the report's script must not start itsel
 const host = {
   startTab: () => currentTab,
   onTab(id) {
-    const switched = currentTab !== id;
     currentTab = id;
     strategies.shown(id);
-    if (switched) autoRefresh();
   },
   editOrder: (d) => openOrderDialog(d),
   // an order's Explore button on the Orders tab: open it in the strategy explorer to change it
