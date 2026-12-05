@@ -605,6 +605,17 @@ export function initStrategies(loadScript, acct) {
   function nameChip(b, sym) {
     asset(sym).then((a) => { if (a?.name) b.title = b.title ? `${a.name}\n${b.title}` : a.name; });
   }
+  // A ticker linked to Alpaca's trade page, then a chart icon linking to TradingView (the report's script shows its
+  // mini chart on hover): the engine's own ticker markup (#tk-tpl), so it matches the other tabs exactly.
+  function tickerLinks(und) {
+    let t = null;
+    try { t = JSON.parse(document.getElementById('tk-tpl')?.textContent || 'null'); } catch (_) { /* none */ }
+    if (!t?.html || !TICKER.test(und)) return [und];
+    const tv = t.tv?.[und] || und;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = t.html.replaceAll('{Q}', tv.replace(':', '%3A')).replaceAll('{TV}', tv).replaceAll('{U}', und);
+    return [...tpl.content.childNodes];
+  }
   async function heldUnderlyings() {
     const out = new Set();
     for (const p of acct.positions() || []) {
@@ -1146,7 +1157,13 @@ export function initStrategies(loadScript, acct) {
   }
 
   function renderLegs() {
-    $('sName').textContent = (st.und ? `${st.und} · ` : '') + nameOf(st.pick, st.side);
+    const h = $('sName'), name = nameOf(st.pick, st.side);
+    // the symbol as the report's tabs show it (Alpaca link + TradingView chart icon), redrawn only when it changes
+    // so a live update doesn't drop the icon's hover chart
+    if (h.dataset.und !== (st.und || '') || h.lastChild?.nodeType !== 3) {
+      h.replaceChildren(...(st.und ? [...tickerLinks(st.und), ' · '] : []), name);
+      h.dataset.und = !st.und || h.querySelector('a.tk') ? st.und || '' : '';   // plain text: try the links again next time
+    } else if (h.lastChild.textContent !== name) h.lastChild.textContent = name;
     if (!st.chain) { $('sLegs').replaceChildren(); return; }
     const rows = st.legs.map((l, i) => {
       const q = legQuote(l);

@@ -278,13 +278,24 @@ pub fn ticker(text: &str) -> String {
         return esc(text);
     }
     let tv = tv_symbol(&und);
+    ticker_markup(&esc(&und), &esc(text), &tv.replace(':', "%3A"), &esc(&tv))
+}
+
+/// The ticker links' markup from its already escaped parts: underlying, link text, TradingView symbol for the
+/// URL and as written.
+fn ticker_markup(u: &str, t: &str, q: &str, tv: &str) -> String {
     format!(
-        "<a class=\"tk\" href=\"https://app.alpaca.markets/trade/{u}?asset_class=stocks\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"Trade {u} on Alpaca\">{t}</a><a class=\"tv\" href=\"https://www.tradingview.com/chart/?symbol={q}\" target=\"_blank\" rel=\"noopener noreferrer\" data-tv=\"{tv}\" aria-label=\"{u} chart on TradingView\">📈</a>",
-        u = esc(&und),
-        t = esc(text),
-        q = tv.replace(':', "%3A"),
-        tv = esc(&tv)
+        "<a class=\"tk\" href=\"https://app.alpaca.markets/trade/{u}?asset_class=stocks\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"Trade {u} on Alpaca\">{t}</a><a class=\"tv\" href=\"https://www.tradingview.com/chart/?symbol={q}\" target=\"_blank\" rel=\"noopener noreferrer\" data-tv=\"{tv}\" aria-label=\"{u} chart on TradingView\">📈</a>"
     )
+}
+
+/// For the web app's own symbols (the Strategy explorer): ticker()'s markup with placeholders ({U} the ticker,
+/// {Q} and {TV} its TradingView symbol in the URL and as written) and the TradingView symbols with an exchange
+/// prefix, as JSON, so the page writes the same links without its own copy of them.
+pub fn ticker_template_json() -> String {
+    let tv: Map<String, Value> =
+        EXCHANGES.with(|m| m.borrow().iter().map(|(u, e)| (u.clone(), Value::String(format!("{}:{}", e, u)))).collect());
+    json!({ "html": ticker_markup("{U}", "{U}", "{Q}", "{TV}"), "tv": tv }).to_string().replace("</", "<\\/")
 }
 
 /// A legs label ('+1 11/27 340C, −1 11/27 342.5C', '+100 sh'; the shared view drops quantities) as compact
@@ -898,6 +909,7 @@ impl<'a> Report<'a> {
             .map(|d| format!("\"{}\"", d))
             .collect();
         let days = format!("<script type=\"application/json\" id=\"exp-days\">{{\"today\":\"{}\",\"next\":\"{}\",\"holidays\":[{}]}}</script>", self.today(), self.next_session(), hol.join(","));
+        let days = format!("{}<script type=\"application/json\" id=\"tk-tpl\">{}</script>", days, ticker_template_json());
         if let Some(last) = self.sections.last_mut() {
             last.2.push_str(&days);
         }
