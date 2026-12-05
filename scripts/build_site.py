@@ -5,8 +5,9 @@ site/
   strategies.js, engine-worker.js       app.js imports strategies.js and starts engine-worker.js with ?v=<build>)
   engine-<build>.wasm                <- the Rust analysis engine (engine/), compiled to WebAssembly
   manifest.json                      <- {"engine": "<wasm filename>", "build": "<build>"}
-  active.json                        <- the most active options underlyings on Cboe's equity options exchanges (best effort:
-                                        left out when Cboe can't be reached), for the Strategy explorer's Active list
+  active.json                        <- the most active options underlyings on Cboe's equity options exchanges, for the
+                                        Strategy explorer's Active list (best effort: when Cboe can't be reached, the copy
+                                        already deployed at the same place is kept; left out when there is none)
 
 <build> is a hash of everything deployed, so every deployment has new file names: browsers can't serve a
 stale cached copy, and the running page can tell (via manifest.json) that a newer version is live.
@@ -15,6 +16,7 @@ Needs a Rust toolchain with the wasm32-unknown-unknown target (``rustup target a
 """
 import hashlib
 import json
+import os
 import shutil
 import time
 import subprocess
@@ -43,8 +45,15 @@ def most_active():
         for mkt in ("opt", "ctwo", "exo"):
             req = urllib.request.Request(f"https://www-api.cboe.com/us/options/market_statistics/most_active/data/?mkt={mkt}&limit=100",
                                          headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                d = json.load(r)
+            for attempt in range(3):  # Cboe's site sometimes fails for a moment (e.g. HTTP 521): try again before giving up
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        d = json.load(r)
+                    break
+                except Exception:  # noqa: BLE001
+                    if attempt == 2:
+                        raise
+                    time.sleep(5 * (attempt + 1))
             date = max(date or "", d.get("dt") or "")
             for c in d.get("categories", []):
                 for side in ("calls", "puts"):
@@ -59,7 +68,26 @@ def most_active():
     return {"date": date, "symbols": [{"symbol": s, "volume": v} for s, v in vol.most_common()]}
 
 
-active = most_active()
+def deployed_active():
+    """The active.json the live site serves at this build's place (the root, or /dev/ for the dev build), or None."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    url = f"https://{owner.lower()}.github.io/{name}/{'dev/' if out.name == 'dev' else ''}active.json"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as r:
+            d = json.load(r)
+    except Exception as e:  # noqa: BLE001
+        print(f"most active options: no deployed copy to keep ({e})")
+        return None
+    if not (isinstance(d, dict) and isinstance(d.get("symbols"), list) and d["symbols"]):
+        return None
+    print(f"most active options: keeping the deployed copy from {d.get('date') or 'an earlier deployment'}")
+    return d
+
+
+active = most_active() or deployed_active()
 if active:
     (out / "active.json").write_text(json.dumps(active))
 h = hashlib.sha256()
