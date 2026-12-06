@@ -460,6 +460,42 @@ export function initStrategies(loadScript, acct) {
     }
   }
   if (!box) return { mount() {}, shown() {}, repriced() {} };
+  // the handle between the builder's table and its chart: drag it to move the split (kept in this browser),
+  // double-click it to go back to the usual one
+  (() => {
+    const SPLIT_KEY = 'alpaca-analyzer.explorer-split';
+    const body = box.querySelector('.sbody'), side = body?.querySelector('.sside');
+    if (!side) return;
+    const h = document.createElement('div');
+    h.className = 'ssplit';
+    h.title = 'Drag to move the split between the table and the chart; double-click to reset it';
+    body.append(h);
+    const place = () => { h.style.left = `${side.offsetWidth + 12}px`; };
+    // the table's column can still shrink on a narrower window
+    const set = (w) => { body.style.gridTemplateColumns = w ? `minmax(300px, ${w}px) minmax(0, 1fr)` : ''; place(); };
+    const saved = (() => { try { return +localStorage.getItem(SPLIT_KEY) || 0; } catch (_) { return 0; } })();
+    if (saved) set(saved);
+    new ResizeObserver(place).observe(side);
+    const done = () => { h.classList.remove('dragging'); dispatchEvent(new Event('resize')); };   // the charts fit their new width
+    h.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      h.setPointerCapture(e.pointerId);
+      h.classList.add('dragging');
+      const x0 = e.clientX, w0 = side.offsetWidth;
+      const move = (ev) => set(Math.round(Math.min(Math.max(w0 + ev.clientX - x0, 300), body.clientWidth - 24 - 320)));
+      h.addEventListener('pointermove', move);
+      h.addEventListener('pointerup', () => {
+        h.removeEventListener('pointermove', move);
+        try { localStorage.setItem(SPLIT_KEY, String(side.offsetWidth)); } catch (_) { /* storage unavailable */ }
+        done();
+      }, { once: true });
+    });
+    h.addEventListener('dblclick', () => {
+      set(0);
+      try { localStorage.removeItem(SPLIT_KEY); } catch (_) { /* storage unavailable */ }
+      done();
+    });
+  })();
   const st = {
     pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
     side: null, und: null, spot: null, chain: null, exp: null, quotes: {}, legs: [], qty: 1, showPos: false, loading: 0, view: null,
