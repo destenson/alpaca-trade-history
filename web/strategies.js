@@ -1252,7 +1252,7 @@ export function initStrategies(loadScript, acct) {
     if (n.mid === null || n.nat === null || n.far === null) return;
     const now = Date.now(), last = st.hist[st.hist.length - 1];
     if (last && now - last.t < 1000) { Object.assign(last, n); return; }
-    st.hist.push({ t: now, mid: n.mid, nat: n.nat, far: n.far });
+    st.hist.push({ t: now, mid: n.mid, nat: n.nat, far: n.far, model: n.model, band: n.band });
     while (st.hist.length > 720) st.hist.shift();   // an hour at one every 5 seconds
   }
 
@@ -1410,13 +1410,28 @@ export function initStrategies(loadScript, acct) {
   function colors() {
     const cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
     return { ink: v('--ink'), ink2: v('--ink-2'), muted: v('--muted'), grid: v('--grid'), axis: v('--axis'),
-      accent: v('--accent'), gain: v('--ok'), loss: v('--err'), surface: v('--surface'), s2: v('--series-2') || '#d95926' };
+      accent: v('--accent'), gain: v('--ok'), loss: v('--err'), surface: v('--surface'), s2: v('--series-2') || '#d95926', s3: v('--series-3') || '#7a5af8' };
   }
   const rgba = (col, a) => {
     const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(col);
     return m ? `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})` : col;
   };
 
+  // A Gaussian cloud around line y (sd: its standard error at each point, or one for all): stacked bands out to
+  // 2 standard errors, each faint, so the shading is densest at the line and fades out like the bell curve
+  function cloud(xs, ys, sd, col) {
+    const out = [];
+    const sds = Array.isArray(sd) ? sd : ys.map(() => sd);
+    for (const z of [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25]) {
+      const up = ys.map((y, i) => y + z * sds[i]), dn = ys.map((y, i) => y - z * sds[i]);
+      out.push({ x: [...xs, ...[...xs].reverse()], y: [...up, ...dn.reverse()], mode: 'lines', line: { width: 0, shape: 'linear' }, fill: 'toself',
+        fillcolor: rgba(col, 0.06), hoverinfo: 'skip', showlegend: false });
+    }
+    return out;
+  }
+  // a line with its uncertainty: the cloud (see cloud) under it, then the line, dash-dotted in the model's color;
+  // `trace`: the line's own name, hover and data
+  const cloudLine = (xs, ys, sd, col, trace) => [...cloud(xs, ys, sd, col), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, ...trace }];
   let legShapes = [];   // shape index -> leg index (the draggable strike handles)
   let drawing = Promise.resolve();
   function draw() {
@@ -1458,6 +1473,13 @@ export function initStrategies(loadScript, acct) {
     }
     if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: st.limitName ? `At ${st.limitName}` : 'Filled at your limit', line: { color: c.accent, width: 2.5 }, hovertemplate: `$%{x:.2f} → %{y:$,.0f}<extra>${st.limitName || 'your limit'}</extra>` });
     if (at.nat) data.push({ x: xs, y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), mode: 'lines', name: 'Filled at natural', line: { color: c.s2, width: 1.8, dash: 'dash' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>natural</extra>' });
+    // at Model: Kalman filter, the P/L filled at the model value, in a cloud of its uncertainty (the model premium's
+    // standard error, which shifts the whole curve)
+    const nm = nets();
+    if (model.mode === 'kalman' && at.model && nm.band !== null) {
+      const yk = xs.map((x) => pnlAt(at.model.legs, x, at.model.c));
+      data.push(...cloudLine(xs, yk, nm.band * st.qty * 100, c.s3, { name: 'Filled at model (±2σ shaded)', hovertemplate: `$%{x:.2f} → %{y:$,.0f} ±${usd(nm.band * st.qty * 100, 0)}<extra>model</extra>` }));
+    }
     const held = st.view.held || [];
     if (held.length) {
       const hp = xs.map((x) => pnlAt(held, x));
@@ -1535,7 +1557,9 @@ export function initStrategies(loadScript, acct) {
     const h = st.hist.length ? st.hist : [{ t: Date.now(), ...n }];
     const xs = h.map((p) => new Date(p.t));
     const lim = v(limitOf(n));
-    const ys = h.flatMap((p) => [v(p.nat), v(p.far)]).concat(lim);
+    // at Model: Kalman filter, the model value over time in a cloud of its uncertainty (see cloud)
+    const km = model.mode === 'kalman' ? h.filter((p) => p.model != null && p.band != null) : [];
+    const ys = h.flatMap((p) => [v(p.nat), v(p.far)]).concat(lim, km.flatMap((p) => [v(p.model) - 2 * p.band / u, v(p.model) + 2 * p.band / u]));
     let lo = Math.min(...ys), hi = Math.max(...ys);
     const pad = Math.max((hi - lo) * 0.15, 0.02);
     lo = Math.max(0, lo - pad); hi += pad;
@@ -1546,6 +1570,11 @@ export function initStrategies(loadScript, acct) {
       { x: xs, y: h.map((p) => v(p.mid)), mode: 'lines', name: 'Mid', line: { ...step, color: c.accent, width: 2.5 }, hovertemplate: '%{y:$.2f}<extra>mid</extra>' },
       { x: xs, y: h.map((p) => v(p.far)), mode: 'lines', name: 'Far side', line: { ...step, color: c.muted, dash: 'dot' }, hovertemplate: '%{y:$.2f}<extra>far side</extra>' },
     ];
+    if (km.length) {
+      const kx = km.map((p) => new Date(p.t)), ky = km.map((p) => v(p.model));
+      const sd = km.map((p) => p.band / u);
+      data.push(...cloudLine(kx, ky, sd, c.s3, { name: 'Model (±2σ shaded)', customdata: sd, hovertemplate: '%{y:$.2f} ±%{customdata:$.2f}<extra>model</extra>' }));
+    }
     const layout = {
       paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
       margin: { l: 70, r: 20, t: 10, b: 60 }, height: 220, dragmode: false, hovermode: 'x unified',
