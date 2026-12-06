@@ -41,7 +41,7 @@ reward/risk are shown both at the mid and at the natural price (pay the ask, tak
 your open position in that name to the chart, kept separate from the new trade.
 
 Under the chart, the live price panel downloads the chosen contracts' quotes every 5 seconds while the tab
-is open and plots the strategy's natural, mid and far-side price over time, with the bid/ask spread and how
+is open and the market is open (it stays still while the market is closed) and plots the strategy's natural, mid and far-side price over time, with the bid/ask spread and how
 much the mid has moved in the last minute. Your limit price follows the mid until you type one or drag the
 limit line; **Place order…** opens the same review-and-confirm popup as the order editor, with that limit
 filled in, and sends one multi-leg order for the option legs (shares are not part of the order).

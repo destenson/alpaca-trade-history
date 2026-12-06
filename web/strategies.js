@@ -552,7 +552,8 @@ export function initStrategies(loadScript, acct) {
   let clockAt = 0, clockUntil = null;
   async function closedUntil() {
     const now = Date.now();
-    if (now - clockAt >= 60e3 || (clockUntil && now >= Date.parse(clockUntil))) {
+    // while closed, the next open is already known: the clock is asked again only once it has passed
+    if (clockUntil ? now >= Date.parse(clockUntil) : now - clockAt >= 60e3) {
       try {
         const c = await acct.api()?.clock();
         clockUntil = c && !c.is_open && c.next_open ? c.next_open : null;
@@ -1570,6 +1571,8 @@ export function initStrategies(loadScript, acct) {
     const v = (x) => d * x / u;
     const parts = [`spread ${usd(Math.abs(v(last.nat) - v(last.far)))} wide (natural to far side)`];
     const win = h.filter((p) => last.t - p.t <= 60000);
+    // while the market is closed nothing is downloaded (see poll): the quotes kept since the close
+    if (st.liveClosed) { parts.push(`market closed, quotes from ${quoteTime()}`); return parts.join(' · '); }
     if (h.length < 2 || last.t - h[0].t < 4000) parts.push('measuring how fast it moves…');
     else {
       const first = win[0], mids = win.map((p) => v(p.mid));
@@ -1643,7 +1646,7 @@ export function initStrategies(loadScript, acct) {
     update();
   }
 
-  // live quotes for the chosen legs, every 5 seconds while the explorer is on screen
+  // live quotes for the chosen legs, every 5 seconds while the explorer is on screen and the market is open
   let dragging = false, polling = false;
   async function poll() {
     if (polling || dragging || !st.chain || document.hidden || box.offsetParent === null || !acct.api()) return;
@@ -1652,6 +1655,11 @@ export function initStrategies(loadScript, acct) {
     polling = true;
     const sig = legSig();
     try {
+      // while the market is closed the quotes kept since the close don't change: nothing to download or redraw
+      const until = await closedUntil();
+      const closed = !!until && syms.every((s) => closedQuotes.get(s)?.until === until);
+      if (closed !== !!st.liveClosed) { st.liveClosed = closed; $('sLiveStat').textContent = liveStats(nets()); }
+      if (closed) return;
       await loadLatest(syms);
       // at Model: Kalman filter, the new quotes go into the filters and the legs' model values follow them
       if (model.mode === 'kalman' && st.chain?.[st.exp] && st.spot) {
