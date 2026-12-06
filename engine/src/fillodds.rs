@@ -137,7 +137,9 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
     }
     let n_sess = if gtc { sessions_until(&t0, last_day).max(1) } else { 1 };
     let ivs: Vec<f64> = legs.iter().map(|l| l.model.as_ref().unwrap().iv).collect();
-    let sigma = (util::mean(&ivs) * (1.0 + iv_shift)).max(0.05);
+    // the stock moves at its legs' volatility, or at Model: Kalman filter, at the volatility its bars show
+    let kf_vol = market.underlyings.get(&po.underlying).and_then(|u| u.kf_vol).filter(|_| market.kalman).map(|v| v.0);
+    let sigma = (kf_vol.unwrap_or_else(|| util::mean(&ivs)) * (1.0 + iv_shift)).max(0.05);
 
     let key = if po.id.is_empty() { po.legs_label() } else { po.id.clone() };
     let seed = u64::from_str_radix(&util::sha1_hex(&key)[..8], 16).unwrap_or(0);

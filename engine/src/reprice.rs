@@ -163,6 +163,8 @@ pub struct Underlying {
     /// annualized volatility the stock has shown on recent intraday bars (used only when its options
     /// have no quotes or implied volatility yet)
     pub realized_vol: Option<f64>,
+    /// the stock's volatility from its bars through a Kalman filter (volatility, relative standard error)
+    pub kf_vol: Option<(f64, f64)>,
 }
 
 impl Underlying {
@@ -208,6 +210,12 @@ pub struct Market {
     /// IVs from the contracts' last trades in the latest session (see ``trade_ivs``): the model prices, and
     /// the re-pricing legs while the market is closed
     pub trade_iv: HashMap<String, (f64, &'static str)>,
+    /// the header's Model setting at Kalman filter: the model prices use each contract's filtered volatility
+    /// (``kf``) in place of its last trade's, and the chance of filling simulates the stock at its filtered
+    /// volatility (``Underlying::kf_vol``)
+    pub kalman: bool,
+    /// each contract's volatility from the Kalman filters (see ``kalman``) and its standard error
+    pub kf: HashMap<String, (f64, f64)>,
 }
 
 impl Market {
@@ -305,7 +313,7 @@ pub fn market_state(
         }
         out.insert(sym, u);
     }
-    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new() }
+    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new(), kalman: false, kf: HashMap::new() }
 }
 
 // --------------------------------------------------------------------------------------- legs
@@ -373,17 +381,12 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
     Some(LegModel { symbol: symbol.to_string(), strike: c.strike, right: c.right, expiry: c.expiry, iv, iv_source: src, t: years(&market.valuation, c.expiry) })
 }
 
-/// Each contract's IV from its last trade in the latest session, solved at the
-/// stock's price in that trade's minute (``bars``: underlying -> regular-hours 1-minute closes of the latest
-/// session, [{t, c}]; ``trades``: contract -> {p, t}, every strike of the held and ordered expirations).
-/// A contract that didn't trade then takes an IV fitted through up to 3 strikes that did on either side (out-of-
-/// the-money side, ``fit_iv``); with no traded strike in its expiration it gets nothing and keeps the usual rule.
-pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String]) -> HashMap<String, (f64, &'static str)> {
-    let mut out = HashMap::new();
+/// Each contract's last trade in the latest session with the stock's price in that trade's minute: (symbol, contract,
+/// Some((time, price, stock price)), or None for a contract whose trade is older, or with no stock price for it).
+/// ``bars`` and ``trades`` as for ``trade_ivs``.
+pub fn trade_prices(market: &Market, bars: &Value, trades: &Value) -> Vec<(String, crate::occ::Contract, Option<(Ts, f64, f64)>)> {
+    let mut out = vec![];
     let Some(tr) = jv::obj(Some(trades)) else { return out };
-    // (underlying, expiry) -> strike -> (call IV, put IV) from trades
-    let mut chains: HashMap<(String, NaiveDate), BTreeMap<i64, (f64, Option<f64>, Option<f64>)>> = HashMap::new();
-    let mut own: HashMap<String, f64> = HashMap::new();
     let mut sess: HashMap<String, Option<(NaiveDate, Vec<(Ts, f64)>)>> = HashMap::new();
     for (sym, t) in tr {
         let Some(c) = parse_occ(sym) else { continue };
@@ -395,9 +398,12 @@ pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String])
             b.retain(|x| ny_date(&x.0) == d);
             Some((d, b))
         });
-        let e = chains.entry((c.underlying.clone(), c.expiry)).or_default().entry((c.strike * 1000.0).round() as i64).or_insert((c.strike, None, None));
-        let (Some((d, b)), Some(p), Some(tt)) = (ses.as_ref(), jv::fpos(t, "p"), ts(&jv::s(t, "t"))) else { continue };
+        let (Some((d, b)), Some(p), Some(tt)) = (ses.as_ref(), jv::fpos(t, "p"), ts(&jv::s(t, "t"))) else {
+            out.push((sym.clone(), c, None));
+            continue;
+        };
         if ny_date(&tt) != *d || tt >= expiry_time(c.expiry) {
+            out.push((sym.clone(), c, None));
             continue;
         }
         // the stock's close in that trade's minute
@@ -411,7 +417,24 @@ pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String])
         } else {
             Some(b[i - 1].1)
         };
-        let Some(s0) = s0 else { continue };
+        out.push((sym.clone(), c, s0.map(|s0| (tt, p, s0))));
+    }
+    out
+}
+
+/// Each contract's IV from its last trade in the latest session, solved at the
+/// stock's price in that trade's minute (``bars``: underlying -> regular-hours 1-minute closes of the latest
+/// session, [{t, c}]; ``trades``: contract -> {p, t}, every strike of the held and ordered expirations).
+/// A contract that didn't trade then takes an IV fitted through up to 3 strikes that did on either side (out-of-
+/// the-money side, ``fit_iv``); with no traded strike in its expiration it gets nothing and keeps the usual rule.
+pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String]) -> HashMap<String, (f64, &'static str)> {
+    let mut out = HashMap::new();
+    // (underlying, expiry) -> strike -> (call IV, put IV) from trades
+    let mut chains: HashMap<(String, NaiveDate), BTreeMap<i64, (f64, Option<f64>, Option<f64>)>> = HashMap::new();
+    let mut own: HashMap<String, f64> = HashMap::new();
+    for (sym, c, tp) in trade_prices(market, bars, trades) {
+        let e = chains.entry((c.underlying.clone(), c.expiry)).or_default().entry((c.strike * 1000.0).round() as i64).or_insert((c.strike, None, None));
+        let Some((tt, p, s0)) = tp else { continue };
         if let Some(v) = implied_vol(p, s0, c.strike, years(&tt, c.expiry), c.right) {
             own.insert(sym.clone(), v);
             if c.right == 'C' { e.1 = Some(v) } else { e.2 = Some(v) }

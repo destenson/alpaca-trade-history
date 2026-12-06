@@ -10,6 +10,7 @@ pub mod fullypaid;
 pub mod glossary;
 pub mod interpret;
 pub mod jv;
+pub mod kalman;
 pub mod ledger;
 pub mod metrics;
 pub mod occ;
@@ -89,9 +90,14 @@ thread_local! {
 pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_offset_min: i64) -> Result<String, String> {
     let mut opts: Value = serde_json::from_str(if options_json.trim().is_empty() { "{}" } else { options_json }).map_err(|e| format!("bad options JSON: {}", e))?;
     let pricing = reprice::Pricing::parse(&jv::opt_s(&opts, "pricing").unwrap_or_default());
-    // the account data and every option but Pricing: what the analysis depends on
+    // the header's Model setting, and the Kalman filters the app saved (see ``kalman``)
+    let kalman = jv::opt_s(&opts, "model").as_deref() == Some("kalman");
+    kalman::merge(opts.get("kf"));
+    // the account data and every option but Pricing and Model: what the analysis depends on
     if let Some(o) = opts.as_object_mut() {
         o.remove("pricing");
+        o.remove("model");
+        o.remove("kf");
     }
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -130,6 +136,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
         let (value_at, model) = {
             let mut rep = report::Report::new(&a, now, generated.clone());
             rep.pricing = p;
+        rep.kalman = kalman;
             let v = rep.position_values();
             (v, rep.market().map(|m| m.use_model()).unwrap_or(false))
         };
@@ -152,6 +159,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
         let af: &analysis::Analysis = am.as_deref().unwrap_or(&a);
         let mut rep = report::Report::new(af, now, generated.clone());
         rep.pricing = p;
+        rep.kalman = kalman;
         let full = rep.to_html();
         let summary = af.stats.as_ref().map(|s| {
             json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(af.unrealized()),
@@ -165,6 +173,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let auto_model = {
         let mut rep = report::Report::new(&a, now, generated.clone());
         rep.pricing = reprice::Pricing::Auto;
+        rep.kalman = kalman;
         rep.market().map(|m| m.use_model()).unwrap_or(false)
     };
     let use_model = match pricing {
@@ -193,7 +202,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     // the option contracts held now, by the order that opened them, for the Strategy explorer's open positions
     let open_groups: Vec<Value> = a.open_groups().into_iter().map(|(id, und, legs)| json!({"id": id, "und": und,
         "legs": legs.into_iter().map(|(s, q, c)| json!({"symbol": s, "qty": q, "cost": report::jf(c)})).collect::<Vec<_>>()})).collect();
-    let out = json!({"full": full, "share": shared, "summary": summary, "pricing": side(use_model), "auto": side(auto_model), "alt": alt, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups}).to_string();
+    let out = json!({"full": full, "share": shared, "summary": summary, "pricing": side(use_model), "auto": side(auto_model), "alt": alt, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups, "kf": kalman::saved(&now)}).to_string();
     CACHE.with(|cc| *cc.borrow_mut() = cache);
     Ok(out)
 }
@@ -238,6 +247,22 @@ pub unsafe extern "C" fn aa_run(bp: *const u8, bl: usize, op: *const u8, ol: usi
     let (code, out) = match build_reports(b, o, now, tz_offset_min as i64) {
         Ok(s) => (0, s),
         Err(e) => (1, json!({"error": e}).to_string()),
+    };
+    *OUT.lock().unwrap() = out.into_bytes();
+    code
+}
+
+/// The Strategy explorer's Kalman filters (see ``kalman::chain``): ``p``/``n`` hold the request JSON, the answer is
+/// read back like ``aa_run``'s. Returns 0, or 1 for a bad request (the answer then holds {error}).
+///
+/// # Safety
+/// As for ``aa_run``.
+#[no_mangle]
+pub unsafe extern "C" fn aa_kf(p: *const u8, n: usize) -> i32 {
+    let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("");
+    let (code, out) = match serde_json::from_str::<Value>(s) {
+        Ok(v) => (0, kalman::chain(&v).to_string()),
+        Err(e) => (1, json!({"error": e.to_string()}).to_string()),
     };
     *OUT.lock().unwrap() = out.into_bytes();
     code

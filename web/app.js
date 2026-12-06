@@ -2,7 +2,7 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
-import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY } from './strategies.js';
+import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf } from './strategies.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -964,7 +964,13 @@ function getWorker() {
   }
   return engineWorker;
 }
+// the engine hands back its Kalman filters (see kf in strategies.js) with every report: kept and saved
 async function runEngine(mod, bundleJson, optsJson) {
+  const out = await runEngineOn(mod, bundleJson, optsJson);
+  if (out?.kf) { kf.merge(out.kf); delete out.kf; }
+  return out;
+}
+async function runEngineOn(mod, bundleJson, optsJson) {
   const w = getWorker();
   if (w) {
     const id = ++engineSeq;
@@ -1207,7 +1213,7 @@ async function liveTick() {
     if (sig === lastSig || refreshing) return;
     const mod = await loadEngine();
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode }));
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state }));
     await whenStill();
     if (refreshing || $('ordDlg').open || rpEdited() || lastBundle.activities !== b.activities) return;   // something else took over meanwhile
     lastBundle = b; lastSig = sig; lastOrders = orders; lastPositions = positions;
@@ -1255,7 +1261,8 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   const mod = await engine;
   step(`Rebuilding ${bundle.activities.length} activities into lots, strategies and charts…`);
   await new Promise((r) => setTimeout(r, 30));  // let the progress text paint
-  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode };
+  await kf.ready;
+  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state };
   const out = await runEngine(mod, bundleJson(bundle), JSON.stringify(opts));
   lastBundle = bundle;
   return out;
@@ -1394,6 +1401,30 @@ pricingSel.addEventListener('change', (e) => {
   if (!reports?.byPricing || pricedKey(reports) === reports.pricing) return;
   applyResult(reports);
 });
+// The header's Model (what the model values are built from: each contract's last trade, or the Kalman filters):
+// the explorer and the report again, from what's already downloaded (the report needs a new engine run)
+const modelL = $('modelTpl').content.firstElementChild.cloneNode(true);
+const modelSel = modelL.querySelector('select');
+modelSel.value = model.mode;
+modelSel.addEventListener('change', async (e) => {
+  const v = e.target.value;
+  if (!MODELS.includes(v) || v === model.mode) return;
+  model.mode = v;
+  try { localStorage.setItem(MODEL_KEY, v); } catch (_) { /* storage unavailable */ }
+  strategies.remodeled();
+  if (!lastBundle || refreshing) return;
+  while (liveBusy) await new Promise((r) => setTimeout(r, 200));
+  const b = lastBundle;
+  try {
+    const mod = await loadEngine();
+    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state }));
+    if (refreshing || lastBundle !== b || model.mode !== v) return;
+    applyResult(out);
+  } catch (err) {
+    console.warn('Redraw for the new Model failed:', err);
+  }
+});
 // charts the viewer switched to log scale (ids only), restored into every report
 const LOG_STORE = 'alpaca-analyzer.logcharts';
 function logCharts() {
@@ -1449,6 +1480,8 @@ const strategies = initStrategies(loadScript, {
   orders: () => lastOrders,
   // the option contracts held, by the order that opened them (the engine's lots), for the open positions list
   openGroups: () => reports?.open_groups || [],
+  // the compiled engine, for the explorer's Kalman filters
+  engine: () => loadEngine(),
   // an open order changed in the explorer: a new limit only -> the usual change popup (replaced in place);
   // other legs or quantity -> cancel it and place the new order, putting the original back if that fails
   edit: (id, ref) => openOrderDialog({ id, ref }),
@@ -1502,7 +1535,7 @@ async function render(html) {
   if (styleEl('report-css').textContent !== css) styleEl('report-css').textContent = css;
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
-  if (currentView === 'full') box.querySelector('nav #theme')?.before(pricingL);   // the header's Pricing (app only)
+  if (currentView === 'full') box.querySelector('nav #theme')?.before(pricingL, modelL);   // the header's Pricing and Model (app only)
   if (currentView === 'full') strategies.mount(box);   // the strategy explorer tab (app only, uses the account)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;

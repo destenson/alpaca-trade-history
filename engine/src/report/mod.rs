@@ -662,6 +662,8 @@ pub struct Report<'a> {
     pub generated: String,
     /// the web app's Pricing setting, for the market state (``Market::use_model``)
     pub pricing: rp::Pricing,
+    /// the header's Model setting at Kalman filter (see ``rp::Market::kalman``)
+    pub kalman: bool,
 }
 
 impl<'a> Report<'a> {
@@ -679,6 +681,7 @@ impl<'a> Report<'a> {
             now,
             generated,
             pricing: rp::Pricing::Auto,
+            kalman: false,
         }
     }
 
@@ -834,7 +837,22 @@ impl<'a> Report<'a> {
                 }
             }
             let want: Vec<String> = jv_keys(&a.bundle.option_snapshots);
-            m.trade_iv = rp::trade_ivs(&m, lt.get("bars").unwrap_or(&serde_json::Value::Null), &serde_json::Value::Object(trades), &want);
+            let bars = lt.get("bars").unwrap_or(&serde_json::Value::Null);
+            let trades = serde_json::Value::Object(trades);
+            m.trade_iv = rp::trade_ivs(&m, bars, &trades, &want);
+            m.kf = crate::kalman::run(&m, &a.bundle.option_snapshots, bars, &trades, &want, &self.now);
+            m.kalman = self.kalman;
+            for u in m.underlyings.values_mut() {
+                u.kf_vol = a.bundle.intraday.get(&u.symbol).and_then(crate::kalman::stock_vol);
+                if self.kalman {
+                    u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);
+                }
+            }
+            if self.kalman {
+                for (sym, (iv, _)) in &m.kf {
+                    m.trade_iv.insert(sym.clone(), (*iv, "Kalman filter"));
+                }
+            }
             self.market = Some(m);
             self.market_ready = true;
             self.rp_views = vec![];

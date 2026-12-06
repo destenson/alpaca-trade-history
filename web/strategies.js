@@ -227,6 +227,7 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
     // a trade after the last bar (SIP bars end 16 minutes ago on free plans): the latest price when it's nearer in time
     const s0 = lastBar !== null && tt > lastBar + 6e4 && now - tt < tt - lastBar ? spot : stockAt(tt);
     if (!s0) return null;
+    x.s0t = s0;     // for the Kalman filters (kfExp)
     x.tiv = impliedVol(x.last.p, s0, k, Math.max(close - tt, 6e4) / (365 * 864e5), t);
     return x.tiv;
   };
@@ -239,6 +240,9 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
   for (const t of ['C', 'P']) for (const [k, sym] of chain[t]) {
     const x = quotes[sym];
     if (!x) continue;
+    // the stock's price when the quote was made, for the Kalman filters (kfExp): as for a trade
+    const qt = Date.parse(x.t || '');
+    x.s0q = !Number.isFinite(qt) ? null : lastBar !== null && qt > lastBar + 6e4 && now - qt < qt - lastBar ? spot : stockAt(qt);
     const f = x.tiv ? null : fitIv(sm, spot, k);
     x.miv = x.tiv || f?.iv || null;
     x.msrc = x.tiv ? 'trade' : x.miv ? 'neighbors' : null;
@@ -254,6 +258,94 @@ export const PRICINGS = ['auto', 'mid', 'model'];
 export const pricing = { mode: (() => { try { const v = localStorage.getItem(PRICING_KEY); return PRICINGS.includes(v) ? v : 'auto'; } catch (_) { return 'auto'; } })() };
 /** Whether to price at the model value, given whether the market is closed. */
 export const useModel = (closed) => pricing.mode === 'model' || (pricing.mode === 'auto' && !!closed);
+/** The header's Model setting: what the model value is built from. 'trade': each contract's last trade in the
+ *  latest session (modelExp); 'kalman': Kalman filters that follow each contract's volatility through its quotes
+ *  and trades and smooth it across strikes (the engine's kalman module, kfExp). */
+export const MODEL_KEY = 'alpaca-analyzer.model';
+export const MODELS = ['trade', 'kalman'];
+export const model = { mode: (() => { try { const v = localStorage.getItem(MODEL_KEY); return MODELS.includes(v) ? v : 'trade'; } catch (_) { return 'trade'; } })() };
+/** The Kalman filters' state ({contract: [iv, var, t, tq, tt]}), shared by the engine runs and the explorer and
+ *  kept between page loads in an IndexedDB database of its own (not the app's, whose layout stays as it is). The
+ *  filters run whichever Model is chosen, so switching to Kalman finds them warmed up. */
+export const kf = (() => {
+  const DB = 'alpaca-analyzer-kalman', STORE = 'kf', KEY = 'state';
+  const open = () => new Promise((resolve, reject) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false };
+  o.ready = (async () => {
+    try {
+      const db = await open();
+      const v = await new Promise((resolve, reject) => { const q = db.transaction(STORE).objectStore(STORE).get(KEY); q.onsuccess = () => resolve(q.result); q.onerror = () => reject(q.error); });
+      if (v && typeof v === 'object') o.merge(v, false);
+    } catch (_) { /* storage unavailable: the filters start over on each load */ }
+  })();
+  /** Takes in filters (the engine's or the explorer's answer): each contract's newer one is kept; saved soon. */
+  o.merge = (v, save = true) => {
+    if (!v || typeof v !== 'object') return;
+    for (const [k, e] of Object.entries(v)) if (Array.isArray(e) && !(o.state[k] && o.state[k][2] > e[2])) o.state[k] = e;
+    // the engine's answer is already pruned: contracts it dropped (expired) go here too
+    const now = Date.now();
+    for (const k of Object.keys(o.state)) { const m = /(\d{6})[CP]\d{8}$/.exec(k); if (m && Date.parse(`20${m[1].slice(0, 2)}-${m[1].slice(2, 4)}-${m[1].slice(4, 6)}T23:59:59Z`) < now) delete o.state[k]; }
+    if (save && !o.timer) o.timer = setTimeout(o.save, 15e3);
+  };
+  o.save = async () => {
+    o.timer = null;
+    try {
+      const db = await open();
+      db.transaction(STORE, 'readwrite').objectStore(STORE).put(o.state, KEY);
+    } catch (_) { /* storage unavailable */ }
+  };
+  /** The page's own engine instance for the explorer's filters (`mod`: the compiled engine). */
+  o.call = async (mod, req) => {
+    if (!o.inst || o.mod !== mod) { o.inst = (await WebAssembly.instantiate(mod, {})).exports; o.mod = mod; o.sent = false; }
+    const x = o.inst;
+    if (!o.sent) { await o.ready; req.kf = o.state; o.sent = true; }
+    const b = new TextEncoder().encode(JSON.stringify(req));
+    const p = x.aa_alloc(b.length);
+    new Uint8Array(x.memory.buffer, p, b.length).set(b);
+    try { x.aa_kf(p, b.length); } catch (e) { o.inst = null; throw e; } finally { if (o.inst) x.aa_free(p, b.length); }
+    const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.aa_out_ptr(), x.aa_out_len())));
+    if (out.error) throw new Error(out.error);
+    o.merge(out.kf);
+    return out.est || {};
+  };
+  return o;
+})();
+/** The Kalman filters for one expiration's contracts (after modelExp, which notes the stock's price at each quote
+ *  and trade): every new quote and trade goes into its contract's filter, and each contract gets its filtered
+ *  volatility (kiv) and its standard error (ksd), read off the expiration's smoothed smile. At Model: Kalman
+ *  filter, the model value (and miv, msrc) come from them, with an error band (band: vega times ksd). */
+export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
+  if (!mod || !chain || !(spot > 0)) return;
+  const syms = [...chain.C.values(), ...chain.P.values()].filter((sym) => quotes[sym]);
+  if (!syms.length) return;
+  const quotesIn = [], trades = [];
+  for (const sym of syms) {
+    const x = quotes[sym];
+    if (x.bid > 0 && x.ask >= x.bid && x.t && x.s0q > 0) quotesIn.push([sym, x.bid, x.ask, x.t, x.s0q]);
+    if (x.last?.p > 0 && x.last.t && x.s0t > 0 && x.tiv) trades.push([sym, x.last.p, x.last.t, x.s0t]);
+  }
+  let est;
+  try { est = await kf.call(mod, { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms }); } catch (e) { console.warn('Kalman filters failed:', e); return; }
+  const kalman = model.mode === 'kalman';
+  for (const sym of syms) {
+    const x = quotes[sym], e = est[sym];
+    x.kiv = e ? e[0] : null; x.ksd = e ? e[1] : null;
+    if (!kalman || !e) { x.band = null; continue; }
+    const m = OCC.exec(sym);
+    const t = m[3], k = +m[4] / 1000;
+    const T = Math.max(expClose(`20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`) - now, 6e4) / (365 * 864e5);
+    x.miv = e[0];
+    x.msrc = 'kalman';
+    x.model = bs(spot, k, T, e[0], t, 0);
+    const h = 1e-3;
+    x.band = Math.abs(bs(spot, k, T, e[0] + h, t, 0) - bs(spot, k, T, Math.max(e[0] - h, 1e-4), t, 0)) / (e[0] + h - Math.max(e[0] - h, 1e-4)) * e[1];
+  }
+}
 /** One contract's model price (`q`: bid, ask, model): its model value kept within its bid/ask (no fill
  *  happens outside them); null without a model value. */
 export function modelPx(q) {
@@ -354,6 +446,8 @@ const soonest = (exps) => exps.filter(Boolean).sort()[0] || null;
  *         place(order, ref) -> opens the order popup for a new opening order }
  */
 export function initStrategies(loadScript, acct) {
+  // the compiled engine, for the Kalman filters (kfExp); null when it can't be loaded
+  const engineMod = async () => { try { return await acct.engine(); } catch (_) { return null; } };
   const box = $('strat');
   // where the explorer's scrolling boxes (the scanner's table) are scrolled to: a report redraw moves the
   // explorer into the new report, which resets them, so they're put back (once the tab is visible)
@@ -986,7 +1080,11 @@ export function initStrategies(loadScript, acct) {
     let mb = null;
     try { st.closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: keep what we had */ }
     try { mb = await loadMinuteBars(st.und); } catch (_) { /* no model values */ }
-    if (st.chain?.[exp] && st.spot) modelExp(st.chain[exp], q, st.spot, mb);
+    if (st.chain?.[exp] && st.spot) {
+      modelExp(st.chain[exp], q, st.spot, mb);
+      await kfExp(await engineMod(), st.chain[exp], q, st.spot, st.und);
+    }
+    st.mb = mb;
     return q;
   }
   async function loadExp(reset) {
@@ -1103,7 +1201,7 @@ export function initStrategies(loadScript, acct) {
     if (l.t === 'S') return { bid: st.spot, ask: st.spot, iv: null, sym: st.und };
     const sym = symOf(l.t, l.strike);
     const q = (sym && st.quotes[sym]) || {};
-    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, eiv: q.iv ? null : (q.tiv || q.eiv || null), est: !q.iv && !q.tiv && !!q.eiv, eivLo: q.eivLo, eivHi: q.eivHi, sym, model: q.model ?? null, last: q.last ?? null };
+    return { bid: q.bid ?? null, ask: q.ask ?? null, iv: q.iv ?? null, eiv: q.iv ? null : (q.tiv || q.eiv || null), est: !q.iv && !q.tiv && !!q.eiv, eivLo: q.eivLo, eivHi: q.eivHi, sym, model: q.model ?? null, band: q.band ?? null, last: q.last ?? null };
   }
   const midOf = (q) => (q.bid != null && q.ask != null ? (q.bid + q.ask) / 2 : null);
   // net premium of the option legs per unit (per share; debit positive): at the mid, at the natural price
@@ -1111,7 +1209,7 @@ export function initStrategies(loadScript, acct) {
   // value, as the header's Pricing says)
   // (far: the other side of every leg, the best price the market shows)
   function nets(legs = st.legs) {
-    let mid = 0, nat = 0, far = 0, model = 0, entry = 0;
+    let mid = 0, nat = 0, far = 0, model = 0, entry = 0, band2 = 0;
     for (const l of legs) {
       if (l.t === 'S') continue;
       const q = legQuote(l);
@@ -1120,10 +1218,12 @@ export function initStrategies(loadScript, acct) {
       entry = entry === null || e === null ? null : entry + l.r * e;
       const mp = modelPx(q);
       model = model === null || mp === null ? null : model + l.r * mp;
+      band2 = band2 === null || q.band == null ? null : band2 + (l.r * q.band) ** 2;
       nat = nat === null || n == null ? null : nat + l.r * n;
       far = far === null || f == null ? null : far + l.r * f;
     }
-    return { mid, nat, far, model, entry };
+    // the model value's error band at Model: Kalman filter (the legs' bands, as if independent)
+    return { mid, nat, far, model, entry, band: model === null || band2 === null ? null : Math.sqrt(band2) };
   }
   // the strategy's price as an order is written: per spread (or per contract for one leg), as a positive
   // debit or credit
@@ -1265,7 +1365,7 @@ export function initStrategies(loadScript, acct) {
     const sm = cols.find((x) => x.name === 'mid')?.s;
     // one row per figure, one column per price (filled at your limit, at the mid, at the natural price)
     const rows = !st.chain ? [] : [
-      ['Premium', cols.map((x) => (x.pos ? '' : dcTxt(x.net)))],
+      ['Premium', cols.map((x) => (x.pos ? '' : x.name === 'model' && n.band !== null && x.net !== null ? `${dcTxt(x.net)} ±${usd(n.band)}` : dcTxt(x.net)))],
       [`Total for ${st.qty}`, cols.map((x) => (x.pos ? '' : tot(x.net)))],
       ['Max profit', all(prof), 'gain'],
       ['Max loss', all(loss), 'loss'],
@@ -1488,6 +1588,11 @@ export function initStrategies(loadScript, acct) {
     const sig = legSig();
     try {
       await loadLatest(syms);
+      // at Model: Kalman filter, the new quotes go into the filters and the legs' model values follow them
+      if (model.mode === 'kalman' && st.chain?.[st.exp] && st.spot) {
+        modelExp(st.chain[st.exp], st.quotes, st.spot, st.mb);
+        await kfExp(await engineMod(), st.chain[st.exp], st.quotes, st.spot, st.und);
+      }
       if (sig !== legSig() || dragging) return;
       refreshLegCells();
       update();
@@ -1801,6 +1906,7 @@ export function initStrategies(loadScript, acct) {
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
         modelExp(st.chain[exp], quotes, spot, mb);
+        await kfExp(await engineMod(), st.chain[exp], quotes, spot, und);
         rows.push(...scanExp(exp, quotes, spot, closed, rv));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
@@ -2031,6 +2137,31 @@ export function initStrategies(loadScript, acct) {
       const same = (closed) => PRICINGS.includes(prev) && (prev === 'model' || (prev === 'auto' && !!closed)) === useModel(closed);
       if (!same(sc.inputs?.closed)) repriceScan();
       if (same(st.closed)) return;
+      if (st.showPos) renderPositions(false);
+      if (!st.chain) return;
+      const n = nets();
+      if (st.limitAuto !== null && st.limitAuto !== undefined && st.limit === st.limitAuto && n.entry !== null) st.limit = st.limitAuto = n.entry;
+      update();
+    },
+    /** The header's Model changed (model.mode): the model values again from what's already downloaded (the
+     *  builder's expiration and the last scan), then the scan and the builder. */
+    async remodeled() {
+      const mod = await engineMod();
+      if (st.chain?.[st.exp] && st.spot && st.quotes) {
+        modelExp(st.chain[st.exp], st.quotes, st.spot, st.mb);
+        await kfExp(mod, st.chain[st.exp], st.quotes, st.spot, st.und);
+      }
+      const inp = sc.inputs;
+      if (inp && inp.und === st.und && st.chain) {
+        for (const exp of inp.exps) {
+          const quotes = sc.qcache[inp.und + exp];
+          if (!quotes || !st.chain[exp]) continue;
+          modelExp(st.chain[exp], quotes, inp.spot, inp.mb);
+          await kfExp(mod, st.chain[exp], quotes, inp.spot, inp.und);
+        }
+      }
+      if (useModel(sc.inputs?.closed)) repriceScan();
+      if (!useModel(st.closed)) return;
       if (st.showPos) renderPositions(false);
       if (!st.chain) return;
       const n = nets();
