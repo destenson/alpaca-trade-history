@@ -1593,7 +1593,9 @@ export function initStrategies(loadScript, acct) {
     $('sLiveStat').textContent = liveStats(n);
     if (dragging) return;     // don't redraw under the pointer
     const d = dirOf(n), u = unitOf(), v = (x) => d * x / u;
-    const h = st.hist.length ? st.hist : [{ t: Date.now(), ...n }];
+    // one sample (always, while the market is closed: nothing new comes in) is drawn as a flat line over 5 seconds
+    const one = st.hist.length ? st.hist[st.hist.length - 1] : { t: Date.now(), ...n };
+    const h = st.hist.length > 1 ? st.hist : [{ ...one, t: one.t - 5000 }, one];
     const xs = h.map((p) => new Date(p.t));
     const lim = v(limitOf(n));
     // at Model: Kalman filter, the model value over time in a cloud of its uncertainty (see cloud)
