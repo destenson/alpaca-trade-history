@@ -160,7 +160,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #strat label { display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
 #strat input { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 8px 10px; width: 100%; }
-#strat .sbody { display: grid; grid-template-columns: minmax(300px, 430px) minmax(0, 1fr); gap: 24px; align-items: start; }
+#strat .sbody { display: grid; grid-template-columns: minmax(300px, 600px) minmax(0, 1fr); gap: 24px; align-items: start; }
 #strat h3 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
 #strat .sside > .muted { margin-bottom: 12px; }
 #strat .slegs { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
