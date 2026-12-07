@@ -6,15 +6,17 @@
 // When something is downloaded again ("settled until" rules, from hours.js):
 //  - stock bars: kept per (symbol, timeframe, feed, adjustment). A request covered by what's kept is answered from
 //    it while it's fresh (FRESH_MS), or while no stock session has traded since it was downloaded (Friday 20:00 to
-//    Sunday 20:00, holidays). Otherwise only the bars that can still change are asked for: intraday, those under 20
-//    minutes old (the full feed's last 15 minutes can't be queried on free plans), daily, the last 5 days (a split or
-//    dividend rewrites adjusted history: when the overlap disagrees, the symbol's whole history is downloaded again).
+//    Sunday 20:00, holidays). Otherwise only the bars that could still change are asked for: from the one that was
+//    still open 20 minutes before the last download (the full feed's last 15 minutes can't be queried on free plans).
+//    A split or dividend that rewrites adjusted history is caught by the report's own checks (split activities, and
+//    its weekly full download); when a downloaded bar disagrees with a final one kept, the symbol's whole history is
+//    downloaded again.
 //    Earlier bars than kept are downloaded on their own and joined on (daily adjusted bars: all again).
 //  - stock snapshots: kept for SNAP_MS, or while no stock session has traded since.
 //  - option snapshots and chains: kept for SNAP_MS, or while the options market has stayed closed since (from 15
 //    minutes after a close to the next open: options don't trade overnight).
 //  - the clock: kept until the market next opens or closes, at most CLOCK_MS.
-import { stockLive, nextStockOpen, optionsOpen, justClosed, nyDay, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
+import { stockLive, nextStockOpen, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
 
 export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 15e3;
 const TF_MS = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5, '1Day': 864e5 };
@@ -65,7 +67,11 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
   const s = store(api), adj = adjustment || 'raw', startMs = Date.parse(start);
   const key = (sym) => `${sym}|${timeframe}|${feedMode}|${adj}`;
   const syms = [...new Set(symbols)];
-  return serial(s, syms.map(key), async () => {
+  // the other symbols kept for this timeframe, feed and adjustment (not being downloaded now): when this request has
+  // to download the latest bars, theirs come in the same download, so the next request finds them fresh
+  const suffix = `|${timeframe}|${feedMode}|${adj}`, asked = new Set(syms);
+  const others = [...s.bars.keys()].filter((k) => k.endsWith(suffix) && !s.busy.has(k)).map((k) => k.slice(0, -suffix.length)).filter((x) => !asked.has(x));
+  return serial(s, [...syms, ...others].map(key), async () => {
     const now = Date.now();
     const fresh = (e) => e && now - e.at < FRESH_MS || (e && stocksSettled(e.at, now));
     // per symbol: nothing to do, a tail (bars that can still change), or a head (earlier bars than kept) and a tail
@@ -79,6 +85,7 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
       }
       if (!fresh(e)) tails.set(sym, tailStart(e, timeframe));
     }
+    if (tails.size) for (const sym of others) { const e = s.bars.get(key(sym)); if (e && !fresh(e)) tails.set(sym, tailStart(e, timeframe)); }
     // symbols whose downloads start within 3 days of each other share one, from the earliest start
     const group = (m) => {
       const g = new Map();
@@ -108,7 +115,9 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
       const r = await got(list, from);
       for (const sym of list) {
         const e = s.bars.get(key(sym)), more = r.bars[sym] || [];
-        if (adj === 'all' && rescaled(e.list, more)) { redo.push(sym); continue; }
+        // only bars that were final when kept are compared (the download overlaps them only when grouped)
+        const own = tails.get(sym);
+        if (adj === 'all' && rescaled(e.list.filter((b) => Date.parse(b.t) < own), more)) { redo.push(sym); continue; }
         e.list = [...e.list.filter((b) => Date.parse(b.t) < from), ...more];
         e.at = now; e.end = r.end;
       }
@@ -130,16 +139,15 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
     return { bars: out, end: Number.isFinite(end) ? end : now };
   });
 }
-// where a kept symbol's next download starts: daily bars, 5 days before the last one (adjusted history can be
-// rewritten); intraday, the first bar that can still change (under 20 minutes old when downloaded), else the bar
-// after the last
+// where a kept symbol's next download starts: the bars that could still change when it was last downloaded, and
+// none before. Bars ending before then (its time less the full feed's 15-minute delay and a few minutes' margin) are
+// final; the download starts at the bar that was still open then (intraday bars are aligned to their length; a daily
+// bar starts at midnight New York), so every symbol downloaded at the same time shares one download.
 function tailStart(e, timeframe) {
-  const last = e.list.length ? Date.parse(e.list[e.list.length - 1].t) : null;
-  if (last == null) return e.from;
-  if (timeframe === '1Day') return Math.max(e.from, Date.parse(new Date(last - 5 * 864e5).toISOString().slice(0, 10) + 'T00:00:00Z'));
-  const settled = e.at - SIP_DELAY_MS - 4 * 6e4, len = tfMs(timeframe);
-  const open = e.list.find((b) => Date.parse(b.t) + len > settled);
-  return open ? Date.parse(open.t) : last + 1000;
+  const settled = e.at - SIP_DELAY_MS - 4 * 6e4;
+  if (timeframe === '1Day') return Math.max(e.from, nyAt(nyDay(settled), 0));
+  const len = tfMs(timeframe);
+  return Math.max(e.from, Math.floor(settled / len) * len);
 }
 // whether freshly downloaded adjusted bars disagree with the kept ones where they overlap (a split or a dividend)
 function rescaled(old, fresh) {
