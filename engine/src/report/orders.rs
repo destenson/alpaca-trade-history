@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 
-use super::{jf, jr, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, NEUTRAL, S};
+use super::{jf, jr, jraw, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, NEUTRAL, S};
 use crate::analysis::Recon;
 use crate::fillodds::fill_odds;
 use crate::orders::{self as O, PendingOrder};
 use crate::reprice as rp;
-use crate::util::{self, commas, esc, interp, money, pct, pyfmt_pct};
+use crate::util::{self, commas, esc, interp, linspace, money, pct, pyfmt_pct};
 
 pub(super) fn px(v: Option<f64>, est: bool) -> String {
     match v {
@@ -531,6 +531,15 @@ impl<'a> Report<'a> {
         if group_open.is_some() {
             opts.push("</optgroup>".into());
         }
+        // every order together, each underlying's prices in its own standard moves: first in the list, the first
+        // order still the one shown
+        if let Some(view) = self.combined_view(&groups, &opening, &market) {
+            if let Some(o) = opts.iter_mut().find(|o| o.contains("<option ")) {
+                *o = o.replacen("<option ", "<option selected ", 1);
+            }
+            opts.insert(0, "<option value=\"ov_comb\">All orders combined, each underlying in its own σ moves</option>".into());
+            views.push(format!("<div class=\"interp-view\" id=\"ov_comb\" hidden>{}</div>", view));
+        }
         if !views.is_empty() {
             parts.push(format!(
                 "<figure class=\"card wide\"><h3>Payoff if filled</h3><label class=\"pick\">Order <select class=\"interp\" data-box=\"ob\">{}</select></label><div id=\"ob\">{}</div><p class=\"note\">P&amp;L at your limit price, fees excluded. Expiration curves value every leg at intrinsic (later-dated legs of calendars/diagonals are approximated). The dotted curve is the estimated value at {} from the re-pricing inputs. The chart shows only the selected order; where you already hold the underlying or options on it, click “Current position” or “Position + order” in the legend to add your position and the combined result after the fill.</p></figure>",
@@ -547,6 +556,76 @@ impl<'a> Report<'a> {
         }
         parts.push(skip_note);
         self.section("orders", "Orders", parts.concat());
+    }
+
+    /// Every opening option order's payoff together, with each underlying normalized by its price and volatility:
+    /// the x axis is a move of z standard deviations, each underlying at spot·e^(zσ√T) (σ its volatility as the
+    /// header's Model has it, T the time to its orders' first expiration), so a 1σ move lines up across symbols.
+    /// The total at expiration and at the next open (est.), and each underlying's own in the legend.
+    fn combined_view(&mut self, groups: &[(String, Vec<usize>)], opening: &[PendingOrder], market: &rp::Market) -> Option<String> {
+        let a = self.a;
+        let snaps = &a.bundle.option_snapshots;
+        let today = self.today();
+        let zs = linspace(-3.0, 3.0, 241);
+        // per underlying: its name, the price at each z, and its P&L at expiration and at the next open
+        let mut parts: Vec<(String, Vec<f64>, Vec<f64>, Option<Vec<f64>>)> = Vec::new();
+        for (und, os) in groups {
+            let cur = if os.len() > 1 {
+                let refs: Vec<&PendingOrder> = os.iter().map(|&i| &opening[i]).collect();
+                O::combine(&refs, &a.open_positions, snaps, today, Some(market)).map(|d| (d.curves, d.spot))
+            } else {
+                let o = &opening[os[0]];
+                o.curves.clone().zip(o.spot)
+            };
+            let Some((cur, spot)) = cur else { continue };
+            let mu = market.underlyings.get(und);
+            let Some(vol) = crate::forecast::model_vol(Some(market), und).or(mu.and_then(|u| u.realized_vol)).filter(|v| *v > 0.0) else { continue };
+            let Some(exp) = os.iter().filter_map(|&i| opening[i].expiry).min() else { continue };
+            let sd = vol * rp::years(&market.asof, exp).sqrt();
+            if cur.x.is_empty() || !(spot > 0.0 && sd > 0.0) {
+                continue;
+            }
+            let pxs: Vec<f64> = zs.iter().map(|z| spot * (z * sd).exp()).collect();
+            let at = |ys: &[f64]| pxs.iter().map(|p| interp(*p, &cur.x, ys)).collect::<Vec<f64>>();
+            let open = (cur.today.len() == cur.x.len() && os.iter().all(|&i| !opening[i].unpriced())).then(|| at(&cur.today));
+            parts.push((und.clone(), pxs.clone(), at(&cur.expiry), open));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let total = |f: &dyn Fn(&(String, Vec<f64>, Vec<f64>, Option<Vec<f64>>)) -> Option<Vec<f64>>| -> Option<Vec<f64>> {
+            let mut t = vec![0.0; zs.len()];
+            for p in &parts {
+                for (a, b) in t.iter_mut().zip(f(p)?) {
+                    *a += b;
+                }
+            }
+            Some(t)
+        };
+        let exp_tot = total(&|p| Some(p.2.clone())).unwrap();
+        let open_name = if market.is_open { "All orders now (est.)" } else { "All orders at next open (est.)" };
+        let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "All orders at expiration", "x": jraw(&zs), "y": jvec(&exp_tot, 2), "line": {"color": S[0], "width": 2.5},
+            "hovertemplate": "%{y:$,.2f}<extra>all at expiration</extra>"})];
+        if let Some(t) = total(&|p| p.3.clone()) {
+            data.push(json!({"type": "scatter", "mode": "lines", "name": open_name, "x": jraw(&zs), "y": jvec(&t, 2), "line": {"color": S[0], "width": 1.5, "dash": "dot"},
+                "hovertemplate": "%{y:$,.2f}<extra>all at next open</extra>"}));
+        }
+        for (i, (und, pxs, ys, _)) in parts.iter().enumerate() {
+            data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} at expiration", und), "x": jraw(&zs), "y": jvec(ys, 2),
+                "customdata": jvec(pxs, 2), "line": {"color": S[1 + i % 7], "width": 1.2}, "visible": "legendonly",
+                "hovertemplate": format!("{} $%{{customdata:,.2f}}: %{{y:$,.2f}}<extra></extra>", esc(und))}));
+        }
+        let shapes = json!([{"type": "line", "x0": 0, "x1": 0, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
+                            {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
+        let fig = self.fig("f_ord_comb", data, json!({"shapes": shapes, "hovermode": "x unified", "showlegend": true,
+            "legend": {"orientation": "h", "y": -0.22, "yanchor": "top"},
+            "xaxis": {"ticksuffix": "σ", "tickformat": "+.1f", "hoverformat": "+.2f", "dtick": 0.5, "title": {"text": "Move of each underlying by its orders' first expiration, in its own standard deviations"}}, "yaxis": {"tickprefix": "$"}}),
+            380, "", "", "", false);
+        let vols: Vec<String> = parts.iter().map(|(u, p, _, _)| format!("{} 1σ ${}–${}", esc(u), commas(p[zs.len() / 2 - 40], 2), commas(p[zs.len() / 2 + 40], 2))).collect();
+        let lo = exp_tot.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = exp_tot.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let stats = format!("{} underlyings · at expiration from {} to {} within ±3σ · {}", parts.len(), money(lo, true, 2), money(hi, true, 2), vols.join(" · "));
+        Some(format!("<p class=\"sub\">{}</p>{}", stats, fig))
     }
 
     /// Every open stock order (buys and sells, closing ones included) in one table.

@@ -76,7 +76,7 @@ fn rets_on(closes: &Closes, dates: &[NaiveDate]) -> Vec<f64> {
 }
 
 /// A stock's annualized volatility as the header's Model has it (see the module's notes); None without one.
-fn model_vol(m: Option<&Market>, und: &str) -> Option<f64> {
+pub fn model_vol(m: Option<&Market>, und: &str) -> Option<f64> {
     let m = m?;
     if m.kalman {
         if let Some(p) = m.underlyings.get(und).and_then(|u| u.pace.as_ref()) {
