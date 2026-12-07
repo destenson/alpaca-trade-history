@@ -365,9 +365,20 @@ pub fn model_band(market: &Market, sym: &str) -> Option<f64> {
     Some(vega(s, c.strike, years(&market.asof, c.expiry), *iv, c.right) * sd).filter(|v| v.is_finite())
 }
 
-/// Independent error bands added up: the square root of the sum of their squares.
-pub fn add_bands(bands: impl IntoIterator<Item = f64>) -> f64 {
-    bands.into_iter().map(|b| b * b).sum::<f64>().sqrt()
+/// The error band of several contracts together: ``items`` are each contract's symbol and its band times its
+/// signed quantity. The contracts of one expiration (on one underlying) move together, their volatilities coming
+/// from the same smoothed smile, so their bands add up with their signs (a spread's legs largely offset); different
+/// expirations count as independent errors (the square root of the sum of their squares).
+pub fn add_bands<S: AsRef<str>>(items: impl IntoIterator<Item = (S, f64)>) -> f64 {
+    let mut by: Vec<(Option<(String, NaiveDate)>, f64)> = Vec::new();
+    for (sym, b) in items {
+        let k = parse_occ(sym.as_ref()).map(|c| (c.underlying, c.expiry));
+        match by.iter_mut().find(|x| x.0.is_some() && x.0 == k) {
+            Some(x) => x.1 += b,
+            None => by.push((k, b)),
+        }
+    }
+    by.iter().map(|x| x.1 * x.1).sum::<f64>().sqrt()
 }
 
 pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, fallback_iv: Option<f64>) -> Option<LegModel> {

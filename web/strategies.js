@@ -1284,7 +1284,7 @@ export function initStrategies(loadScript, acct) {
   // value, as the header's Pricing says)
   // (far: the other side of every leg, the best price the market shows)
   function nets(legs = st.legs) {
-    let mid = 0, nat = 0, far = 0, model = 0, entry = 0, band2 = 0;
+    let mid = 0, nat = 0, far = 0, model = 0, entry = 0, band = new Map();
     for (const l of legs) {
       if (l.t === 'S') continue;
       const q = legQuote(l);
@@ -1293,12 +1293,14 @@ export function initStrategies(loadScript, acct) {
       entry = entry === null || e === null ? null : entry + l.r * e;
       const mp = modelPx(q);
       model = model === null || mp === null ? null : model + l.r * mp;
-      band2 = band2 === null || q.band == null ? null : band2 + (l.r * q.band) ** 2;
+      const ex = OCC.exec(q.sym || '')?.[2] ?? '';
+      band = band === null || q.band == null ? null : band.set(ex, (band.get(ex) || 0) + l.r * q.band);
       nat = nat === null || n == null ? null : nat + l.r * n;
       far = far === null || f == null ? null : far + l.r * f;
     }
-    // the model value's error band at Model: Kalman filter (the legs' bands, as if independent)
-    return { mid, nat, far, model, entry, band: model === null || band2 === null ? null : Math.sqrt(band2) };
+    // the model value's error band at Model: Kalman filter: the legs' bands with their signs within an expiration
+    // (its contracts move together, a spread's legs largely offsetting), expirations as independent errors
+    return { mid, nat, far, model, entry, band: model === null || band === null ? null : Math.hypot(...band.values()) };
   }
   // the strategy's price as an order is written: per spread (or per contract for one leg), as a positive
   // debit or credit
@@ -1947,12 +1949,13 @@ export function initStrategies(loadScript, acct) {
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
           // priced at the entry price (entryPx); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
           // width as a share of its mid, for the Natural, Spread and Max spread figures
-          let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0, band2 = kModel ? 0 : null;
+          let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0, band = kModel ? 0 : null;
           const legs = s0.legs.map((l, i) => {
             const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
             net += r * entryPx(x, closed);
-            // at Model: Kalman filter, priced at the model: its error band (the legs', as if independent, like Premium)
-            if (band2 !== null && modelPx(x) !== null && x.band != null) band2 += (r * x.band) ** 2; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
+            // at Model: Kalman filter, priced at the model: its error band (the legs' with their signs: one
+            // expiration's contracts move together, like Premium's)
+            if (band !== null && modelPx(x) !== null && x.band != null) band += r * x.band; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
             if (rv) expRv += r * bs(spot, ksets[i], T, rv, l.t, 0);
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
@@ -1989,7 +1992,7 @@ export function initStrategies(loadScript, acct) {
           const pop = popOf(cdf);
           // its uncertainty at Model: Kalman filter: half the change over the pace's error, with the moves' sampling error
           const popSd = rel > 0 ? Math.hypot((popOf(cdfAt(1 + rel)) - popOf(cdfAt(1 - rel))) / 2, Math.sqrt(pop * (1 - pop) / mq.length)) : null;
-          const band = band2 ? Math.sqrt(band2) : null;
+          band = band ? Math.abs(band) : null;
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
             rr: capP / -a.maxL, rrCap: capped, pop, popSd, band, beMove, ev: (exp0 - net) * 100, evIv: (exp0 - net) * 100, evRv: rv ? (expRv - net) * 100 : null,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });

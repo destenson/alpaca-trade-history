@@ -105,7 +105,7 @@ pub struct PendingOrder {
     pub natural: Option<f64>,
     /// the legs at their model prices (``rp::model_value``), per unit like ``natural``
     pub model_px: Option<f64>,
-    /// ``model_px``'s error band at Model: Kalman filter (the legs' ``model_band`` added up), per unit
+    /// ``model_px``'s error band at Model: Kalman filter (the legs' ``model_band`` added up, see ``rp::add_bands``), per unit
     pub model_band: Option<f64>,
     /// the entry price now, as the Pricing setting says (``Market::use_model``): ``model_px`` when pricing at the
     /// model and every leg has one, else ``mid_now``
@@ -315,7 +315,7 @@ fn pop_sd(p: f64, legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<Na
 }
 
 /// The error band of ``today`` (``curve_open``) at each price: the legs' bands (``LegModel::band``, each contract's
-/// whole quantity) added up as independent errors. None when no leg has one (Model: Last trade).
+/// whole quantity) added up by ``rp::add_bands``. None when no leg has one (Model: Last trade).
 pub fn band_open(units: &[&Unit], models: &HashMap<String, LegModel>, xs: &[f64], iv_shift: f64) -> Option<Vec<f64>> {
     let mut q: indexmap::IndexMap<&str, f64> = indexmap::IndexMap::new();
     for u in units {
@@ -326,7 +326,7 @@ pub fn band_open(units: &[&Unit], models: &HashMap<String, LegModel>, xs: &[f64]
     if !q.keys().any(|s| models.get(*s).map(|m| m.sd > 0.0).unwrap_or(false)) {
         return None;
     }
-    Some(xs.iter().map(|&x| round_dp(rp::add_bands(q.iter().map(|(s, n)| 100.0 * n * models[*s].band(x, iv_shift))), 2)).collect())
+    Some(xs.iter().map(|&x| round_dp(rp::add_bands(q.iter().map(|(s, n)| (*s, 100.0 * n * models[*s].band(x, iv_shift)))), 2)).collect())
 }
 
 pub fn order_units(po: &PendingOrder) -> Vec<Unit> {
@@ -500,7 +500,7 @@ pub fn evaluate(
             for l in po.legs.iter_mut() {
                 l.model_band = rp::model_band(m, &l.symbol);
             }
-            po.model_band = po.legs.iter().map(|l| l.model_band.map(|b| l.ratio * b)).collect::<Option<Vec<f64>>>().map(rp::add_bands);
+            po.model_band = po.legs.iter().map(|l| l.model_band.map(|b| (l.symbol.as_str(), l.ratio * b))).collect::<Option<Vec<_>>>().map(rp::add_bands);
         }
         po.entry_is_model = po.model_px.is_some() && market.map(|m| m.use_model()).unwrap_or(false);
         po.entry_now = if po.entry_is_model { po.model_px } else { po.mid_now };
@@ -588,7 +588,7 @@ pub fn evaluate(
             curves.today_band = band_open(&ur, &models, &g.curve_x, 0.0);
             po.est_open = Some(po.legs.iter().filter_map(|l| l.model.as_ref().map(|m| l.ratio * m.value(spot, 0.0))).sum());
             if po.legs.iter().any(|l| l.model.as_ref().map(|m| m.sd > 0.0).unwrap_or(false)) {
-                po.est_band = Some(rp::add_bands(po.legs.iter().filter_map(|l| l.model.as_ref().map(|m| l.ratio * m.band(spot, 0.0)))));
+                po.est_band = Some(rp::add_bands(po.legs.iter().filter_map(|l| l.model.as_ref().map(|m| (l.symbol.as_str(), l.ratio * m.band(spot, 0.0))))));
             }
             let pr: Vec<&Unit> = pos.iter().collect();
             po.model = Some(OrderModel { order: model_payload(&ur, &models), pos: if pos.is_empty() { None } else { Some(model_payload(&pr, &models)) } });
@@ -667,7 +667,7 @@ pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: 
         }
     }
     if os.iter().all(|o| o.model_band.is_some()) {
-        d.model_band = Some(rp::add_bands(q.values().map(|(n, b)| n * b.unwrap_or(0.0))));
+        d.model_band = Some(rp::add_bands(q.iter().map(|(s, (n, b))| (*s, n * b.unwrap_or(0.0)))));
     }
     let mut models = HashMap::new();
     if let Some(m) = market.filter(|m| m.underlyings.contains_key(&os[0].underlying) && !os.iter().any(|o| o.unpriced())) {
@@ -675,7 +675,7 @@ pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: 
         d.curves.today = curve_open(&ur, &models, &g.curve_x, 0.0);
         d.curves.today_band = band_open(&ur, &models, &g.curve_x, 0.0);
         d.est_band = d.curves.today_band.as_ref().map(|_| {
-            rp::add_bands(q.iter().filter_map(|(s, (n, _))| models.get(*s).map(|m| n * m.band(spot, 0.0))))
+            rp::add_bands(q.iter().filter_map(|(s, (n, _))| models.get(*s).map(|m| (*s, n * m.band(spot, 0.0)))))
         });
         d.est_open = Some(os.iter().filter_map(|o| o.est_open.map(|e| e * o.units * o.mult())).sum());
         let pr: Vec<&Unit> = pos.iter().collect();

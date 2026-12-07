@@ -1382,14 +1382,14 @@ impl<'a> Report<'a> {
 
 /// A strategy group's value's error band (see ``Report::position_bands``); None when none of its legs has one.
 fn units_band(bands: &HashMap<String, f64>, units: &[crate::interpret::Unit]) -> Option<f64> {
-    let bs: Vec<f64> = units.iter().filter_map(|u| bands.get(&u.symbol).map(|b| b * u.qty.abs() * 100.0)).collect();
+    let bs: Vec<(&str, f64)> = units.iter().filter_map(|u| bands.get(&u.symbol).map(|b| (u.symbol.as_str(), b * u.qty * 100.0))).collect();
     (!bs.is_empty()).then(|| rp::add_bands(bs))
 }
 
 /// At Model: Kalman filter, with positions valued at the model: the error band of an open strategy's P&L (what it
 /// still holds, `legs` as symbol and signed qty, see ``Report::position_bands``) and of its return on `max_risk`.
 fn strat_pm<'l>(tb: &mut Tbl, bands: &HashMap<String, f64>, legs: impl Iterator<Item = (&'l str, f64)>, max_risk: f64) {
-    let bs: Vec<f64> = legs.filter_map(|(s, q)| bands.get(s).map(|b| b * q.abs() * 100.0)).collect();
+    let bs: Vec<(&str, f64)> = legs.filter_map(|(s, q)| bands.get(s).map(|b| (s, b * q * 100.0))).collect();
     if bs.is_empty() {
         return;
     }

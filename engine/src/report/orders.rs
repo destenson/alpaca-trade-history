@@ -997,7 +997,7 @@ impl<'a> Report<'a> {
         // its contracts' added up
         let bands = self.position_bands();
         let pos_pm = |t: &mut Tbl, xs: &[&crate::analysis::OpenPos], basis: f64, price: bool| {
-            let bs: Vec<f64> = xs.iter().filter_map(|x| bands.get(&x.symbol).map(|b| b * x.qty.abs() * x.multiplier)).collect();
+            let bs: Vec<(&str, f64)> = xs.iter().filter_map(|x| bands.get(&x.symbol).map(|b| (x.symbol.as_str(), b * x.qty * x.multiplier))).collect();
             if bs.is_empty() {
                 return;
             }
@@ -1345,7 +1345,7 @@ impl<'a> Report<'a> {
             ]);
             tb.badge("Legs", self.exp_badge(&closed_legs.iter().map(|x| x.0.as_str()).collect::<Vec<_>>()));
             // at Model: Kalman filter, valued at the model: what it closes, its error band
-            let bs: Vec<f64> = closed_legs.iter().filter_map(|(sym, q)| bands.get(sym).map(|b| b * q.abs() * pos_of(sym).map(|p| p.multiplier).unwrap_or(100.0))).collect();
+            let bs: Vec<(&str, f64)> = closed_legs.iter().filter_map(|(sym, q)| bands.get(sym).map(|b| (sym.as_str(), b * q * pos_of(sym).map(|p| p.multiplier).unwrap_or(100.0)))).collect();
             if !bs.is_empty() {
                 tb.pm("Unrealized", super::pm_usd(Some(rp::add_bands(bs)), 2));
             }

@@ -403,21 +403,20 @@ on(window, 'popstate', (e) => {
     for (const [K, c, q, T, iv] of m.legs) y += q * bs(S, K, Math.max(T - dt, 0), Math.max(iv * (1 + shift), 1e-3), c === 1);
     return y;
   }
- // the error band of the legs' value at S (legs' 6th entry: the volatility's standard error, at Model: Kalman filter):
-  // each contract's vega times it, added up as independent errors (the same contract in two orders moves as one)
+  // the error band of the legs' value at S (legs' 6th entry: the volatility's standard error, at Model: Kalman filter):
+  // each contract's vega times it and its signed quantity, the contracts of one expiration added up with their signs
+  // (they move together, a spread's legs largely offsetting), different expirations as independent errors, as
+  // rp::add_bands does
   function band(m, S, shift, dt = 0) {
-    const by = new Map();
+    const byT = new Map();
     for (const [K, c, q, T, iv, sd] of m.legs) {
       if (!(sd > 0)) continue;
-      const k = `${K}|${c}|${T}`, x = by.get(k);
-      if (x) x.q += q; else by.set(k, { K, c, q, T, iv, sd });
-    }
-    let v2 = 0;
-    for (const { K, c, q, T, iv, sd } of by.values()) {
       const t = Math.max(T - dt, 0), s = Math.max(iv * (1 + shift), 1e-3), h = 1e-3;
       const vega = (bs(S, K, t, s + h, c === 1) - bs(S, K, t, Math.max(s - h, 1e-4), c === 1)) / (s + h - Math.max(s - h, 1e-4));
-      v2 += (q * vega * sd) ** 2;
+      byT.set(T, (byT.get(T) || 0) + q * vega * sd);
     }
+    let v2 = 0;
+    for (const b of byT.values()) v2 += b * b;
     return Math.sqrt(v2);
   }
   const r2 = (v) => Math.round(v * 100) / 100;
