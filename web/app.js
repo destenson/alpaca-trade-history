@@ -1174,6 +1174,8 @@ const spin = () => spinL.classList.toggle('on', refreshing || liveBusy || $('ref
 let lastAutoAt = 0;
 // While the market is closed, automatic updates (live updates and coming back to the page) run at most every 10 minutes.
 const CLOSED_EVERY = 10 * 60e3;
+// While it's open, live updates (here and in the Strategy explorer's live price panel) run every 15 seconds.
+const LIVE_EVERY = 15e3;
 const marketClosed = () => lastBundle?.clock?.is_open === false;
 const rpEdited = () => Boolean(rep && rep.edited());
 // Update once more a minute after the next market open (fresh quotes), whatever the page is doing.
@@ -1196,7 +1198,7 @@ function autoRefresh() {
   refresh(false, true);
 }
 
-// Live updates, like the strategy explorer's: every 5 seconds on every tab (every 10 minutes while the market is closed), fetch fresh
+// Live updates, like the strategy explorer's: every 15 seconds on every tab (every 10 minutes while the market is closed), fetch fresh
 // positions, open orders and quotes (nothing else) and rebuild the report from the saved history when any
 // of them moved. A changed position means a fill or expiration: that takes a full refresh instead.
 // The reader's view (tab, scroll, dropdowns, row checkboxes, sorting, re-pricing edits) is kept by render().
@@ -1267,7 +1269,7 @@ async function liveTick() {
     spin();
   }
 }
-setInterval(liveTick, 5000);
+setInterval(liveTick, LIVE_EVERY);
 
 let lastMeta = null;
 let lastOrders = [];

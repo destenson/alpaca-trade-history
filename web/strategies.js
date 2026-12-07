@@ -878,10 +878,11 @@ export function initStrategies(loadScript, acct) {
     box.replaceChildren(...lines.map((l) => el('div', { text: l })));
     box.hidden = !lines.length;
   }
-  // the loaded symbol's MA and bands again every minute, the setups list every 5 minutes while it's open
+  // the loaded symbol's MA and bands again every minute, the setups list every 5 minutes, while the explorer's tab
+  // is open (nothing is downloaded for it while another tab shows)
   let bbTick = 0;
   setInterval(async () => {
-    if (document.hidden || !st.und || !acct.api()) return;
+    if (document.hidden || box.offsetParent === null || !st.und || !acct.api()) return;
     bbTick++;
     await loadBands([st.und]);
     renderBands(); draw();
@@ -931,11 +932,22 @@ export function initStrategies(loadScript, acct) {
     return hasOpts.get(sym);
   }
   const assets = new Map();   // symbol -> pending promise of Alpaca's asset (null when the lookup failed)
+  // symbols Alpaca doesn't know (its asset lookup answered 404, e.g. a position it can't trade), remembered on this
+  // device so they're never looked up again; other failures are asked again next time
+  const UNKNOWN_KEY = 'alpaca-analyzer.unknownSymbols';
+  const unknown = new Set((() => { try { return JSON.parse(localStorage.getItem(UNKNOWN_KEY) || '[]'); } catch (_) { return []; } })());
   function asset(sym) {
+    if (unknown.has(sym)) return Promise.resolve(null);
     if (!assets.has(sym)) {
       const api = acct.api();
       if (!api) return Promise.resolve(null);
-      assets.set(sym, api.get(`${api.base}/v2/assets/${encodeURIComponent(sym)}`).catch(() => { assets.delete(sym); return null; }));
+      assets.set(sym, api.get(`${api.base}/v2/assets/${encodeURIComponent(sym)}`).catch((e) => {
+        if (e.status === 404) {
+          unknown.add(sym);
+          try { localStorage.setItem(UNKNOWN_KEY, JSON.stringify([...unknown])); } catch (_) { /* storage unavailable */ }
+        } else assets.delete(sym);
+        return null;
+      }));
     }
     return assets.get(sym);
   }
@@ -1594,7 +1606,7 @@ export function initStrategies(loadScript, acct) {
     const now = Date.now(), last = st.hist[st.hist.length - 1];
     if (last && now - last.t < 1000) { Object.assign(last, n); return; }
     st.hist.push({ t: now, mid: n.mid, nat: n.nat, far: n.far, model: n.model, band: n.band });
-    while (st.hist.length > 720) st.hist.shift();   // an hour at one every 5 seconds
+    while (st.hist.length > 240) st.hist.shift();   // an hour at one every 15 seconds
   }
 
   function renderLegs() {
@@ -1905,9 +1917,9 @@ export function initStrategies(loadScript, acct) {
     $('sLiveStat').textContent = liveStats(n);
     if (dragging) return;     // don't redraw under the pointer
     const d = dirOf(n), u = unitOf(), v = (x) => d * x / u;
-    // one sample (always, while the market is closed: nothing new comes in) is drawn as a flat line over 5 seconds
+    // one sample (always, while the market is closed: nothing new comes in) is drawn as a flat line over 15 seconds
     const one = st.hist.length ? st.hist[st.hist.length - 1] : { t: Date.now(), ...n };
-    const h = st.hist.length > 1 ? st.hist : [{ ...one, t: one.t - 5000 }, one];
+    const h = st.hist.length > 1 ? st.hist : [{ ...one, t: one.t - 15e3 }, one];
     const xs = h.map((p) => new Date(p.t));
     const lim = v(limitOf(n));
     // at Model: Kalman filter, the model value over time in a cloud of its uncertainty (see cloud)
@@ -1960,7 +1972,7 @@ export function initStrategies(loadScript, acct) {
     update();
   }
 
-  // live quotes for the chosen legs, every 5 seconds while the explorer is on screen and the market is open
+  // live quotes for the chosen legs, every 15 seconds while the explorer is on screen and the market is open
   let dragging = false, polling = false;
   async function poll() {
     if (polling || dragging || !st.chain || document.hidden || box.offsetParent === null || !acct.api()) return;
@@ -1987,7 +1999,7 @@ export function initStrategies(loadScript, acct) {
       $('sLiveStat').textContent = `Live quotes failed: ${e.message || e}`;
     } finally { polling = false; }
   }
-  setInterval(poll, 5000);
+  setInterval(poll, 15e3);
   // a strike handle was dragged: snap that leg to the nearest listed strike
   function onDrag(ev) {
     let changed = false;
@@ -2519,7 +2531,8 @@ export function initStrategies(loadScript, acct) {
       const notes = root.querySelector('section.tab#notes');
       if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);
       restoreScroll();
-      fillSymbols();
+      // the symbol lists only while the explorer's tab shows (switching to it fills them, see shown)
+      requestAnimationFrame(() => { if (box.offsetParent !== null) fillSymbols(); });
     },
     /** Open order `id` in the explorer to change it (the Orders tab's Explore button). False
      *  when the explorer can't show it (not an opening order, or legs in several expirations). */
