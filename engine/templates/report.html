@@ -403,6 +403,23 @@ on(window, 'popstate', (e) => {
     for (const [K, c, q, T, iv] of m.legs) y += q * bs(S, K, Math.max(T - dt, 0), Math.max(iv * (1 + shift), 1e-3), c === 1);
     return y;
   }
+ // the error band of the legs' value at S (legs' 6th entry: the volatility's standard error, at Model: Kalman filter):
+  // each contract's vega times it, added up as independent errors (the same contract in two orders moves as one)
+  function band(m, S, shift, dt = 0) {
+    const by = new Map();
+    for (const [K, c, q, T, iv, sd] of m.legs) {
+      if (!(sd > 0)) continue;
+      const k = `${K}|${c}|${T}`, x = by.get(k);
+      if (x) x.q += q; else by.set(k, { K, c, q, T, iv, sd });
+    }
+    let v2 = 0;
+    for (const { K, c, q, T, iv, sd } of by.values()) {
+      const t = Math.max(T - dt, 0), s = Math.max(iv * (1 + shift), 1e-3), h = 1e-3;
+      const vega = (bs(S, K, t, s + h, c === 1) - bs(S, K, t, Math.max(s - h, 1e-4), c === 1)) / (s + h - Math.max(s - h, 1e-4));
+      v2 += (q * vega * sd) ** 2;
+    }
+    return Math.sqrt(v2);
+  }
   const r2 = (v) => Math.round(v * 100) / 100;
   const fmt = (v) => '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const px = (v) => fmt(v) + (v > 0 ? ' debit' : v < 0 ? ' credit' : ' even');
@@ -445,7 +462,14 @@ on(window, 'popstate', (e) => {
     for (const v of RP.views) {
       if (v.und !== und) continue;
       const spec = FIGS[v.fid];
-      spec.data[v.t_open].y = v.x.map((x) => r2(pnl(v.order, x, shift)));
+      if (v.t_open != null) spec.data[v.t_open].y = v.x.map((x) => r2(pnl(v.order, x, shift)));
+      // its cloud (Model: Kalman filter): the bands at ±2σ … ±0.25σ around it (see Report::cloud_sd), from the legs'
+      // error bands at each price
+      if (v.t_cloud != null && v.t_open != null) {
+        const ys = spec.data[v.t_open].y, sd = v.x.map((x) => r2(band(v.order, x, shift)));
+        RP.cloud_z.forEach((z, i) => { spec.data[v.t_cloud + i].y = [...ys.map((y, j) => y + z * sd[j]), ...ys.map((y, j) => y - z * sd[j]).reverse()]; });
+        spec.data[v.t_open].customdata = sd;
+      }
       for (const [ti, dt] of v.days || []) spec.data[ti].y = v.x.map((x) => r2(pnl(v.order, x, shift, dt)));
       if (v.t_comb !== null && v.pos) spec.data[v.t_comb].y = v.x.map((x) => r2(pnl(v.order, x, shift) + pnl(v.pos, x, shift)));
       const at = pnl(v.order, S, shift);
@@ -473,10 +497,11 @@ on(window, 'popstate', (e) => {
           el.append(b, ` vs ${px(v.net)} at your limits`);
         }
       }
+      const bd = band(v.order, S, shift), pm = (b) => (b >= 0.005 ? ` ±${fmt(b)}` : '');
       for (const k of v.rows) {
-        setCell(k, cEst, px(estTotal / v.um), estTotal / v.um, false);
+        setCell(k, cEst, px(estTotal / v.um) + pm(bd / v.um), estTotal / v.um, false);
         const edge = estTotal - v.net;
-        setCell(k, cEdge, cellSigned(edge), edge, true);
+        setCell(k, cEdge, cellSigned(edge) + pm(bd), edge, true);
         setCell(k, cSpot, fmt(S), S, false);
       }
       const plot = byId(v.fid);

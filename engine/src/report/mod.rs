@@ -121,16 +121,25 @@ pub struct Tbl<'a> {
     pub tips: std::collections::HashMap<String, String>,
     /// Columns whose values depend on the header's Pricing: their header tip says so (see `Tbl::priced`)
     pub priced: Vec<String>,
+    /// a value's uncertainty, shown after it (``Tbl::pm``)
+    pub pms: std::collections::HashMap<(usize, String), String>,
 }
 
 impl<'a> Tbl<'a> {
     pub fn new(cols: &[&str]) -> Tbl<'a> {
-        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default(), priced: vec![] }
+        Tbl { cols: cols.iter().map(|c| c.to_string()).collect(), rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default(), priced: vec![], pms: Default::default() }
     }
     /// A badge (HTML, e.g. `exp_badge`) after column `col` of the last row pushed; empty = none.
     pub fn badge(&mut self, col: &str, html: String) {
         if !html.is_empty() && !self.rows.is_empty() {
             self.badges.insert((self.rows.len() - 1, col.to_string()), html);
+        }
+    }
+    /// The uncertainty of column `col`'s value in the last row pushed, shown after it as in the Strategy explorer's
+    /// Premium (e.g. `±$0.33`, see ``pm_usd`` and ``pm_pct``); None = none.
+    pub fn pm(&mut self, col: &str, text: Option<String>) {
+        if let (Some(t), false) = (text, self.rows.is_empty()) {
+            self.pms.insert((self.rows.len() - 1, col.to_string()), t);
         }
     }
     /// Sort column `col` of the last row pushed by `v` instead of its value (which stays in `data-v`).
@@ -145,7 +154,7 @@ impl<'a> Tbl<'a> {
         self
     }
     pub fn with_cols(cols: Vec<String>) -> Tbl<'a> {
-        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default(), priced: vec![] }
+        Tbl { cols, rows: vec![], fmt: vec![], groups: vec![], badges: Default::default(), sort_keys: Default::default(), tips: Default::default(), priced: vec![], pms: Default::default() }
     }
     /// Columns whose values depend on the header's Pricing (Mid or Model): their header tip ends saying so.
     pub fn priced(mut self, cols: &[&str]) -> Self {
@@ -180,6 +189,16 @@ impl<'a> Tbl<'a> {
 /// Formatter shorthands for table columns.
 pub fn fm(signed: bool, dp: usize) -> impl Fn(&Cell) -> String {
     move |c: &Cell| money(c.f(), signed, dp)
+}
+/// A dollar amount's uncertainty for ``Tbl::pm``: `±$0.33`; None when there is none.
+pub fn pm_usd(band: Option<f64>, dp: usize) -> Option<String> {
+    band.filter(|b| b.is_finite() && *b > 0.0).map(|b| format!("±${}", util::commas(b, dp)))
+}
+/// A percentage's uncertainty for ``Tbl::pm``, to ``dp`` places: `±4%` (`±<1%` when it rounds to 0); None when
+/// there is none.
+pub fn pm_pct(sd: Option<f64>, dp: usize) -> Option<String> {
+    let tiny = 0.5 * 10f64.powi(-(dp as i32)) / 100.0;
+    sd.filter(|b| b.is_finite() && *b > 0.0).map(|b| if b < tiny { format!("±<{}%", if dp == 0 { "1".to_string() } else { format!("{:.*}", dp, 10f64.powi(-(dp as i32))) }) } else { format!("±{:.*}%", dp, b * 100.0) })
 }
 pub fn fp(signed: bool, dp: usize) -> impl Fn(&Cell) -> String {
     move |c: &Cell| util::pct(c.f(), signed, dp)
@@ -489,6 +508,10 @@ pub fn table(t: &Tbl, tid: &str, pnl_cols: &[&str]) -> String {
                 legs_html(&txt)
             } else {
                 cur(&esc(&txt))
+            };
+            let html = match t.pms.get(&(ri, c.clone())) {
+                Some(p) if !txt.is_empty() && txt != "–" => format!("{} {}", html, cur(&esc(p))),
+                _ => html,
             };
             let html = match v {
                 Cell::Tip(_, note) => format!("<span data-tip=\"{}\" tabindex=\"0\">{}</span>", esc(note), html),
@@ -923,6 +946,22 @@ impl<'a> Report<'a> {
 
     /// What each open option position is valued at under the Pricing setting, when that is the model: its model
     /// value (``rp::model_value``) kept within its bid/ask, like the entry prices. Empty when pricing at the mid.
+    /// The error band (per share) of each open option position's value when positions are valued at the model
+    /// and the Model is the Kalman filter (``rp::model_band``); empty otherwise.
+    pub fn position_bands(&mut self) -> std::collections::HashMap<String, f64> {
+        let mut out = std::collections::HashMap::new();
+        if self.a.bundle.value_at.is_empty() {
+            return out;
+        }
+        let Some(m) = self.market().filter(|m| m.kalman).cloned() else { return out };
+        for p in self.a.open_positions.iter().filter(|p| p.is_option) {
+            if let Some(b) = rp::model_band(&m, &p.symbol) {
+                out.insert(p.symbol.clone(), b);
+            }
+        }
+        out
+    }
+
     pub fn position_values(&mut self) -> std::collections::HashMap<String, f64> {
         let mut out = std::collections::HashMap::new();
         let Some(m) = self.market().filter(|m| m.use_model()).cloned() else { return out };
@@ -960,7 +999,7 @@ impl<'a> Report<'a> {
         self.build();
         if !self.rp_views.is_empty() {
             let m = self.market.as_ref().unwrap();
-            let payload = json!({"r": rp::R, "when": when(m), "is_open": m.is_open, "views": self.rp_views,
+            let payload = json!({"r": rp::R, "cloud_z": CLOUD_Z, "when": when(m), "is_open": m.is_open, "views": self.rp_views,
                                  "est_col": if m.is_open { "Est. now" } else { "Est. at open" }});
             let js = serde_json::to_string(&payload).unwrap().replace("</", "<\\/");
             if let Some(last) = self.sections.last_mut() {

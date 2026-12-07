@@ -27,6 +27,8 @@ pub struct OrderLeg {
     pub iv: Option<f64>,
     pub greeks: Greeks,
     pub model: Option<LegModel>,
+    /// the error band of its model price (``rp::model_band``), per share; None at Last trade
+    pub model_band: Option<f64>,
 }
 
 impl OrderLeg {
@@ -50,6 +52,8 @@ pub struct OrderCurves {
     pub position: Option<Vec<f64>>,
     pub combined: Option<Vec<f64>>,
     pub combined_today: Option<Vec<f64>>,
+    /// ``today``'s error band at each price (Model: Kalman filter; see ``band_open``)
+    pub today_band: Option<Vec<f64>>,
     pub pos_max_loss: f64,
     pub pos_max_gain: f64,
     pub comb_max_loss: f64,
@@ -60,14 +64,15 @@ pub struct OrderCurves {
 
 #[derive(Clone, Debug)]
 pub struct ModelPayload {
-    pub legs: Vec<[f64; 5]>,
+    /// strike, call (1) or put (0), quantity ×100, years, volatility, the volatility's standard error
+    pub legs: Vec<[f64; 6]>,
     pub shares: f64,
     pub cost: f64,
 }
 
 impl ModelPayload {
     pub fn to_json(&self) -> Value {
-        json!({"legs": self.legs.iter().map(|l| json!([l[0], l[1] as i64, l[2], l[3], l[4]])).collect::<Vec<_>>(),
+        json!({"legs": self.legs.iter().map(|l| json!([l[0], l[1] as i64, l[2], l[3], l[4], l[5]])).collect::<Vec<_>>(),
                "shares": self.shares, "cost": self.cost})
     }
 }
@@ -100,6 +105,8 @@ pub struct PendingOrder {
     pub natural: Option<f64>,
     /// the legs at their model prices (``rp::model_value``), per unit like ``natural``
     pub model_px: Option<f64>,
+    /// ``model_px``'s error band at Model: Kalman filter (the legs' ``model_band`` added up), per unit
+    pub model_band: Option<f64>,
     /// the entry price now, as the Pricing setting says (``Market::use_model``): ``model_px`` when pricing at the
     /// model and every leg has one, else ``mid_now``
     pub entry_now: Option<f64>,
@@ -112,6 +119,10 @@ pub struct PendingOrder {
     pub expiry: Option<NaiveDate>,
     pub curves: Option<OrderCurves>,
     pub est_open: Option<f64>,
+    /// ``est_open``'s error band at Model: Kalman filter, per unit
+    pub est_band: Option<f64>,
+    /// ``pop``'s uncertainty (a standard deviation) at Model: Kalman filter
+    pub pop_sd: Option<f64>,
     pub model: Option<OrderModel>,
     pub fill: Option<crate::fillodds::FillOdds>,
     /// none of the option legs has a quote, a trade or an implied volatility yet (e.g. newly listed
@@ -198,6 +209,7 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
             mid_now: None,
             natural: None,
             model_px: None,
+            model_band: None,
             entry_now: None,
             entry_is_model: false,
             max_gain: f64::NAN,
@@ -208,12 +220,14 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
             expiry: None,
             curves: None,
             est_open: None,
+            est_band: None,
+            pop_sd: None,
             model: None,
             fill: None,
             no_market: false,
             rv_priced: false,
         };
-        let leg = |sym: String, ratio: f64, it: String| OrderLeg { symbol: sym, ratio, intent: it, bid: None, ask: None, iv: None, greeks: Greeks::default(), model: None };
+        let leg = |sym: String, ratio: f64, it: String| OrderLeg { symbol: sym, ratio, intent: it, bid: None, ask: None, iv: None, greeks: Greeks::default(), model: None, model_band: None };
         if jv::s(o, "order_class") == "mleg" {
             let legs: Vec<OrderLeg> = jv::arr(o.get("legs"))
                 .iter()
@@ -258,17 +272,23 @@ const POP_DRAWS: usize = 4000;
 /// The chance of profit at ``expiry``: lognormal at ``iv``, no drift; or with ``pace`` (Model: Kalman filter), the
 /// share of the stock's fat-tailed moves to then (``kalman::Pace::moves``) that end in profit.
 fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>) -> Option<f64> {
+    pop_at(legs, spot, today, expiry, iv, pace, 1.0)
+}
+
+/// ``pop`` with the volatility (the lognormal's, or the fat-tailed moves') scaled by ``k``.
+#[allow(clippy::too_many_arguments)]
+fn pop_at(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, k: f64) -> Option<f64> {
     let expiry = expiry?;
     if spot == 0.0 {
         return None;
     }
     if let Some(p) = pace {
         let days = crate::fillodds::sessions_until(&crate::util::from_ny(today, 12, 0, 0), expiry).saturating_sub(1) as f64 + 0.5;
-        let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * m.exp()).collect();
+        let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * (k * m).exp()).collect();
         let y = payoff_curves(legs, spot, today, 0.0, 0.0, &xs).expiry;
         return Some(y.iter().filter(|v| **v > 0.0).count() as f64 / xs.len() as f64);
     }
-    let iv = iv.filter(|v| *v != 0.0 && !v.is_nan())?;
+    let iv = iv.filter(|v| *v != 0.0 && !v.is_nan())? * k;
     let t = ((expiry - today).num_days().max(0)) as f64 / 365.0 + 0.5 / 365.0;
     let s = iv * t.sqrt();
     let xs: Vec<f64> = linspace(-6.0 * s, 6.0 * s, 2401).iter().map(|z| spot * z.exp()).collect();
@@ -281,6 +301,32 @@ fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, i
         }
     }
     Some(p)
+}
+
+/// ``pop``'s uncertainty at Model: Kalman filter (a standard deviation): half the change in it when the volatility
+/// is one standard error (``rel``, relative) higher and lower, together with the sampling error of the moves.
+#[allow(clippy::too_many_arguments)]
+fn pop_sd(p: f64, legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, rel: f64) -> Option<f64> {
+    let rel = rel.clamp(0.0, 0.9);
+    let hi = pop_at(legs, spot, today, expiry, iv, pace, 1.0 + rel)?;
+    let lo = pop_at(legs, spot, today, expiry, iv, pace, 1.0 - rel)?;
+    let draws = if pace.is_some() { p * (1.0 - p) / POP_DRAWS as f64 } else { 0.0 };
+    Some(((hi - lo) / 2.0).hypot(draws.sqrt()))
+}
+
+/// The error band of ``today`` (``curve_open``) at each price: the legs' bands (``LegModel::band``, each contract's
+/// whole quantity) added up as independent errors. None when no leg has one (Model: Last trade).
+pub fn band_open(units: &[&Unit], models: &HashMap<String, LegModel>, xs: &[f64], iv_shift: f64) -> Option<Vec<f64>> {
+    let mut q: indexmap::IndexMap<&str, f64> = indexmap::IndexMap::new();
+    for u in units {
+        if u.symbol != STOCK {
+            *q.entry(u.symbol.as_str()).or_insert(0.0) += u.qty;
+        }
+    }
+    if !q.keys().any(|s| models.get(*s).map(|m| m.sd > 0.0).unwrap_or(false)) {
+        return None;
+    }
+    Some(xs.iter().map(|&x| round_dp(rp::add_bands(q.iter().map(|(s, n)| 100.0 * n * models[*s].band(x, iv_shift))), 2)).collect())
 }
 
 pub fn order_units(po: &PendingOrder) -> Vec<Unit> {
@@ -389,7 +435,7 @@ pub fn model_payload(units: &[&Unit], models: &HashMap<String, LegModel>) -> Mod
             shares += u.qty;
         } else {
             let m = &models[&u.symbol];
-            legs.push([m.strike, if m.right == 'C' { 1.0 } else { 0.0 }, round_dp(100.0 * u.qty, 6), round_dp(m.t, 8), round_dp(m.iv, 6)]);
+            legs.push([m.strike, if m.right == 'C' { 1.0 } else { 0.0 }, round_dp(100.0 * u.qty, 6), round_dp(m.t, 8), round_dp(m.iv, 6), round_dp(m.sd, 6)]);
         }
     }
     ModelPayload { legs, shares, cost: round_dp(units.iter().map(|u| u.cost).sum(), 4) }
@@ -450,6 +496,12 @@ pub fn evaluate(
             _ => v,
         };
         po.model_px = market.filter(|_| po.is_option).and_then(|m| po.legs.iter().map(|l| if l.is_option() { rp::model_value(m, &l.symbol).map(|v| l.ratio * within(l, v)) } else { None }).sum());
+        if let Some(m) = market.filter(|_| po.model_px.is_some()) {
+            for l in po.legs.iter_mut() {
+                l.model_band = rp::model_band(m, &l.symbol);
+            }
+            po.model_band = po.legs.iter().map(|l| l.model_band.map(|b| l.ratio * b)).collect::<Option<Vec<f64>>>().map(rp::add_bands);
+        }
         po.entry_is_model = po.model_px.is_some() && market.map(|m| m.use_model()).unwrap_or(false);
         po.entry_now = if po.entry_is_model { po.model_px } else { po.mid_now };
         if po.net.is_none() && po.entry_now.is_some() {
@@ -514,6 +566,17 @@ pub fn evaluate(
         let iv = if ivs.is_empty() { mu.and_then(|u| u.realized_vol) } else { Some(util::mean(&ivs)) };
         let pace = market.filter(|m| m.kalman).and(mu).and_then(|u| u.pace.clone());
         po.pop = pop(&legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref());
+        // at Model: Kalman filter, how uncertain it is: from the stock's filtered pace's error, or (without its bars)
+        // the legs' filtered volatilities' errors
+        if let (Some(p), Some(m)) = (po.pop, market.filter(|m| m.kalman)) {
+            let leg_rel = || {
+                let r: Vec<f64> = po.legs.iter().filter_map(|l| m.kf.get(&l.symbol).filter(|(v, _)| *v > 0.0).map(|(v, sd)| sd / v)).collect();
+                (!r.is_empty()).then(|| util::mean(&r))
+            };
+            if let Some(rel) = pace.as_ref().map(|p| p.rel).or_else(leg_rel) {
+                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref(), rel);
+            }
+        }
         let mut curves = OrderCurves { x: g.curve_x.clone(), expiry: g.curve_expiry.clone(), today: g.curve_today.clone(), ..Default::default() };
         let mut models = HashMap::new();
         if let Some(m) = market.filter(|m| m.underlyings.contains_key(&po.underlying) && !po.unpriced()) {
@@ -522,7 +585,11 @@ pub fn evaluate(
                 l.model = models.get(&l.symbol).cloned();
             }
             curves.today = curve_open(&ur, &models, &g.curve_x, 0.0);
+            curves.today_band = band_open(&ur, &models, &g.curve_x, 0.0);
             po.est_open = Some(po.legs.iter().filter_map(|l| l.model.as_ref().map(|m| l.ratio * m.value(spot, 0.0))).sum());
+            if po.legs.iter().any(|l| l.model.as_ref().map(|m| m.sd > 0.0).unwrap_or(false)) {
+                po.est_band = Some(rp::add_bands(po.legs.iter().filter_map(|l| l.model.as_ref().map(|m| l.ratio * m.band(spot, 0.0)))));
+            }
             let pr: Vec<&Unit> = pos.iter().collect();
             po.model = Some(OrderModel { order: model_payload(&ur, &models), pos: if pos.is_empty() { None } else { Some(model_payload(&pr, &models)) } });
         }
@@ -557,6 +624,10 @@ pub struct Combined {
     pub spot: f64,
     pub n: usize,
     pub est_open: Option<f64>,
+    /// ``est_open``'s error band (whole orders, $) at Model: Kalman filter
+    pub est_band: Option<f64>,
+    /// the error band (whole orders, $) of the legs at their model prices, at Model: Kalman filter
+    pub model_band: Option<f64>,
     pub model: Option<OrderModel>,
 }
 
@@ -583,12 +654,29 @@ pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: 
         spot,
         n: os.len(),
         est_open: None,
+        est_band: None,
+        model_band: None,
         model: None,
     };
+    // each contract's whole quantity across the orders (the same contract in two orders moves as one)
+    let mut q: indexmap::IndexMap<&str, (f64, Option<f64>)> = indexmap::IndexMap::new();
+    for o in &os {
+        for l in &o.legs {
+            let e = q.entry(l.symbol.as_str()).or_insert((0.0, l.model_band));
+            e.0 += l.ratio * o.units * o.mult();
+        }
+    }
+    if os.iter().all(|o| o.model_band.is_some()) {
+        d.model_band = Some(rp::add_bands(q.values().map(|(n, b)| n * b.unwrap_or(0.0))));
+    }
     let mut models = HashMap::new();
     if let Some(m) = market.filter(|m| m.underlyings.contains_key(&os[0].underlying) && !os.iter().any(|o| o.unpriced())) {
         models = models_for(&allu, snapshots, Some(m), &os[0].underlying, &rp::underlying_ivs(snapshots));
         d.curves.today = curve_open(&ur, &models, &g.curve_x, 0.0);
+        d.curves.today_band = band_open(&ur, &models, &g.curve_x, 0.0);
+        d.est_band = d.curves.today_band.as_ref().map(|_| {
+            rp::add_bands(q.iter().filter_map(|(s, (n, _))| models.get(*s).map(|m| n * m.band(spot, 0.0))))
+        });
         d.est_open = Some(os.iter().filter_map(|o| o.est_open.map(|e| e * o.units * o.mult())).sum());
         let pr: Vec<&Unit> = pos.iter().collect();
         d.model = Some(OrderModel { order: model_payload(&ur, &models), pos: if pos.is_empty() { None } else { Some(model_payload(&pr, &models)) } });

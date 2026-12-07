@@ -31,6 +31,16 @@ pub struct FillOdds {
     pub profit_if_filled: Option<f64>,
     /// expected P&L at the first expiration given that it filled at the limit, whole order in $
     pub ev_if_filled: Option<f64>,
+    /// at Model: Kalman filter, how uncertain the chances are (see ``fill_odds_sd``)
+    pub sd: Option<FillSd>,
+}
+
+/// Standard deviations of ``FillOdds``' chances: ``h``, ``expiry`` and ``p_fill``.
+#[derive(Clone, Debug)]
+pub struct FillSd {
+    pub h: [Option<f64>; 5],
+    pub expiry: Option<f64>,
+    pub p_fill: f64,
 }
 
 fn ncdf(x: f64) -> f64 {
@@ -271,5 +281,39 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
         fill_and_profit: n_win as f64 / np as f64,
         profit_if_filled: if n_fill > 0 { Some(n_win as f64 / n_fill as f64) } else { None },
         ev_if_filled: if n_fill > 0 { Some(pnl / n_fill as f64 * po.units * po.mult()) } else { None },
+        sd: None,
     })
+}
+
+/// ``fill_odds``, and at Model: Kalman filter how uncertain its chances are: half the change in each when the
+/// volatility is one standard error higher and lower (the stock's filtered pace's, or without its bars the legs'
+/// filtered volatilities'), together with the simulation's sampling error. The same seed runs every time, so the
+/// change comes from the volatility alone.
+pub fn fill_odds_sd(po: &PendingOrder, market: &Market) -> Option<FillOdds> {
+    let mut f = fill_odds(po, market, 0.0)?;
+    if !market.kalman {
+        return Some(f);
+    }
+    let pace = market.underlyings.get(&po.underlying).and_then(|u| u.pace.as_ref()).map(|p| p.rel);
+    let leg_rel = || {
+        let r: Vec<f64> = po.legs.iter().filter_map(|l| market.kf.get(&l.symbol).filter(|(v, _)| *v > 0.0).map(|(v, sd)| sd / v)).collect();
+        (!r.is_empty()).then(|| util::mean(&r))
+    };
+    let Some(rel) = pace.or_else(leg_rel).map(|r| r.clamp(0.0, 0.9)) else { return Some(f) };
+    let (Some(hi), Some(lo)) = (fill_odds(po, market, rel), fill_odds(po, market, -rel)) else { return Some(f) };
+    let np = (2 * (PATHS / 2)) as f64;
+    let sd = |p: f64, a: f64, b: f64| ((a - b) / 2.0).hypot((p * (1.0 - p) / np).sqrt());
+    let mut h = [None; 5];
+    for i in 0..5 {
+        h[i] = match (f.h[i], hi.h[i], lo.h[i]) {
+            (Some(p), Some(a), Some(b)) => Some(sd(p, a, b)),
+            _ => None,
+        };
+    }
+    let expiry = match (f.expiry, hi.expiry, lo.expiry) {
+        (Some(p), Some(a), Some(b)) => Some(sd(p, a, b)),
+        _ => None,
+    };
+    f.sd = Some(FillSd { h, expiry, p_fill: sd(f.p_fill, hi.p_fill, lo.p_fill) });
+    Some(f)
 }

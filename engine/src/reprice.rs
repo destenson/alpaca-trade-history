@@ -332,12 +332,42 @@ pub struct LegModel {
     pub iv: f64,
     pub iv_source: &'static str,
     pub t: f64,
+    /// the volatility's standard error when it comes from the Kalman filters (Model: Kalman filter), else 0
+    pub sd: f64,
 }
 
 impl LegModel {
     pub fn value(&self, s: f64, iv_shift: f64) -> f64 {
         bs(s, self.strike, self.t, (self.iv * (1.0 + iv_shift)).max(1e-3), self.right)
     }
+    /// The value's error band at stock price ``s``: vega times the volatility's standard error (0 without one).
+    pub fn band(&self, s: f64, iv_shift: f64) -> f64 {
+        if self.sd > 0.0 { vega(s, self.strike, self.t, (self.iv * (1.0 + iv_shift)).max(1e-3), self.right) * self.sd } else { 0.0 }
+    }
+}
+
+/// Black-Scholes vega (per 1.00 of volatility), by central difference.
+pub fn vega(s: f64, k: f64, t: f64, iv: f64, right: char) -> f64 {
+    let h = 1e-3;
+    (bs(s, k, t, iv + h, right) - bs(s, k, t, (iv - h).max(1e-4), right)) / (iv + h - (iv - h).max(1e-4))
+}
+
+/// The error band of a contract's model value (``model_value``) at Model: Kalman filter: vega times its filtered
+/// volatility's standard error. None at Last trade, or without a filter for it.
+pub fn model_band(market: &Market, sym: &str) -> Option<f64> {
+    let c = parse_occ(sym)?;
+    let s = market.underlyings.get(&c.underlying)?.spot.filter(|s| *s > 0.0)?;
+    let (iv, src) = market.trade_iv.get(sym)?;
+    if *src != "Kalman filter" {
+        return None;
+    }
+    let (_, sd) = market.kf.get(sym)?;
+    Some(vega(s, c.strike, years(&market.asof, c.expiry), *iv, c.right) * sd).filter(|v| v.is_finite())
+}
+
+/// Independent error bands added up: the square root of the sum of their squares.
+pub fn add_bands(bands: impl IntoIterator<Item = f64>) -> f64 {
+    bands.into_iter().map(|b| b * b).sum::<f64>().sqrt()
 }
 
 pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, fallback_iv: Option<f64>) -> Option<LegModel> {
@@ -384,7 +414,8 @@ pub fn calibrate(symbol: &str, snap: &Value, und: &Underlying, market: &Market, 
         src = "default";
         0.5
     });
-    Some(LegModel { symbol: symbol.to_string(), strike: c.strike, right: c.right, expiry: c.expiry, iv, iv_source: src, t: years(&market.valuation, c.expiry) })
+    let sd = if src == "Kalman filter" { market.kf.get(symbol).map(|x| x.1).filter(|v| v.is_finite()).unwrap_or(0.0) } else { 0.0 };
+    Some(LegModel { symbol: symbol.to_string(), strike: c.strike, right: c.right, expiry: c.expiry, iv, iv_source: src, t: years(&market.valuation, c.expiry), sd })
 }
 
 /// Each contract's last trade in the latest session with the stock's price in that trade's minute: (symbol, contract,

@@ -1886,7 +1886,7 @@ export function initStrategies(loadScript, acct) {
   // value, from its last trade in the latest session at the stock's price now, or the mid, as the header's
   // Pricing says); at the model, the smile is the one those trades imply
   function scanExp(exp, quotes, spot, closed, rv) {
-    const model = useModel(closed);
+    const atModel = useModel(closed);
     const chain = st.chain[exp];
     // time to the expiration's close, to the minute (whole days are off by up to half a day: a lot for a short expiration)
     const T = Math.max((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5, 0.5) / 365;
@@ -1896,7 +1896,7 @@ export function initStrategies(loadScript, acct) {
     const all = [...chain.C.keys()].sort((a, b) => a - b);
     if (!all.length) return [];
     const atm = nearest(all, spot);
-    const ivOf = (x) => (model ? x?.miv || x?.iv : x?.iv);
+    const ivOf = (x) => (atModel ? x?.miv || x?.iv : x?.iv);
     const iv = ivOf(q('C', atm)) || ivOf(q('P', atm));
     if (!iv) return [];
     const sig = iv * Math.sqrt(T);
@@ -1916,6 +1916,11 @@ export function initStrategies(loadScript, acct) {
     // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
     const mq = model.mode === 'kalman' ? kf.pace[st.und]?.moves?.[exp] : null;
     const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x);
+    // and how uncertain the chance of profit is there: the moves one standard error of the filtered pace (rel)
+    // larger and smaller (moves k times as large: the price at x is as likely as at spot·(x/spot)^(1/k) was)
+    const rel = mq?.length > 1 ? Math.min(Math.max(kf.pace[st.und]?.rel ?? 0, 0), 0.9) : 0;
+    const cdfAt = (k) => (x) => (x > 0 && Number.isFinite(x) ? moveCdf(mq, spot, spot * Math.exp(Math.log(x / spot) / k)) : cdf(x));
+    const kModel = model.mode === 'kalman' && atModel;
     const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
     const out = [];
     for (const s0 of STRATEGIES) {
@@ -1927,10 +1932,12 @@ export function initStrategies(loadScript, acct) {
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
           // priced at the entry price (entryPx); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
           // width as a share of its mid, for the Natural, Spread and Max spread figures
-          let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0;
+          let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0, band2 = kModel ? 0 : null;
           const legs = s0.legs.map((l, i) => {
             const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
-            net += r * entryPx(x, closed); nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
+            net += r * entryPx(x, closed);
+            // at Model: Kalman filter, priced at the model: its error band (the legs', as if independent, like Premium)
+            if (band2 !== null && modelPx(x) !== null && x.band != null) band2 += (r * x.band) ** 2; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
             if (rv) expRv += r * bs(spot, ksets[i], T, rv, l.t, 0);
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
@@ -1956,15 +1963,20 @@ export function initStrategies(loadScript, acct) {
           // chance of profit: the stretches between breakevens where the P/L is positive
           // (probabilities from the smile, kept in order so no stretch counts below zero)
           const edges = [0, ...a.be, Infinity];
-          const F = edges.map(cdf);
-          for (let i = 1; i < F.length; i++) F[i] = Math.max(F[i], F[i - 1]);
-          let pop = 0;
-          for (let i = 0; i < edges.length - 1; i++) {
-            const m = edges[i + 1] === Infinity ? edges[i] * 1.5 + 1 : (edges[i] + edges[i + 1]) / 2;
-            if (pnlAt(legs, m, -net * 100) > 0) pop += F[i + 1] - F[i];
-          }
+          const win = edges.slice(0, -1).map((e, i) => pnlAt(legs, edges[i + 1] === Infinity ? e * 1.5 + 1 : (e + edges[i + 1]) / 2, -net * 100) > 0);
+          const popOf = (cf) => {
+            const F = edges.map(cf);
+            for (let i = 1; i < F.length; i++) F[i] = Math.max(F[i], F[i - 1]);
+            let p = 0;
+            for (let i = 0; i < edges.length - 1; i++) if (win[i]) p += F[i + 1] - F[i];
+            return p;
+          };
+          const pop = popOf(cdf);
+          // its uncertainty at Model: Kalman filter: half the change over the pace's error, with the moves' sampling error
+          const popSd = rel > 0 ? Math.hypot((popOf(cdfAt(1 + rel)) - popOf(cdfAt(1 - rel))) / 2, Math.sqrt(pop * (1 - pop) / mq.length)) : null;
+          const band = band2 ? Math.sqrt(band2) : null;
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
-            rr: capP / -a.maxL, rrCap: capped, pop, beMove, ev: (exp0 - net) * 100, evIv: (exp0 - net) * 100, evRv: rv ? (expRv - net) * 100 : null,
+            rr: capP / -a.maxL, rrCap: capped, pop, popSd, band, beMove, ev: (exp0 - net) * 100, evIv: (exp0 - net) * 100, evRv: rv ? (expRv - net) * 100 : null,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
       }
@@ -2155,15 +2167,15 @@ export function initStrategies(loadScript, acct) {
       const tr = el('tr', { tabindex: '0', title: 'Load into the builder', 'data-rank': String(r.rank) },
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', { text: r.name }), el('td', { text: r.outlook }), el('td', { text: expLabel(r.exp) }), el('td', { class: 'num', text: r.dte === null ? '–' : String(r.dte) }), el('td', { text: r.strikes }),
-        el('td', { class: 'num', text: dcTxt(r.net) }),
+        el('td', { class: 'num', text: dcTxt(r.net) + (r.band ? ` ±${usd(r.band)}` : '') }),
         el('td', { class: 'num', text: dcTxt(r.nat) }),
         el('td', { class: 'num', text: usd(r.spr, 0) }),
         el('td', { class: 'num', text: (r.sprPct * 100).toFixed(0) + '%' }),
         el('td', { class: 'num gain', text: r.maxP === null ? 'Unlimited' : usd(r.maxP, 0) }),
         el('td', { class: 'num loss', text: usd(r.maxL, 0) }),
         el('td', r.rrCap ? { class: 'num', title: 'Reward capped at a 10% move per trading session, up or down, compounded to expiration', text: r.rr.toFixed(2) + '*' } : { class: 'num', text: r.rr.toFixed(2) }),
-        el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' }),
-        el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) }),
+        el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' + (r.popSd ? ` ±${r.popSd < 0.005 ? '<1' : (r.popSd * 100).toFixed(0)}%` : '') }),
+        el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) + (r.band ? ` ±${usd(r.band * 100, 0)}` : '') }),
         el('td', {}, ...(r.open ? [el('span', { class: 'sflag', text: 'Open', title: 'You have an open order for this candidate' })] : []), ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
           ...(tag ? [tag] : [])));
       const go = () => loadCandidate(r);

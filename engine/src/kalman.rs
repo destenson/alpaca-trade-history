@@ -89,10 +89,7 @@ fn from_ms(m: i64) -> Ts {
 }
 
 /// Volatility per volatility point: dPrice/dIV, numerically.
-fn vega(s: f64, k: f64, t: f64, iv: f64, right: char) -> f64 {
-    let h = 1e-3;
-    (bs(s, k, t, iv + h, right) - bs(s, k, t, (iv - h).max(1e-4), right)) / (iv + h - (iv - h).max(1e-4))
-}
+use crate::reprice::vega;
 
 /// The error variance, in volatility, of a price known to within ``half`` either side (a uniform spread).
 fn spread_var(half: f64, vega: f64) -> f64 {
@@ -1020,7 +1017,7 @@ pub fn chain(req: &Value) -> Value {
         let moves: serde_json::Map<String, Value> = jv::obj(req.get("days"))
             .map(|o| o.iter().filter_map(|(k, d)| Some((k.clone(), json!(quantiles(&p.moves(d.as_f64()?, MOVE_DRAWS, 1), MOVE_QS))))).collect())
             .unwrap_or_default();
-        json!({"vol": p.vol, "volatile": p.volatile, "moves": moves})
+        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "moves": moves})
     });
     json!({"est": est, "kf": saved(&now), "pace": pace})
 }

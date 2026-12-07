@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 
 use super::{jf, jr, jraw, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, NEUTRAL, S};
 use crate::analysis::Recon;
-use crate::fillodds::fill_odds;
 use crate::orders::{self as O, PendingOrder};
 use crate::reprice as rp;
 use crate::util::{self, commas, esc, interp, linspace, money, pct, pyfmt_pct};
@@ -57,6 +56,14 @@ fn exp_profit(o: &PendingOrder) -> f64 {
     match (o.fill.as_ref(), o.pop) {
         (Some(f), Some(p)) if o.max_gain.is_finite() => f.p_fill * p * o.max_gain,
         _ => f64::NAN,
+    }
+}
+
+/// ``exp_profit``'s uncertainty at Model: Kalman filter, from its chances' (first order).
+fn exp_profit_sd(o: &PendingOrder) -> Option<f64> {
+    match (o.fill.as_ref(), o.pop, o.pop_sd) {
+        (Some(f), Some(p), Some(sp)) if o.max_gain.is_finite() => Some(o.max_gain * (p * f.sd.as_ref()?.p_fill).hypot(f.p_fill * sp)),
+        _ => None,
     }
 }
 
@@ -215,7 +222,7 @@ impl<'a> Report<'a> {
                 .cmp(&(y.expiry.unwrap_or(NaiveDate::MAX), y.underlying.clone(), y.submitted.map(|s| s.timestamp_micros()).unwrap_or(0)))
         });
         for o in opening.iter_mut() {
-            o.fill = if o.model.is_some() { fill_odds(o, &market, 0.0) } else { None };
+            o.fill = if o.model.is_some() { crate::fillodds::fill_odds_sd(o, &market) } else { None };
         }
         let priced: Vec<usize> = (0..opening.len()).filter(|&i| opening[i].curves.is_some()).collect();
         let w = when(&market);
@@ -381,6 +388,15 @@ impl<'a> Report<'a> {
                 placed,
             ]);
             entry.push(r);
+            // at Model: Kalman filter, each model figure's error band
+            let whole = o.units * o.mult();
+            if o.entry_is_model && !em.is_nan() {
+                entry.pm(&edge_col, super::pm_usd(o.model_band.map(|b| b * whole), 2));
+            }
+            entry.pm(est_col, super::pm_usd(o.est_band, 2));
+            if !edge_est(o).is_nan() {
+                entry.pm("Edge vs est.", super::pm_usd(o.est_band.map(|b| b * whole), 2));
+            }
             let ob = self.order_badge(o);
             entry.badge("Legs", ob.clone());
             let mut r = head(exp_cell(o));
@@ -395,6 +411,9 @@ impl<'a> Report<'a> {
                 Cell::F(exp_profit(o)),
             ]);
             payoff.push(r);
+            payoff.pm("Prob. profit", super::pm_pct(o.pop_sd, 0));
+            payoff.pm("Fill", super::pm_pct(o.fill.as_ref().and_then(|f| f.sd.as_ref()).map(|s| s.p_fill), 0));
+            payoff.pm("Exp. profit", super::pm_usd(exp_profit_sd(o), 2));
             payoff.badge("Legs", ob);
         }
         let legs_note = "<b>Legs</b>: blue = buy, red = sell, a quantity only when it isn't 1, each expiry written once.";
@@ -485,6 +504,14 @@ impl<'a> Report<'a> {
             row.push(Cell::F(exp_profit(o)));
             row.push(Cell::s(if f.gtc { super::isod(f.last_day) } else { "end of session".into() }));
             ft.push(row);
+            ft.pm(est_col, super::pm_usd(o.est_band, 2));
+            if let Some(sd) = &f.sd {
+                for (h, v) in hz.iter().zip(sd.h.iter()) {
+                    ft.pm(h, super::pm_pct(*v, 0));
+                }
+                ft.pm("Before expiry", super::pm_pct(sd.expiry, 0));
+            }
+            ft.pm("Exp. profit", super::pm_usd(exp_profit_sd(o), 2));
             ft.badge("Legs", self.order_badge(o));
         }
         if !ft.rows.is_empty() {
@@ -717,7 +744,7 @@ impl<'a> Report<'a> {
         let w = when(market);
         let all = &all;
         let mut acts = String::new();
-        let (label, cur, mut stats, comb_ml, comb_mg, sp, exp_lbl, model, net_total, um, rows_k, est_total);
+        let (label, cur, mut stats, comb_ml, comb_mg, sp, exp_lbl, model, net_total, um, rows_k, est_total, model_band);
         let no_market = os.iter().all(|&i| opening[i].unpriced());
         if *all {
             let refs: Vec<&PendingOrder> = os.iter().map(|&i| &opening[i]).collect();
@@ -733,6 +760,7 @@ impl<'a> Report<'a> {
             um = None;
             rows_k = vec![];
             est_total = d.est_open;
+            model_band = d.model_band;
             cur = d.curves;
         } else {
             let o = &opening[os[0]];
@@ -762,6 +790,7 @@ impl<'a> Report<'a> {
             rows_k = vec![k];
             net_total = o.net.unwrap() * u;
             est_total = o.est_open.map(|e| e * u);
+            model_band = o.model_band.map(|b| b * u);
         }
         if model.is_some() {
             let eu = match (um, est_total) {
@@ -788,8 +817,25 @@ impl<'a> Report<'a> {
         }
         let open_name = if model.is_some() { if market.is_open { "Order now (est.)" } else { "Order at next open (est.)" } } else { "Order today (at IV)" };
         let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Order at expiration", "x": super::jraw(&cur.x), "y": super::jraw(&cur.expiry), "line": {"color": S[0], "width": 2.5}})];
+        let mut t_open = Value::Null;
+        let mut t_cloud = Value::Null;
         if !no_market {      // with no quotes, a value before expiration would rest on a guessed volatility
-            data.push(json!({"type": "scatter", "mode": "lines", "name": open_name, "x": super::jraw(&cur.x), "y": super::jraw(&cur.today), "line": {"color": S[0], "width": 1.5, "dash": "dot"}}));
+            // at Model: Kalman filter, in a cloud of its uncertainty (the legs' error bands at each price)
+            let xv: Vec<Value> = cur.x.iter().map(|v| jf(*v)).collect();
+            match &cur.today_band {
+                Some(sd) => {
+                    t_cloud = json!(data.len());
+                    data.extend(Self::cloud_sd(&xv, &cur.today, sd, S[0], "open"));
+                    t_open = json!(data.len());
+                    data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{}, ±2σ shaded)", open_name.trim_end_matches(')')), "x": xv, "y": super::jraw(&cur.today), "legendgroup": "open",
+                        "customdata": sd.iter().map(|v| jr(*v, 2)).collect::<Vec<_>>(), "hovertemplate": "%{y:$,.2f} ±%{customdata:$,.2f}",
+                        "line": {"color": S[0], "width": 1.5, "dash": "dot"}}));
+                }
+                None => {
+                    t_open = json!(data.len());
+                    data.push(json!({"type": "scatter", "mode": "lines", "name": open_name, "x": xv, "y": super::jraw(&cur.today), "line": {"color": S[0], "width": 1.5, "dash": "dot"}}));
+                }
+            }
         }
         let mut t_mark = Value::Null;
         let mut t_comb = Value::Null;
@@ -825,8 +871,18 @@ impl<'a> Report<'a> {
                 }
             }).sum();
             let Some(d) = shift else { continue };
+            let ys: Vec<f64> = cur.expiry.iter().map(|v| util::round_dp(v + d, 2)).collect();
+            // at Model: Kalman filter, the fill at the model price in a cloud of its uncertainty (the model
+            // price's error band, which shifts the whole curve), like the Strategy explorer's
+            if let (Some(b), "Filled at model") = (model_band.filter(|b| *b > 0.0), name) {
+                let xv: Vec<Value> = cur.x.iter().map(|v| jf(*v)).collect();
+                data.extend(Self::cloud_sd(&xv, &ys, &vec![b; ys.len()], "var:series-3", "model"));
+                data.push(json!({"type": "scatter", "mode": "lines", "name": "Filled at model (±2σ shaded)", "x": xv, "y": super::jraw(&ys), "line": line, "legendgroup": "model",
+                    "hovertemplate": format!("%{{y:$,.2f}} ±${}", commas(b, 2))}));
+                continue;
+            }
             data.push(json!({"type": "scatter", "mode": "lines", "name": name, "x": super::jraw(&cur.x),
-                "y": cur.expiry.iter().map(|v| jr(v + d, 2)).collect::<Vec<_>>(), "line": line}));
+                "y": super::jraw(&ys), "line": line}));
         }
         let mut shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
                             {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
@@ -851,7 +907,7 @@ impl<'a> Report<'a> {
         if let Some(m) = &model {
             self.rp_views.push(json!({"kind": "order", "fid": fid, "und": und, "x": super::jraw(&cur.x), "order": m.order.to_json(),
                 "pos": if t_comb.is_null() { Value::Null } else { m.pos.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null) },
-                "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "t_open": 1, "t_mark": t_mark, "t_comb": t_comb,
+                "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "t_open": t_open, "t_cloud": t_cloud, "t_mark": t_mark, "t_comb": t_comb,
                 "est": format!("est_{}", vid), "rows": rows_k}));
         }
         // one order: its Edit / Cancel buttons at the right, like the Strategy explorer's open-order rows
@@ -937,6 +993,25 @@ impl<'a> Report<'a> {
             return;
         }
         let mut parts = Vec::new();
+        // at Model: Kalman filter, with positions valued at the model: each value's error band after it, a group's
+        // its contracts' added up
+        let bands = self.position_bands();
+        let pos_pm = |t: &mut Tbl, xs: &[&crate::analysis::OpenPos], basis: f64, price: bool| {
+            let bs: Vec<f64> = xs.iter().filter_map(|x| bands.get(&x.symbol).map(|b| b * x.qty.abs() * x.multiplier)).collect();
+            if bs.is_empty() {
+                return;
+            }
+            let b = rp::add_bands(bs);
+            if price {
+                // per share, like the column (a plain number)
+                t.pm("Price", bands.get(&xs[0].symbol).filter(|b| **b > 0.0).map(|b| format!("±{}", util::num(*b, 4))));
+            }
+            t.pm("Value", super::pm_usd(Some(b), 2));
+            t.pm("Unrealized", super::pm_usd(Some(b), 2));
+            if basis != 0.0 {
+                t.pm("%", super::pm_pct(Some(b / basis.abs()), 1));
+            }
+        };
         // each open option position's DTE badge (trading sessions to expiration)
         let xb: std::collections::HashMap<String, String> = op.iter().map(|x| (x.symbol.clone(), self.exp_badge(&[x.symbol.as_str()]))).collect();
         let dte: std::collections::HashMap<String, i64> = op.iter().filter_map(|x| crate::occ::parse_occ(&x.symbol).map(|c| (x.symbol.clone(), self.dte_sessions(c.expiry)))).collect();
@@ -1068,9 +1143,11 @@ impl<'a> Report<'a> {
                     und,
                     true,
                 );
+                pos_pm(&mut ot, xs, cost, false);
                 for x in xs {
                     ot.push_grouped(row(x), und, false);
                     ot.badge("Symbol", xb[&x.symbol].clone());
+                    pos_pm(&mut ot, &[x], basis(x), true);
                 }
             }
             parts.push(format!(
@@ -1146,6 +1223,7 @@ impl<'a> Report<'a> {
                     }
                     nt.push(r);
                     nt.badge("Symbol", xb.get(&xs[0].symbol).cloned().unwrap_or_default());
+                    pos_pm(&mut nt, &[xs[0]], basis(xs[0]), true);
                     continue;
                 }
                 let opts: Vec<(String, f64)> = xs.iter().filter(|x| x.is_option && x.qty.fract() == 0.0).map(|x| (x.symbol.clone(), x.qty)).collect();
@@ -1161,9 +1239,11 @@ impl<'a> Report<'a> {
                     und,
                     true,
                 );
+                pos_pm(&mut nt, xs, cost, false);
                 for x in xs {
                     nt.push_grouped(row(x), und, false);
                     nt.badge("Symbol", xb.get(&x.symbol).cloned().unwrap_or_default());
+                    pos_pm(&mut nt, &[x], basis(x), true);
                 }
             }
             parts.push(format!(
@@ -1189,6 +1269,7 @@ impl<'a> Report<'a> {
         let market = self.market().cloned();
         O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), today, market.as_ref());
         let pos_of = |sym: &str| a.open_positions.iter().find(|p| p.symbol == sym && p.qty != 0.0);
+        let bands = self.position_bands();
         let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", "Mid (quoted)", "Natural", "Cost basis", "Unrealized", "P&L at natural", "P&L if filled"])
             .priced(self.priced_cols(&["Unrealized"]))
             .f("Cost basis", super::fm(false, 2))
@@ -1263,6 +1344,11 @@ impl<'a> Report<'a> {
                 },
             ]);
             tb.badge("Legs", self.exp_badge(&closed_legs.iter().map(|x| x.0.as_str()).collect::<Vec<_>>()));
+            // at Model: Kalman filter, valued at the model: what it closes, its error band
+            let bs: Vec<f64> = closed_legs.iter().filter_map(|(sym, q)| bands.get(sym).map(|b| b * q.abs() * pos_of(sym).map(|p| p.multiplier).unwrap_or(100.0))).collect();
+            if !bs.is_empty() {
+                tb.pm("Unrealized", super::pm_usd(Some(rp::add_bands(bs)), 2));
+            }
         }
         if tb.rows.is_empty() {
             return None;

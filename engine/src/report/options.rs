@@ -224,9 +224,10 @@ impl<'a> Report<'a> {
             }
         }
         let splits = self.closer_splits();
+        let bands = if self.share { HashMap::new() } else { self.position_bands() };
         for r in rows {
             if let Some(parts) = splits.get(&r.combo_id).filter(|_| r.is_open) {
-                self.push_split_rows(&mut tb, r, parts, &mark);
+                self.push_split_rows(&mut tb, r, parts, &mark, &bands);
                 continue;
             }
             let natural = match held_by.get(&r.combo_id).filter(|_| r.is_open) {
@@ -263,6 +264,9 @@ impl<'a> Report<'a> {
                 },
                 Cell::F(r.ror),
             ]);
+            if let Some(h) = held_by.get(&r.combo_id).filter(|_| r.is_open) {
+                strat_pm(&mut tb, &bands, h.iter().map(|(s, q)| (s.as_str(), *q)), r.max_risk);
+            }
             if r.is_open {
                 let held: Vec<&str> = a_ledger_syms(self.a, r.combo_id);
                 tb.badge("Legs", self.exp_badge(&held));
@@ -688,6 +692,7 @@ impl<'a> Report<'a> {
     #[allow(clippy::too_many_arguments)]
     fn readings_card(&mut self, i: usize, und: &str, g: &[&OpenPos], spot: f64, today: NaiveDate, shares: f64, share_cost: f64, share_value: f64) -> String {
         let a = self.a;
+        let bands = if self.share { HashMap::new() } else { self.position_bands() };
         let rows: Vec<OptRow> = g
             .iter()
             .map(|r| OptRow { symbol: r.symbol.clone(), qty: r.qty, cost_basis: a.held_cost(&r.symbol), market_value: if r.market_value.is_nan() { 0.0 } else { r.market_value } })
@@ -959,6 +964,10 @@ impl<'a> Report<'a> {
                     Cell::F(grp.greeks.theta.unwrap_or(f64::NAN)),
                 ]);
                 tb.badge("Legs", self.exp_badge(&grp.units.iter().map(|u| u.symbol.as_str()).collect::<Vec<_>>()));
+                if let Some(b) = units_band(&bands, &grp.units) {
+                    tb.pm("Value", super::pm_usd(Some(b), 2));
+                    tb.pm("Unrealized", super::pm_usd(Some(b), 2));
+                }
             }
             let sum_loss = r.sum_max_loss();
             let n_strat = r.groups.iter().filter(|g| g.strategy != "Odd-lot shares").count();
@@ -1121,6 +1130,10 @@ impl<'a> Report<'a> {
                     Cell::F(grp.greeks.theta.unwrap_or(f64::NAN)),
                 ]);
                 tb.badge("Legs", self.exp_badge(&grp.units.iter().map(|u| u.symbol.as_str()).collect::<Vec<_>>()));
+                if let Some(b) = units_band(&bands, &grp.units) {
+                    tb.pm("Value", super::pm_usd(Some(b), 2));
+                    tb.pm("Unrealized", super::pm_usd(Some(b), 2));
+                }
                 views.push(format!(
                     "<div class=\"interp-view\" id=\"{}\" hidden><p class=\"sub\">{}</p>{}{}</div>",
                     vid,
@@ -1291,7 +1304,7 @@ impl<'a> Report<'a> {
     /// Each part shows its own legs' entry premium, risk and P&L; the last part (the legs no order closes, or else
     /// the last order's) also carries what the strategy's already-closed legs made, so the rows add up to the
     /// strategy's own.
-    fn push_split_rows(&self, tb: &mut Tbl, r: &ComboRow, parts: &[IndexMap<String, f64>], mark: &HashMap<&str, f64>) {
+    fn push_split_rows(&self, tb: &mut Tbl, r: &ComboRow, parts: &[IndexMap<String, f64>], mark: &HashMap<&str, f64>, bands: &HashMap<String, f64>) {
         let a = self.a;
         let Some(c0) = a.ledger.combos.get(r.combo_id.wrapping_sub(1)) else { return };
         // per contract held by the strategy: (qty, cost) of its lots
@@ -1355,6 +1368,7 @@ impl<'a> Report<'a> {
                 },
                 Cell::F(if mr > 0.0 { pnl / mr } else { f64::NAN }),
             ]);
+            strat_pm(tb, bands, g.iter().filter(|(s, _)| held_now.contains(s.as_str())).map(|(s, q)| (s.as_str(), *q)), mr);
             let syms: Vec<&str> = g.keys().map(|s| s.as_str()).collect();
             tb.badge("Legs", self.exp_badge(&syms));
             let still: Vec<&str> = syms.iter().copied().filter(|s| held_now.contains(*s)).collect();
@@ -1363,6 +1377,26 @@ impl<'a> Report<'a> {
                 tb.sort_key("Legs", self.dte_signed(e) as f64);
             }
         }
+    }
+}
+
+/// A strategy group's value's error band (see ``Report::position_bands``); None when none of its legs has one.
+fn units_band(bands: &HashMap<String, f64>, units: &[crate::interpret::Unit]) -> Option<f64> {
+    let bs: Vec<f64> = units.iter().filter_map(|u| bands.get(&u.symbol).map(|b| b * u.qty.abs() * 100.0)).collect();
+    (!bs.is_empty()).then(|| rp::add_bands(bs))
+}
+
+/// At Model: Kalman filter, with positions valued at the model: the error band of an open strategy's P&L (what it
+/// still holds, `legs` as symbol and signed qty, see ``Report::position_bands``) and of its return on `max_risk`.
+fn strat_pm<'l>(tb: &mut Tbl, bands: &HashMap<String, f64>, legs: impl Iterator<Item = (&'l str, f64)>, max_risk: f64) {
+    let bs: Vec<f64> = legs.filter_map(|(s, q)| bands.get(s).map(|b| b * q.abs() * 100.0)).collect();
+    if bs.is_empty() {
+        return;
+    }
+    let b = rp::add_bands(bs);
+    tb.pm("P&L", super::pm_usd(Some(b), 2));
+    if max_risk > 0.0 {
+        tb.pm("Return on risk", super::pm_pct(Some(b / max_risk), 0));
     }
 }
 
