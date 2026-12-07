@@ -983,10 +983,10 @@ pub fn run(m: &rp::Market, snapshots: &Value, bars: &Value, trades: &Value, want
 
 /// How many fat-tailed moves the explorer's answer is drawn from, and how many quantiles it sends of them.
 const MOVE_DRAWS: usize = 4000;
-const MOVE_QS: usize = 200;
+pub(crate) const MOVE_QS: usize = 200;
 
 /// ``n`` evenly spaced quantiles (at (i + ½) / n) of sorted ``xs``.
-fn quantiles(xs: &[f64], n: usize) -> Vec<f64> {
+pub(crate) fn quantiles(xs: &[f64], n: usize) -> Vec<f64> {
     if xs.is_empty() {
         return vec![];
     }

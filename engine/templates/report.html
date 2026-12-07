@@ -199,6 +199,7 @@ footer { padding: 0 24px 32px; color: var(--muted); font-size: 12px; }
 <footer>Built by alpaca-analyzer from Alpaca account activities, portfolio history and market data. Not investment advice.</footer>
 {{PLOTLY}}
 <script id="aa-script">
+{{PAYOFF}}
 // Everything the report does, inside one function: opened on its own, the file runs it on its body; the web
 // app draws the report into its own page and runs it on that box with host callbacks (order popup, theme,
 // remembered tab and log-scale charts). destroy() removes every listener it added outside the box.
@@ -241,22 +242,21 @@ function draw(id) {
   // a chart drawn while hidden (another tab, or a reading not picked) gets Plotly's 700 px default width and
   // keeps it: draw it when it is shown instead
   if (el.offsetParent === null) { drawn.delete(id); return; }
+  // a payoff chart: drawn by payoff.js, as the Strategy explorer's
+  if (spec.payoff) {
+    let f = aaPayoff.figure(spec.payoff);
+    if (spec.symlog) f = symlogSpec({ ...f, symlogAxis: 'y' });
+    Plotly.react(el, f.data, f.layout, { displaylogo: false, responsive: true,
+      modeBarButtonsToRemove: ['select2d', 'lasso2d', 'zoom2d', 'pan2d', 'zoomIn2d', 'zoomOut2d', 'autoScale2d', 'resetScale2d'] });
+    drawn.add(id);
+    if (!el.aaShade && el.on) { el.aaShade = true; el.on('plotly_afterplot', () => aaPayoff.syncShade(el, Plotly)); }
+    return;
+  }
   spec = fcPick(spec);
   if (spec.symlog) spec = symlogSpec(spec);
   Plotly.react(el, resolve(spec.data), layoutFor(spec), { displaylogo: false, responsive: true,
     modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'] });
   drawn.add(id);
-  if (!el.aaShade && el.on) { el.aaShade = true; el.on('plotly_afterplot', () => syncShade(el)); }
-}
-// after each redraw (a legend click among them): Plotly shows or hides only the price shading's band that is in the
-// legend, so the rest of its bands (see xcloud_shapes) follow it, as in the Strategy explorer
-function syncShade(el) {
-  const sh = el.layout?.shapes || [], upd = {};
-  for (const lead of sh.filter((s) => /^xcloud/.test(s.legendgroup || '') && s.showlegend)) {
-    const v = lead.visible ?? true;
-    sh.forEach((s, j) => { if (s.legendgroup === lead.legendgroup && s !== lead && (s.visible ?? true) !== v) upd[`shapes[${j}].visible`] = v; });
-  }
-  if (Object.keys(upd).length) Plotly.relayout(el, upd);
 }
 // the forecasts' "Include open trades" checkbox: the account's forecast with its open trades (traces tagged
 // fc:open) or from its own past returns (fc:hist); one setting for every chart, kept on this device
@@ -271,7 +271,7 @@ root.querySelectorAll('input.fc-open').forEach((cb) => {
   cb.addEventListener('change', () => {
     try { localStorage.setItem('aa-fc-open', cb.checked ? '1' : '0'); } catch (e) {}
     root.querySelectorAll('input.fc-open').forEach((o) => { o.checked = cb.checked; });
-    for (const id of Object.keys(FIGS)) if (drawn.has(id) && FIGS[id].data.some((t) => t.meta === 'fc:open')) draw(id);
+    for (const id of Object.keys(FIGS)) if (drawn.has(id) && FIGS[id].data?.some((t) => t.meta === 'fc:open')) draw(id);
   });
 });
 function drawVisible() {
@@ -397,39 +397,9 @@ on(window, 'popstate', (e) => {
   if (!holder) return;
   const RP = JSON.parse(holder.textContent);
   const R = RP.r;
-  function erf(x) {  // Abramowitz-Stegun 7.1.26, |error| < 1.5e-7
-    const s = Math.sign(x); x = Math.abs(x);
-    const t = 1 / (1 + 0.3275911 * x);
-    return s * (1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x));
-  }
-  const N = (x) => 0.5 * (1 + erf(x / Math.SQRT2));
-  function bs(S, K, T, iv, call) {
-    if (T <= 0 || iv <= 0) return call ? Math.max(S - K, 0) : Math.max(K - S, 0);
-    const v = iv * Math.sqrt(T), d1 = (Math.log(S / K) + (R + 0.5 * iv * iv) * T) / v, d2 = d1 - v, df = Math.exp(-R * T);
-    return call ? S * N(d1) - K * df * N(d2) : K * df * N(-d2) - S * N(-d1);
-  }
-  // P&L of a leg set at underlying S (legs: [strike, is_call, qty x100, T, iv])
-  function pnl(m, S, shift, dt = 0) {
-    let y = -m.cost + m.shares * S;
-    for (const [K, c, q, T, iv] of m.legs) y += q * bs(S, K, Math.max(T - dt, 0), Math.max(iv * (1 + shift), 1e-3), c === 1);
-    return y;
-  }
-  // the error band of the legs' value at S (legs' 6th entry: the volatility's standard error, at Model: Kalman filter):
-  // each contract's vega times it and its signed quantity, the contracts of one expiration added up with their signs
-  // (they move together, a spread's legs largely offsetting), different expirations as independent errors, as
-  // rp::add_bands does
-  function band(m, S, shift, dt = 0) {
-    const byT = new Map();
-    for (const [K, c, q, T, iv, sd] of m.legs) {
-      if (!(sd > 0)) continue;
-      const t = Math.max(T - dt, 0), s = Math.max(iv * (1 + shift), 1e-3), h = 1e-3;
-      const vega = (bs(S, K, t, s + h, c === 1) - bs(S, K, t, Math.max(s - h, 1e-4), c === 1)) / (s + h - Math.max(s - h, 1e-4));
-      byT.set(T, (byT.get(T) || 0) + q * vega * sd);
-    }
-    let v2 = 0;
-    for (const b of byT.values()) v2 += b * b;
-    return Math.sqrt(v2);
-  }
+  // the legs' P&L and its error band (see payoff.js), at the report's interest rate
+  const pnl = (m, S, shift, dt = 0) => aaPayoff.pnl(m, S, shift, dt, R);
+  const band = (m, S, shift, dt = 0) => aaPayoff.band(m, S, shift, dt, R);
   const r2 = (v) => Math.round(v * 100) / 100;
   const fmt = (v) => '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const px = (v) => fmt(v) + (v > 0 ? ' debit' : v < 0 ? ' credit' : ' even');
@@ -471,28 +441,20 @@ on(window, 'popstate', (e) => {
     if (rowOnly) return;
     for (const v of RP.views) {
       if (v.und !== und) continue;
-      const spec = FIGS[v.fid];
-      if (v.t_open != null) spec.data[v.t_open].y = v.x.map((x) => r2(pnl(v.order, x, shift)));
-      // its cloud (Model: Kalman filter): the bands at ±2σ … ±0.25σ around it (see Report::cloud_sd), from the legs'
-      // error bands at each price
-      if (v.t_cloud != null && v.t_open != null) {
-        const ys = spec.data[v.t_open].y, sd = v.x.map((x) => r2(band(v.order, x, shift)));
-        RP.cloud_z.forEach((z, i) => { spec.data[v.t_cloud + i].y = [...ys.map((y, j) => y + z * sd[j]), ...ys.map((y, j) => y - z * sd[j]).reverse()]; });
-        spec.data[v.t_open].customdata = sd;
+      // its payoff chart (payoff.js): the curves before expiration, their clouds, the marker and the price shading
+      // (which starts from the current price) follow the price and the IV change
+      const spec = FIGS[v.fid].payoff;
+      for (const l of spec.lines) {
+        if (l.kind === 'open') {
+          l.y = v.x.map((x) => r2(pnl(v.order, x, shift)));
+          if (l.sd != null) l.sd = v.x.map((x) => r2(band(v.order, x, shift)));
+        } else if (l.kind === 'day') l.y = v.x.map((x) => r2(pnl(v.order, x, shift, l.dt)));
+        else if (l.kind === 'combOpen' && v.pos) l.y = v.x.map((x) => r2(pnl(v.order, x, shift) + pnl(v.pos, x, shift)));
       }
-      for (const [ti, dt] of v.days || []) spec.data[ti].y = v.x.map((x) => r2(pnl(v.order, x, shift, dt)));
-      if (v.t_comb !== null && v.pos) spec.data[v.t_comb].y = v.x.map((x) => r2(pnl(v.order, x, shift) + pnl(v.pos, x, shift)));
       const at = pnl(v.order, S, shift);
-      if (v.t_mark !== null) { spec.data[v.t_mark].x = [S]; spec.data[v.t_mark].y = [r2(at)]; }
-      spec.layout.shapes[0].x0 = spec.layout.shapes[0].x1 = S;
-      // the stock's price at expiration (Model: Kalman filter, see xcloud_shapes) moves with the price it starts from
-      if (v.t_xc != null) {
-        const sh = spec.layout.shapes.slice(v.t_xc);
-        v.xc0 ??= sh.map((s) => [s.x0, s.x1]);
-        sh.forEach((s, i) => { s.x0 = v.xc0[i][0] * S / v.sp; s.x1 = v.xc0[i][1] * S / v.sp; });
-      }
-      spec.layout.annotations[0].x = S;
-      spec.layout.annotations[0].text = (Math.abs(move) >= 0.02 ? 'estimate at $' : 'spot $') + S.toFixed(2);
+      if (spec.mark) spec.mark = { x: S, y: r2(at) };
+      spec.spot = S;
+      spec.spotText = (Math.abs(move) >= 0.02 ? 'estimate at $' : 'spot $') + S.toFixed(2);
       const estTotal = at + v.order.cost;            // model value of the legs, $ (+ debit)
       const el = byId(v.est);
       if (el && v.kind === 'pos') {
@@ -557,13 +519,12 @@ on(window, 'popstate', (e) => {
         v.order = { legs: gs.flatMap((x) => x.m.legs), shares: gs.reduce((a, x) => a + x.m.shares, 0), cost: gs.reduce((a, x) => a + x.m.cost, 0) };
         // the head line's estimate is the whole position: only while every strategy is counted
         v.est = on.size === v.sel.groups.length ? v.est0 : null;
-        const spec = FIGS[v.fid];
-        for (const x of v.sel.groups) spec.data[x.t].visible = on.has(x.t);
-        spec.data[v.sel.t_exp].y = v.x.map((S) => {
-          let y = -v.order.cost + v.order.shares * S;
-          for (const [K, c, q] of v.order.legs) y += q * Math.max(c === 1 ? S - K : K - S, 0);
-          return r2(y);
-        });
+        const spec = FIGS[v.fid].payoff;
+        for (const l of spec.lines) {
+          if (l.kind === 'group') l.visible = on.has(l.g);
+          // the whole position at expiration: every leg at intrinsic
+          else if (l.kind === 'whole') l.y = v.x.map((S) => r2(pnl(v.order, S, 0, Infinity)));
+        }
         const tr2 = rpRow(v.und);
         if (tr2) update(tr2); else draw(v.fid);
       });
@@ -616,6 +577,7 @@ on(window, 'popstate', (e) => {
 // −log(−v) for large negative ones, and linear within ±c of zero so the curve passes smoothly through 0.
 // The chart is drawn from a transformed copy; ticks and hover show the real values.
 function logEligible(spec) {
+  if (spec.payoff) return 'y';      // payoff charts: the P&L axis
   const d = spec.data, L = spec.layout;
   if (!d.length || L.barmode === 'stack' || L.barmode === 'relative') return null;
   if (d.some((t) => !['scatter', 'bar'].includes(t.type || 'scatter'))) return null;

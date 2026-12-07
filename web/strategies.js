@@ -4,12 +4,15 @@
 // price, drag the strike handles on the chart, optionally overlay the open position in that name, and place
 // it as an order through the app's review-and-confirm popup. Nothing is sent without that confirmation.
 
+import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
+
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
 const PLOTLY_SRI = 'sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7';
 const PICK_KEY = 'alpaca-analyzer.strategies.pick';
 const TICKER = /^[A-Z][A-Z0-9.]{0,9}$/;
 const OCC = /^([A-Z0-9.]{1,6}?)(\d{6})([CP])(\d{8})$/;
+const Payoff = globalThis.aaPayoff;     // the shared payoff chart (payoff.js)
 
 // Legs in the "Buy" orientation: k = strike offset in widths from the at-the-money strike, q = ratio
 // (negative = sold). "Sell" flips every leg. Stock legs ('S') are 100 shares per unit.
@@ -206,12 +209,6 @@ export function dayRange(days, snap, now = Date.now()) {
   if (!use.length) return null;
   return [Math.min(...use.map((r) => r[0])), Math.max(...use.map((r) => r[1]))];
 }
-/** The shaded band of the stock's range over the last day (dayRange) on a P&L chart, behind the curves. */
-export function rangeShape([lo, hi], color) {
-  return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false,
-    fillcolor: color, opacity: 0.18, line: { width: 0 }, showlegend: true,
-    name: `Last day's range $${lo.toFixed(2)}–$${hi.toFixed(2)}` };
-}
 /** Expiration close (16:00 New York) of an expiration date, as a time. */
 export function expClose(exp) {
   const noon = Date.parse(exp + 'T12:00:00Z');
@@ -351,7 +348,7 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
   }
   // the stock's pace too: its regime, and its fat-tailed moves to this expiration (its bars once, when loaded)
   const m0 = OCC.exec(syms[0]), exp = `20${m0[2].slice(0, 2)}-${m0[2].slice(2, 4)}-${m0[2].slice(4, 6)}`;
-  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: Math.max(0, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7)) + 0.5 } };
+  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: Math.max(0, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7)) + 0.5, open: 1 / 13 } };
   if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
   if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its drift (see loadPaceBars)
   let est;
@@ -1503,44 +1500,44 @@ export function initStrategies(loadScript, acct) {
     draw();
   }
 
-  function colors() {
-    const cs = getComputedStyle(document.documentElement), v = (n) => cs.getPropertyValue(n).trim();
-    return { ink: v('--ink'), ink2: v('--ink-2'), muted: v('--muted'), grid: v('--grid'), axis: v('--axis'),
-      accent: v('--accent'), gain: v('--ok'), loss: v('--err'), surface: v('--surface'), s2: v('--series-2') || '#d95926', s3: v('--series-3') || '#7a5af8' };
-  }
-  const rgba = (col, a) => {
-    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(col);
-    return m ? `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})` : col;
-  };
-
-  // A Gaussian cloud around line y (sd: its standard error at each point, or one for all): stacked bands out to
-  // 2 standard errors, each faint, so the shading is densest at the line and fades out like the bell curve; `group`:
-  // the legend group it shows and hides with (its line's)
-  function cloud(xs, ys, sd, col, group) {
-    const out = [];
-    const sds = Array.isArray(sd) ? sd : ys.map(() => sd);
-    for (const z of [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25]) {
-      const up = ys.map((y, i) => y + z * sds[i]), dn = ys.map((y, i) => y - z * sds[i]);
-      out.push({ x: [...xs, ...[...xs].reverse()], y: [...up, ...dn.reverse()], mode: 'lines', line: { width: 0, shape: 'linear' }, fill: 'toself',
-        fillcolor: rgba(col, 0.06), hoverinfo: 'skip', showlegend: false, legendgroup: group });
-    }
-    return out;
-  }
-  // the stock's price at expiration as a cloud across prices: stacked bands between the quantiles of its moves `qs`
-  // (see moveCdf) that a bell curve has at 2, 1.75, … 0.25 standard deviations, each faint like the cloud's, so the
-  // shading is densest where it most likely finishes; behind the curves, in the legend once, all of it shown and
-  // hidden together
+  // the payoff chart (and the clouds of the live price chart) are the shared one's (payoff.js)
+  const colors = () => Payoff.colors();
+  const rgba = (col, a) => Payoff.rgba(col, a);
   const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
-  function xcloud(qs, spot, col) {
-    return [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25].map((z, i) => {
-      const lo = moveAt(qs, spot, phi(-z)), hi = moveAt(qs, spot, phi(z));
-      return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
-        showlegend: i === 0, legendgroup: 'xcloud', name: `${st.und} at expiration, model (±2σ $${lo.toFixed(2)}–$${hi.toFixed(2)} shaded)` };
-    });
-  }
-  // a line with its uncertainty: the cloud (see cloud) under it, then the line, dash-dotted in the model's color;
+  // a line with its uncertainty: the cloud (see payoff.js) under it, then the line, dash-dotted in the model's color;
   // `trace`: the line's own name, hover and data
-  const cloudLine = (xs, ys, sd, col, trace) => [...cloud(xs, ys, sd, col, trace.name), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, legendgroup: trace.name, ...trace }];
+  const cloudLine = (xs, ys, sd, col, trace) => [...Payoff.cloud(xs, ys, sd, col, trace.name), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, legendgroup: trace.name, ...trace }];
+  // the trade filled at net premium `prem` (per spread, + debit) as the payoff chart's leg set (see payoff.js's pnl):
+  // each option leg at its volatility now (the model's at Model: Kalman filter, with its standard error), the shares
+  // at their cost; null when a leg has no volatility to value it at
+  function beforeExp(prem) {
+    const kalman = model.mode === 'kalman', now = Date.now();
+    const T = Math.max(expClose(st.exp) - now, 6e4) / (365 * 864e5);
+    const m = { legs: [], shares: 0, cost: prem * st.qty * 100 };
+    for (const l of st.legs) {
+      if (l.t === 'S') { const sh = l.r * st.qty * 100; m.shares += sh; m.cost += sh * (st.stockCost ?? st.spot ?? 0); continue; }
+      const q = st.quotes[symOf(l.t, l.strike)];
+      const iv = (kalman && q?.miv) || q?.iv || q?.tiv || q?.eiv;
+      if (!(iv > 0)) return null;
+      m.legs.push([l.strike, l.t === 'C' ? 1 : 0, l.r * st.qty * 100, T, iv, kalman && q?.ksd > 0 ? q.ksd : 0]);
+    }
+    return m;
+  }
+  // each trading day's close after today and before expiration (at most 12, thinned out evenly, keeping the last):
+  // its time from now in years (as beforeExp's) and its label
+  function laterDays() {
+    const d = expDays();
+    if (!d || !st.exp) return [];
+    const hol = new Set(d.holidays || []), now = Date.now(), out = [];
+    for (let t = Date.parse(d.today + 'T12:00:00Z') + 864e5; t < Date.parse(st.exp + 'T12:00:00Z'); t += 864e5) {
+      const day = new Date(t), wd = day.getUTCDay(), iso = day.toISOString().slice(0, 10);
+      if (wd === 0 || wd === 6 || hol.has(iso)) continue;
+      const close = expClose(iso);
+      if (close <= now) continue;
+      out.push({ dt: (close - now) / (365 * 864e5), label: day.toLocaleDateString('en-US', { weekday: 'short', month: '2-digit', day: '2-digit', timeZone: 'UTC' }) });
+    }
+    return Payoff.thin(out, 12);
+  }
   let legShapes = [];   // shape index -> leg index (the draggable strike handles)
   let drawing = Promise.resolve();
   function draw() {
@@ -1578,71 +1575,55 @@ export function initStrategies(loadScript, acct) {
     for (let i = 0; i <= 400; i++) xs.push(lo + (hi - lo) * i / 400);
     for (const k of ks) if (k > lo && k < hi) xs.push(k);
     xs.sort((a, b) => a - b);
-    const c = colors();
-    const data = [];
+    const lines = [];
     const ym = at.mid ? xs.map((x) => pnlAt(at.mid.legs, x, at.mid.c)) : null;
-    const yf = at.lim ? xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)) : ym;     // the shaded curve
-    // the profit and loss shading shows and hides with the curve it shades
-    const pl = 'pl';
-    if (ym) {
-      data.push({ x: xs, y: yf.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false, legendgroup: pl });
-      data.push({ x: xs, y: yf.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false, legendgroup: pl });
-      data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', ...(at.lim ? {} : { legendgroup: pl }), line: { color: c.accent, width: at.lim ? 1.5 : 2.5, dash: at.lim ? 'dot' : 'solid' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
-    }
-    if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: st.limitName ? `At ${st.limitName}` : 'Filled at your limit', legendgroup: pl, line: { color: c.accent, width: 2.5 }, hovertemplate: `$%{x:.2f} → %{y:$,.0f}<extra>${st.limitName || 'your limit'}</extra>` });
-    if (at.nat) data.push({ x: xs, y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), mode: 'lines', name: 'Filled at natural', line: { color: c.s2, width: 1.8, dash: 'dash' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>natural</extra>' });
+    if (ym) lines.push({ kind: at.lim ? 'mid' : 'main', name: 'Filled at mid', y: ym, tag: 'mid' });
+    if (at.lim) lines.push({ kind: 'main', name: st.limitName ? `At ${st.limitName}` : 'Filled at your limit', y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), tag: st.limitName || 'your limit' });
+    if (at.nat) lines.push({ kind: 'nat', name: 'Filled at natural', y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), tag: 'natural' });
     // at Model: Kalman filter, the P/L filled at the model value, in a cloud of its uncertainty (the model premium's
     // standard error, which shifts the whole curve)
     const nm = nets();
     if (model.mode === 'kalman' && at.model && nm.band !== null) {
-      const yk = xs.map((x) => pnlAt(at.model.legs, x, at.model.c));
-      data.push(...cloudLine(xs, yk, nm.band * st.qty * 100, c.s3, { name: 'Filled at model (±2σ shaded)', hovertemplate: `$%{x:.2f} → %{y:$,.0f} ±${usd(nm.band * st.qty * 100, 0)}<extra>model</extra>` }));
+      lines.push({ kind: 'model', name: 'Filled at model (±2σ shaded)', y: xs.map((x) => pnlAt(at.model.legs, x, at.model.c)), sd: nm.band * st.qty * 100, tag: 'model' });
     }
+    // its value before expiration (filled at your limit, or the mid): now, or at the next open while the market is
+    // closed, and at each later trading day's close, fading out
+    const prem = at.lim ? limitOf(nm) : nm.mid;
+    const m = prem === null ? null : beforeExp(prem);
+    let mark = null;
+    if (m) {
+      const sd = xs.map((x) => Payoff.band(m, x));
+      lines.push({ kind: 'open', name: (st.closed ? 'At next open (est.' : 'Now (est.') + (sd.some((v) => v > 0) ? ', ±2σ shaded)' : ')'), y: xs.map((x) => Payoff.pnl(m, x)),
+        sd: sd.some((v) => v > 0) ? sd : null, tag: st.closed ? 'next open' : 'now', group: 'open' });
+      for (const d of laterDays()) lines.push({ kind: 'day', name: "Each later trading day's close (est.)", y: xs.map((x) => Payoff.pnl(m, x, 0, d.dt)), tag: `${d.label} close` });
+      if (st.spot) mark = { x: st.spot, y: Payoff.pnl(m, st.spot) };
+    }
+    const yf = at.lim ? xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)) : ym;
     const held = st.view.held || [];
     if (held.length) {
       const hp = xs.map((x) => pnlAt(held, x));
-      data.push({ x: xs, y: hp, mode: 'lines', name: 'Your open position', line: { color: c.muted, width: 1.5, dash: 'dot' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>open position</extra>' });
-      if (yf) data.push({ x: xs, y: hp.map((v, i) => v + yf[i]), mode: 'lines', name: `Position + this trade (${at.lim ? (st.limitName || 'your limit') : 'mid'})`, line: { color: c.ink2, width: 1.5 }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>combined</extra>' });
+      lines.push({ kind: 'pos', name: 'Your open position', y: hp, tag: 'open position' });
+      if (yf) lines.push({ kind: 'comb', name: `Position + this trade (${at.lim ? (st.limitName || 'your limit') : 'mid'})`, y: hp.map((v, i) => v + yf[i]), tag: 'combined' });
     }
-    if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
-    const shapes = [];
-    // ... shaded across prices as the model's cloud is (see cloud)
-    if (mq?.length > 1) shapes.push(...xcloud(mq, st.spot, c.s3));
-    // the current price is part of the day: an overnight print outside the range widens it
-    if (st.range) shapes.push(rangeShape(st.spot > 0 ? [Math.min(st.range[0], st.spot), Math.max(st.range[1], st.spot)] : st.range, c.muted));
-    if (st.spot) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: st.spot, x1: st.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
-    legShapes = [];
-    const tag = (l) => `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.strike}${l.t}`;
-    const labelled = new Set();
-    st.legs.forEach((l, i) => {
-      if (l.t === 'S') return;
-      // legs sharing a strike (an iron butterfly's body): one label naming them all
-      const text = labelled.has(l.strike) ? '' : st.legs.filter((x) => x.t !== 'S' && x.strike === l.strike).map(tag).join(' ');
-      labelled.add(l.strike);
-      legShapes[shapes.length] = i;
-      const col = l.r > 0 ? c.accent : c.loss;
-      shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: l.strike, x1: l.strike, y0: 0, y1: 1, editable: true,
-        line: { color: rgba(col, 0.7), width: 4 },
-        label: { text, textposition: 'end', yanchor: 'bottom', font: { size: 11, color: col } } });
-    });
-    const layout = {
-      paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
-      margin: { l: 70, r: 20, t: 34, b: 90 }, hovermode: 'x unified', height: 480, dragmode: false,
-      hoverlabel: { bgcolor: c.surface, bordercolor: c.axis, font: { color: c.ink } },
-      xaxis: { title: { text: `${st.und} price at expiration (${expLabel(st.exp)})`, standoff: 8 }, gridcolor: c.grid, linecolor: c.axis, tickprefix: '$', zeroline: false, range: [lo, hi], fixedrange: true },
-      yaxis: { title: { text: `Profit / loss ($, quantity ${st.qty})` }, gridcolor: c.grid, linecolor: c.axis, tickformat: '$,.0f', zeroline: true, zerolinecolor: c.ink2, zerolinewidth: 1, fixedrange: true },
-      legend: { orientation: 'h', x: 0, y: -0.16, yanchor: 'top' }, shapes,
-      annotations: st.spot ? [{ x: st.spot, y: 0, xref: 'x', yref: 'paper', text: `now ${usd(st.spot)}`, showarrow: false, yanchor: 'bottom', xanchor: 'left', xshift: 3, yshift: 2, font: { size: 11, color: c.ink2 } }] : [],
-    };
+    // where the stock may be at expiration, and at the next open while the market is closed (Model: Kalman filter)
+    const xc = [];
+    if (mq?.length > 1) xc.push({ qs: mq, when: 'exp' });
+    const oq = model.mode === 'kalman' && st.closed ? kf.pace[st.und]?.moves?.open : null;
+    if (oq?.length > 1) xc.push({ qs: oq, when: 'open' });
+    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, xc,
+      strikes: st.legs.map((l, i) => (l.t === 'S' ? null : { k: l.strike, r: l.r, t: l.t, i })).filter(Boolean), editable: true,
+      xTitle: `${st.und} price at expiration (${expLabel(st.exp)})`, yTitle: `Profit / loss ($, quantity ${st.qty})` });
+    const { data, layout } = fig;
+    legShapes = fig.legShapes;
     await plotly.react(chart, data, layout, { displaylogo: false, responsive: true, edits: { shapePosition: true },
       modeBarButtonsToRemove: ['select2d', 'lasso2d', 'zoom2d', 'pan2d', 'zoomIn2d', 'zoomOut2d', 'autoScale2d', 'resetScale2d'] });
     if (!chart.__stratHooked) {
       chart.__stratHooked = true;
       chart.on('plotly_relayout', onDrag);
-      chart.on('plotly_afterplot', syncShade);
+      chart.on('plotly_afterplot', () => Payoff.syncShade(chart, plotly));
     }
     drawn = true;
-    drawQuotes(c);
+    drawQuotes();
   }
 
   // ------------------------------------------------------------------ live price panel
@@ -1760,16 +1741,6 @@ export function initStrategies(loadScript, acct) {
     } finally { polling = false; }
   }
   setInterval(poll, 5000);
-  // after each redraw (a legend click among them): Plotly shows or hides only the price shading's band that is in the
-  // legend, so the rest of its bands (see xcloud) follow it
-  function syncShade() {
-    const chart = $('sChart'), sh = chart.layout?.shapes || [];
-    const lead = sh.find((s) => s.legendgroup === 'xcloud' && s.showlegend);
-    if (!lead) return;
-    const v = lead.visible ?? true, upd = {};
-    sh.forEach((s, j) => { if (s.legendgroup === 'xcloud' && s !== lead && (s.visible ?? true) !== v) upd[`shapes[${j}].visible`] = v; });
-    if (Object.keys(upd).length) plotly.relayout(chart, upd);
-  }
   // a strike handle was dragged: snap that leg to the nearest listed strike
   function onDrag(ev) {
     let changed = false;

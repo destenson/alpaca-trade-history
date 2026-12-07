@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 
-use super::{jf, jr, jraw, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, NEUTRAL, S};
+use super::{jf, jr, jraw, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, S};
 use crate::analysis::Recon;
 use crate::orders::{self as O, PendingOrder};
 use crate::reprice as rp;
@@ -816,52 +816,44 @@ impl<'a> Report<'a> {
             ));
         }
         let open_name = if model.is_some() { if market.is_open { "Order now (est.)" } else { "Order at next open (est.)" } } else { "Order today (at IV)" };
-        let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Order at expiration", "x": super::jraw(&cur.x), "y": super::jraw(&cur.expiry), "line": {"color": S[0], "width": 2.5}})];
-        let mut t_open = Value::Null;
-        let mut t_cloud = Value::Null;
+        let open_tag = if model.is_some() { if market.is_open { "now (est.)" } else { "next open (est.)" } } else { "today" };
+        // the payoff chart (payoff.js, as the Strategy explorer draws it)
+        let mut lines = vec![json!({"kind": "main", "name": "Order at expiration", "y": jraw(&cur.expiry), "tag": "at expiration"})];
         if !no_market {      // with no quotes, a value before expiration would rest on a guessed volatility
             // at Model: Kalman filter, in a cloud of its uncertainty (the legs' error bands at each price)
-            let xv: Vec<Value> = cur.x.iter().map(|v| jf(*v)).collect();
             match &cur.today_band {
-                Some(sd) => {
-                    t_cloud = json!(data.len());
-                    data.extend(Self::cloud_sd(&xv, &cur.today, sd, S[0], "open"));
-                    t_open = json!(data.len());
-                    data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{}, ±2σ shaded)", open_name.trim_end_matches(')')), "x": xv, "y": super::jraw(&cur.today), "legendgroup": "open",
-                        "customdata": sd.iter().map(|v| jr(*v, 2)).collect::<Vec<_>>(), "hovertemplate": "%{y:$,.2f} ±%{customdata:$,.2f}",
-                        "line": {"color": S[0], "width": 1.5, "dash": "dot"}}));
-                }
-                None => {
-                    t_open = json!(data.len());
-                    data.push(json!({"type": "scatter", "mode": "lines", "name": open_name, "x": xv, "y": super::jraw(&cur.today), "line": {"color": S[0], "width": 1.5, "dash": "dot"}}));
-                }
+                Some(sd) => lines.push(json!({"kind": "open", "name": format!("{}, ±2σ shaded)", open_name.trim_end_matches(')')), "y": jraw(&cur.today), "group": "open",
+                    "sd": sd.iter().map(|v| jr(*v, 2)).collect::<Vec<_>>(), "tag": open_tag})),
+                None => lines.push(json!({"kind": "open", "name": open_name, "y": jraw(&cur.today), "group": "open", "tag": open_tag})),
+            }
+            // and at each later trading day's close until expiration, fading out
+            if let Some(m) = &model {
+                let days = self.day_lines(&m.order, &cur.x);
+                lines.extend(days);
             }
         }
-        let mut t_mark = Value::Null;
-        let mut t_comb = Value::Null;
-        if model.is_some() {
-            let y0 = interp(sp, &cur.x, &cur.today);
-            t_mark = json!(data.len());
-            data.push(json!({"type": "scatter", "mode": "markers", "name": "Estimated P&L at that price", "x": [jf(sp)], "y": [jr(y0, 2)],
-                "marker": {"color": S[0], "size": 9, "symbol": "circle-open", "line": {"width": 2}}, "hovertemplate": "est. P&L %{y:$,.2f}<extra></extra>"}));
-        }
+        let mark = match &model {
+            Some(_) => json!({"x": jf(sp), "y": jr(interp(sp, &cur.x, &cur.today), 2)}),
+            None => Value::Null,
+        };
+        let mut has_comb_open = false;
         if let (Some(pos), Some(comb)) = (&cur.position, &cur.combined) {
-            data.push(json!({"type": "scatter", "mode": "lines", "name": "Current position at expiration", "x": super::jraw(&cur.x), "y": super::jraw(pos), "line": {"color": NEUTRAL, "width": 1.5}, "visible": "legendonly", "legendgroup": "pos"}));
-            data.push(json!({"type": "scatter", "mode": "lines", "name": "Position + order at expiration", "x": super::jraw(&cur.x), "y": super::jraw(comb), "line": {"color": "var:ink", "width": 2, "dash": "dash"}, "visible": "legendonly", "legendgroup": "pos"}));
+            lines.push(json!({"kind": "pos", "name": "Current position at expiration", "y": jraw(pos), "visible": "legendonly", "group": "pos", "tag": "position"}));
+            lines.push(json!({"kind": "comb", "name": "Position + order at expiration", "y": jraw(comb), "visible": "legendonly", "group": "pos", "tag": "combined"}));
             if let (Some(m), Some(ct)) = (&model, &cur.combined_today) {
                 if m.pos.is_some() {
-                    t_comb = json!(data.len());
-                    data.push(json!({"type": "scatter", "mode": "lines", "name": "Position + order at next open (est.)", "x": super::jraw(&cur.x), "y": super::jraw(ct), "line": {"color": "var:ink", "width": 1.2, "dash": "dot"}, "visible": "legendonly", "legendgroup": "pos"}));
+                    has_comb_open = true;
+                    lines.push(json!({"kind": "combOpen", "name": "Position + order at next open (est.)", "y": jraw(ct), "visible": "legendonly", "group": "pos", "tag": "combined, next open"}));
                 }
             }
         }
         // the same legs filled at the quoted mid, at the natural and at the model price instead of your limit, like
         // the Strategy explorer's "Filled at mid" / "Filled at natural" / "Filled at model" (a fill at a different
         // price shifts the curve)
-        for (name, get, line) in [
-            ("Filled at mid", (|o: &PendingOrder| o.mid_now) as fn(&PendingOrder) -> Option<f64>, json!({"color": S[0], "width": 1.5, "dash": "dot"})),
-            ("Filled at natural", (|o: &PendingOrder| o.natural) as fn(&PendingOrder) -> Option<f64>, json!({"color": "var:series-2", "width": 1.8, "dash": "dash"})),
-            ("Filled at model", (|o: &PendingOrder| o.model_px) as fn(&PendingOrder) -> Option<f64>, json!({"color": "var:series-3", "width": 1.5, "dash": "dashdot"})),
+        for (name, kind, get) in [
+            ("Filled at mid", "mid", (|o: &PendingOrder| o.mid_now) as fn(&PendingOrder) -> Option<f64>),
+            ("Filled at natural", "nat", (|o: &PendingOrder| o.natural) as fn(&PendingOrder) -> Option<f64>),
+            ("Filled at model", "model", (|o: &PendingOrder| o.model_px) as fn(&PendingOrder) -> Option<f64>),
         ] {
             let shift: Option<f64> = os.iter().map(|&i| {
                 let o = &opening[i];
@@ -872,45 +864,20 @@ impl<'a> Report<'a> {
             }).sum();
             let Some(d) = shift else { continue };
             let ys: Vec<f64> = cur.expiry.iter().map(|v| util::round_dp(v + d, 2)).collect();
+            let tag = &name["Filled at ".len()..];
             // at Model: Kalman filter, the fill at the model price in a cloud of its uncertainty (the model
             // price's error band, which shifts the whole curve), like the Strategy explorer's
-            if let (Some(b), "Filled at model") = (model_band.filter(|b| *b > 0.0), name) {
-                let xv: Vec<Value> = cur.x.iter().map(|v| jf(*v)).collect();
-                data.extend(Self::cloud_sd(&xv, &ys, &vec![b; ys.len()], "var:series-3", "model"));
-                data.push(json!({"type": "scatter", "mode": "lines", "name": "Filled at model (±2σ shaded)", "x": xv, "y": super::jraw(&ys), "line": line, "legendgroup": "model",
-                    "hovertemplate": format!("%{{y:$,.2f}} ±${}", commas(b, 2))}));
-                continue;
-            }
-            data.push(json!({"type": "scatter", "mode": "lines", "name": name, "x": super::jraw(&cur.x),
-                "y": super::jraw(&ys), "line": line}));
-        }
-        let mut shapes = json!([{"type": "line", "x0": sp, "x1": sp, "yref": "paper", "y0": 0, "y1": 1, "line": {"color": "var:muted", "width": 1, "dash": "dot"}},
-                            {"type": "line", "xref": "paper", "x0": 0, "x1": 1, "y0": 0, "y1": 0, "line": {"color": "var:axis", "width": 1}}]);
-        if let Some(r) = super::day_range_shape(a, und, sp) {
-            shapes.as_array_mut().unwrap().push(r);
-        }
-        // at Model: Kalman filter, where the stock may be at the first expiration, shaded across prices from its
-        // fat-tailed moves (as the chance of profit takes them), like the Strategy explorer's; and while the market is
-        // closed, where it may open at the next open (the estimate's curve), from its moves over the first half hour
-        // of a session, which carries the gap since the last close in its filter (see ``kalman::half_hours``)
-        let mut t_xc = Value::Null;
-        // (both centered where the stock's drift takes it, ``Underlying::drift``)
-        if let Some(p) = market.underlyings.get(und).and_then(|u| u.pace.clone()).filter(|_| market.kalman) {
-            let drift = market.underlyings.get(und).and_then(|u| u.drift).unwrap_or(0.0);
-            let moves = |days: f64, seed: u64| p.moves(days, O::POP_DRAWS, seed).iter().map(|m| m + drift * days).collect::<Vec<f64>>();
-            let mut xc = vec![];
-            if let Some(e) = exp_lbl {
-                let days = crate::fillodds::sessions_until(&util::from_ny(today, 12, 0, 0), e).saturating_sub(1) as f64 + 0.5;
-                xc.extend(super::xcloud_shapes(und, "at expiration", sp, &moves(days, 1), "var:series-3", "xcloud"));
-            }
-            if !market.is_open && !no_market {
-                xc.extend(super::xcloud_shapes(und, "at next open", sp, &moves(1.0 / 13.0, 2), S[0], "xcloud-open"));
-            }
-            if !xc.is_empty() {
-                t_xc = json!(shapes.as_array().unwrap().len());
-                shapes.as_array_mut().unwrap().extend(xc);
+            match model_band.filter(|b| *b > 0.0 && kind == "model") {
+                Some(b) => lines.push(json!({"kind": kind, "name": "Filled at model (±2σ shaded)", "y": jraw(&ys), "sd": jr(b, 2), "group": "model", "tag": tag})),
+                None => lines.push(json!({"kind": kind, "name": name, "y": jraw(&ys), "tag": tag})),
             }
         }
+        // its legs (one order: per spread; all orders together: every contract)
+        let legs: Vec<(String, f64)> = os.iter().flat_map(|&i| {
+            let o = &opening[i];
+            let q = if *all { o.units } else { 1.0 };
+            o.legs.iter().map(move |l| (l.symbol.clone(), l.ratio * q)).collect::<Vec<_>>()
+        }).collect();
         let mu = market.underlyings.get(und);
         let spot_lbl = if mu.map(|u| u.stale()).unwrap_or(false) { "latest" } else { "spot" };
         let fid = if *all {
@@ -921,16 +888,18 @@ impl<'a> Report<'a> {
             format!("{}_{}", prefix, slug(&[und, &key]))
         };
         let xt = format!("{} price at expiration{}", und, exp_lbl.map(|e| format!(" ({})", e.format("%b %d"))).unwrap_or_default());
-        let fig = self.fig(&fid, data, json!({"shapes": shapes, "hovermode": "x unified", "showlegend": true,
-            "legend": {"orientation": "h", "y": -0.22, "yanchor": "top"},
-            "xaxis": {"tickprefix": "$", "title": {"text": xt}}, "yaxis": {"tickprefix": "$"},
-            "annotations": [{"x": sp, "yref": "paper", "y": 1, "text": format!("{} ${}", spot_lbl, commas(sp, 2)), "showarrow": false, "yanchor": "bottom", "font": {"size": 11}}]}),
-            380, "", "", "", false);
+        let yt = match um {
+            Some(_) => format!("Profit / loss ($, quantity {})", util::g(opening[os[0]].units)),
+            None => "Profit / loss ($)".to_string(),
+        };
+        let spec = json!({"x": jraw(&cur.x), "lines": lines, "mark": mark, "spot": jf(sp), "spotText": format!("{} ${}", spot_lbl, commas(sp, 2)),
+            "dayRange": super::day_range(a, und), "xc": super::price_shading(market, und, exp_lbl, today, !market.is_open && !no_market),
+            "strikes": super::strikes_of(&legs), "xTitle": xt, "yTitle": yt});
+        let fig = self.payoff(&fid, spec);
         if let Some(m) = &model {
-            self.rp_views.push(json!({"kind": "order", "fid": fid, "und": und, "x": super::jraw(&cur.x), "order": m.order.to_json(),
-                "pos": if t_comb.is_null() { Value::Null } else { m.pos.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null) },
-                "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "t_open": t_open, "t_cloud": t_cloud, "t_xc": t_xc, "sp": jf(sp), "t_mark": t_mark, "t_comb": t_comb,
-                "est": format!("est_{}", vid), "rows": rows_k}));
+            self.rp_views.push(json!({"kind": "order", "fid": fid, "und": und, "x": jraw(&cur.x), "order": m.order.to_json(),
+                "pos": if has_comb_open { m.pos.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null) } else { Value::Null },
+                "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "est": format!("est_{}", vid), "rows": rows_k}));
         }
         // one order: its Edit / Cancel buttons at the right, like the Strategy explorer's open-order rows
         Some((label, if acts.is_empty() { format!("<p class=\"sub\">{}</p>{}", stats, fig) } else { format!("<div class=\"ord-row\"><p class=\"sub\">{}</p>{}</div>{}", stats, acts, fig) }))

@@ -112,6 +112,11 @@ if "'./strategies.js'" not in js:
 if "'./engine-worker.js'" not in js:
     sys.exit("app.js no longer loads ./engine-worker.js")
 app.write_text(js.replace("'./strategies.js'", f"'./strategies.js?v={build}'").replace("'./engine-worker.js'", f"'./engine-worker.js?v={build}'"))
+strat = out / "strategies.js"
+sj = strat.read_text()
+if "'./payoff.js'" not in sj:
+    sys.exit("strategies.js no longer imports ./payoff.js")
+strat.write_text(sj.replace("'./payoff.js'", f"'./payoff.js?v={build}'"))
 (out / "manifest.json").write_text(json.dumps({"engine": name, "build": build, "time": built_at}))
 (out / ".nojekyll").write_text("")
 print(f"site built in {out}: build {build}, {name} ({(out / name).stat().st_size / 1e6:.1f} MB)")

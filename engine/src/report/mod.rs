@@ -19,6 +19,8 @@ use crate::util::{self, esc, money, py_float, Ts};
 pub const PLOTLY_CDN: &str = "https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js";
 pub const PLOTLY_SRI: &str = "sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7";
 const TEMPLATE: &str = include_str!("../../templates/report.html");
+/// The payoff chart (web/payoff.js), shared with the web app's Strategy explorer: copied into the report's script.
+const PAYOFF_JS: &str = include_str!("../../../web/payoff.js");
 
 pub const S: [&str; 8] = ["var:series-1", "var:series-2", "var:series-3", "var:series-4", "var:series-5", "var:series-6", "var:series-7", "var:series-8"];
 pub const GAIN: &str = "var:gain";
@@ -631,48 +633,68 @@ pub fn spot_from(a: &Analysis, und: &str) -> Option<f64> {
     bars.last().and_then(|b| crate::jv::f(b, "c"))
 }
 
-/// The shaded band of `und`'s range over the last day on a P&L chart (behind the curves, with a legend entry),
-/// when the app supplied one, widened to take in the chart's current price `spot` (an overnight print can be outside it).
-pub fn day_range_shape(a: &Analysis, und: &str, spot: f64) -> Option<Value> {
+/// `und`'s range over the last day, [low, high], when the app supplied one: a payoff chart shades it (payoff.js
+/// widens it to take in the chart's current price, as an overnight print can be outside it).
+pub fn day_range(a: &Analysis, und: &str) -> Value {
     let r = crate::jv::arr(a.bundle.day_range.get(und));
-    let (mut lo, mut hi) = (r.first().and_then(crate::jv::float_of)?, r.get(1).and_then(crate::jv::float_of)?);
-    if spot > 0.0 {
-        lo = lo.min(spot);
-        hi = hi.max(spot);
+    match (r.first().and_then(crate::jv::float_of), r.get(1).and_then(crate::jv::float_of)) {
+        (Some(lo), Some(hi)) if lo > 0.0 && hi >= lo => json!([lo, hi]),
+        _ => Value::Null,
     }
-    if !(lo > 0.0 && hi >= lo) {
-        return None;
-    }
-    Some(json!({"type": "rect", "xref": "x", "yref": "paper", "x0": lo, "x1": hi, "y0": 0, "y1": 1, "layer": "below",
-        "fillcolor": "var:muted", "opacity": 0.18, "line": {"width": 0}, "showlegend": true,
-        "name": format!("Last day's range ${}–${}", crate::util::commas(lo, 2), crate::util::commas(hi, 2))}))
 }
 
-/// The stock's price at expiration as a cloud across prices, like the Strategy explorer's (``xcloud`` in
-/// strategies.js): a band between the quantiles of its sorted log ``moves`` (``kalman::Pace::moves``) that a bell
-/// curve has at each of ``CLOUD_Z`` standard deviations, each faint, so the shading is densest where it most likely
-/// finishes; behind the curves, in the legend once (the report's script shows and hides the rest with it).
-/// ``when``: the time it shows, as the legend says it (e.g. "at expiration"); ``group``: its legend group, starting
-/// with ``xcloud``.
-pub fn xcloud_shapes(und: &str, when: &str, spot: f64, moves: &[f64], color: &str, group: &str) -> Vec<Value> {
-    let n = moves.len();
-    if n < 2 || !(spot > 0.0) {
-        return vec![];
-    }
-    let at = |p: f64| {
-        let u = (p * n as f64 - 0.5).clamp(0.0, (n - 1) as f64);
-        let (i, j) = (u.floor() as usize, (u.floor() as usize + 1).min(n - 1));
-        spot * (moves[i] + (moves[j] - moves[i]) * (u - i as f64)).exp()
+/// Where `und` may be, for a payoff chart's price shading (payoff.js's ``xc``), at Model: Kalman filter: at the first
+/// expiration `exp`, from its fat-tailed moves (as the chance of profit takes them); and with `next_open` (while the
+/// market is closed), at the next open, from its moves over the first half hour of a session, which carries the gap
+/// since the last close in its filter (see ``kalman::half_hours``). Both centered where the stock's drift takes it
+/// (``Underlying::drift``), as quantiles of its log move from the current price.
+pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, today: NaiveDate, next_open: bool) -> Value {
+    let Some(u) = market.underlyings.get(und).filter(|_| market.kalman) else { return json!([]) };
+    let Some(p) = u.pace.clone() else { return json!([]) };
+    let drift = u.drift.unwrap_or(0.0);
+    let qs = |days: f64, seed: u64| {
+        let mv: Vec<f64> = p.moves(days, crate::orders::POP_DRAWS, seed).iter().map(|m| m + drift * days).collect();
+        jvec(&crate::kalman::quantiles(&mv, crate::kalman::MOVE_QS), 6)
     };
-    let phi = |z: f64| 0.5 * (1.0 + util::erf(z / std::f64::consts::SQRT_2));
-    CLOUD_Z
-        .iter()
-        .enumerate()
-        .map(|(i, z)| {
-            let (lo, hi) = (at(phi(-z)), at(phi(*z)));
-            json!({"type": "rect", "xref": "x", "yref": "paper", "x0": jr(lo, 4), "x1": jr(hi, 4), "y0": 0, "y1": 1, "layer": "below",
-                "fillcolor": color, "opacity": 0.06, "line": {"width": 0}, "showlegend": i == 0, "legendgroup": group,
-                "name": format!("{} {}, model (±2σ ${}–${} shaded)", und, when, util::commas(lo, 2), util::commas(hi, 2))})
+    let mut out = vec![];
+    if let Some(e) = exp {
+        let days = crate::fillodds::sessions_until(&util::from_ny(today, 12, 0, 0), e).saturating_sub(1) as f64 + 0.5;
+        out.push(json!({"qs": qs(days, 1), "when": "exp"}));
+    }
+    if next_open {
+        out.push(json!({"qs": qs(1.0 / 13.0, 2), "when": "open"}));
+    }
+    Value::Array(out)
+}
+
+/// A payoff chart's legs (payoff.js's ``strikes``): each option contract's strike, signed quantity and right, from
+/// (symbol, signed quantity); shares and unknown symbols are left out.
+pub fn strikes_of(legs: &[(String, f64)]) -> Value {
+    let mut by: Vec<(String, f64)> = Vec::new();
+    for (s, q) in legs {
+        match by.iter_mut().find(|x| &x.0 == s) {
+            Some(x) => x.1 += q,
+            None => by.push((s.clone(), *q)),
+        }
+    }
+    Value::Array(
+        by.iter()
+            .filter(|(_, q)| q.abs() > 1e-9)
+            .filter_map(|(s, q)| parse_occ(s).map(|c| json!({"k": c.strike, "r": util::round_dp(*q, 4), "t": c.right.to_string()})))
+            .collect(),
+    )
+}
+
+/// The P&L of `m` (``ModelPayload``) at each of `xs`, `dt` years from now, as the report's script values it
+/// (payoff.js's ``pnl``)
+pub fn pnl_at(m: &crate::orders::ModelPayload, xs: &[f64], dt: f64) -> Vec<f64> {
+    xs.iter()
+        .map(|&x| {
+            let mut v = -m.cost + m.shares * x;
+            for l in &m.legs {
+                v += l[2] * rp::bs(x, l[0], (l[3] - dt).max(0.0), l[4].max(1e-3), if l[1] == 1.0 { 'C' } else { 'P' });
+            }
+            util::round_dp(v, 2)
         })
         .collect()
 }
@@ -875,13 +897,42 @@ impl<'a> Report<'a> {
             .collect()
     }
 
-    /// ``cloud`` around ``ys`` with standard error ``sd`` at each point.
-    pub fn cloud_sd(x: &[Value], ys: &[f64], sd: &[f64], color: &str, group: &str) -> Vec<Value> {
-        let bands: Vec<(Vec<f64>, Vec<f64>)> = CLOUD_Z
-            .iter()
-            .map(|z| (ys.iter().zip(sd).map(|(y, s)| y - z * s).collect(), ys.iter().zip(sd).map(|(y, s)| y + z * s).collect()))
-            .collect();
-        Self::cloud(x, &bands, color, group)
+    /// A payoff chart: its plot, which the report's script draws with payoff.js from `spec` (as payoff.js's
+    /// ``figure`` takes it), like the Strategy explorer's.
+    pub fn payoff(&mut self, fid: &str, spec: Value) -> String {
+        self.figs.insert(fid.to_string(), json!({"payoff": spec}));
+        format!("<figure class=\"card\"><div class=\"plot\" id=\"{}\"></div></figure>", fid)
+    }
+
+    /// Each later trading day's close until the first expiration `first` (years, as ``ModelPayload``'s legs): at
+    /// most 12, thinned out evenly, keeping the last, as (label, years from the valuation).
+    pub fn later_days(&mut self, first: f64) -> Vec<(String, f64)> {
+        let Some(m) = self.market().cloned() else { return vec![] };
+        let mut ds = Vec::new();
+        let mut d = util::ny_date(&m.valuation);
+        for _ in 0..400 {
+            d += chrono::Duration::days(1);
+            if !rp::is_trading_day(d) {
+                continue;
+            }
+            let dt = rp::trading_days(&m.valuation, &util::from_ny(d, 16, 0, 0)) / rp::TRADING_DAYS;
+            if dt >= first - 0.5 / rp::TRADING_DAYS {     // expiration day: the expiration curve
+                break;
+            }
+            ds.push((d.format("%a %m/%d").to_string(), dt));
+        }
+        let step = (ds.len() as f64 / 12.0).ceil().max(1.0) as usize;
+        let n = ds.len();
+        ds.into_iter().enumerate().filter(|(k, _)| (n - 1 - k) % step == 0).map(|x| x.1).collect()
+    }
+
+    /// A payoff chart's later-day curves (payoff.js's ``day`` lines) of `m` across `xs`
+    pub fn day_lines(&mut self, m: &crate::orders::ModelPayload, xs: &[f64]) -> Vec<Value> {
+        let first = m.legs.iter().map(|l| l[3]).fold(f64::INFINITY, f64::min);
+        self.later_days(first)
+            .into_iter()
+            .map(|(label, dt)| json!({"kind": "day", "name": "Each later trading day's close (est.)", "y": jraw(&pnl_at(m, xs, dt)), "dt": jr(dt, 8), "tag": format!("{} close (est.)", label)}))
+            .collect()
     }
 
     pub fn tiles(items: &[(String, String, String)]) -> String {
@@ -1033,7 +1084,7 @@ impl<'a> Report<'a> {
         self.build();
         if !self.rp_views.is_empty() {
             let m = self.market.as_ref().unwrap();
-            let payload = json!({"r": rp::R, "cloud_z": CLOUD_Z, "when": when(m), "is_open": m.is_open, "views": self.rp_views,
+            let payload = json!({"r": rp::R, "when": when(m), "is_open": m.is_open, "views": self.rp_views,
                                  "est_col": if m.is_open { "Est. now" } else { "Est. at open" }});
             let js = serde_json::to_string(&payload).unwrap().replace("</", "<\\/");
             if let Some(last) = self.sections.last_mut() {
@@ -1070,5 +1121,6 @@ impl<'a> Report<'a> {
             .replace("{{GENERATED}}", &generated)
             .replace("{{PLOTLY}}", &script)
             .replace("{{FIGS}}", &figs)
+            .replace("{{PAYOFF}}", PAYOFF_JS)
     }
 }
