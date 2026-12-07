@@ -220,7 +220,9 @@ class Alpaca {
       }
       return r.json();
     }
-    throw new Error(`Gave up on ${u.pathname} after repeated rate limits / server errors.`);
+    const err = new Error(`Gave up on ${u.pathname} after repeated rate limits / server errors.`);
+    err.status = 429;
+    throw err;
   }
 
   account() { return this.get(`${this.base}/v2/account`); }
@@ -331,6 +333,9 @@ class Alpaca {
         try { await chunk(list, st0); }
         catch (e) {
           if (e.status === 403 && !feedName) throw e;
+          // a symbol Alpaca doesn't know fails the whole request (400 / 404 / 422): the others one at a time. Rate
+          // limits and server errors aren't retried that way (it would multiply the requests): the download fails
+          if (![400, 404, 422].includes(e.status) || list.length === 1) throw e;
           for (const s of list) { try { await chunk([s], startOf(s)); } catch (_) { /* unknown or delisted */ } }
         }
       }

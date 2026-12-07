@@ -844,7 +844,10 @@ export function initStrategies(loadScript, acct) {
   async function loadBands(syms, tfs = null) {
     if (!acct.api() || !syms.length) return;
     const want = TIMEFRAMES.filter((t) => t.src && (!tfs || tfs.includes(t.id)));
-    await Promise.all([loadDaily(syms), ...want.map((t) => loadIntra(syms, t))].map((p) => p.catch((e) => console.warn('MA and bands:', e))));
+    // the ids of the timeframes that failed (rate limits, network)
+    const res = await Promise.all([loadDaily(syms).then(() => null), ...want.map((t) => loadIntra(syms, t).then(() => null))]
+      .map((p, i) => p.catch((e) => { console.warn('MA and bands:', e); return i === 0 ? 'day' : want[i - 1].id; })));
+    return res.filter(Boolean);
   }
   // every timeframe's MA and bands for a symbol at `price`, {tf id: bbCore result or null}
   function bandsAll(sym, price) {
@@ -1026,14 +1029,27 @@ export function initStrategies(loadScript, acct) {
     const run = ++setupsRun;
     const tfs = tfsOn();
     if (!tfs.length) { $('sSetups').replaceChildren(); $('sSetupsSt').textContent = 'Turn on a timeframe to see its setups.'; return; }
-    $('sSetupsSt').textContent = `Loading ${tfs.map((t) => t.label).join(', ')} bars for ${syms.length} symbols…`;
-    // the list's symbols on the turned-on timeframes (and daily) only: the tooltips show the others once loaded
-    const [, px] = await Promise.all([loadBands(syms, tfs.map((t) => t.id)), acct.api().latestPrices(syms).catch(() => ({}))]);
+    const px = await acct.api().latestPrices(syms).catch(() => ({}));
     if (run !== setupsRun) return;
-    // each symbol in the group of every setup one of the timeframes shows, the timeframes as badges on its chip
+    // one timeframe at a time, the quickest first (Alpaca counts the minutes in each bar: an hour's bars over a
+    // quarter of a year are the most), the list filled in as each one comes in; the tooltips show the others once loaded
+    const order = [...tfs].sort((a, b) => (a.id === 'day' ? -1 : b.id === 'day' ? 1 : a.min - b.min));
+    const failed = [];
+    for (let i = 0; i < order.length; i++) {
+      $('sSetupsSt').textContent = `Loading ${order[i].label} bars for ${syms.length} symbols (${i + 1} of ${order.length})…`;
+      failed.push(...await loadBands(syms, [order[i].id]));
+      if (run !== setupsRun) return;
+      renderSetups(syms, tfs.filter((t) => order.slice(0, i + 1).includes(t) && !failed.includes(t.id)), px);
+    }
+    const short = syms.filter((x) => tfs.every((t) => !bandsAll(x, px[x])[t.id])).length;
+    const bad = tfs.filter((t) => failed.includes(t.id)).map((t) => t.label);
+    $('sSetupsSt').textContent = [bad.length ? `Could not load the ${bad.join(', ')} bars (Alpaca's rate limit?): they're left out` : '',
+      short ? `${short} symbol${short > 1 ? 's have' : ' has'} too few bars` : ''].filter(Boolean).join(' · ');
+  }
+  // the setups list from what's loaded on timeframes `tfs`: each symbol in the group of every setup one of them shows,
+  // those timeframes as badges on its chip
+  function renderSetups(syms, tfs, px) {
     const rows = syms.map((s) => ({ s, all: bandsAll(s, px[s]) }));
-    const short = rows.filter((r) => tfs.every((t) => !r.all[t.id])).length;
-    $('sSetupsSt').textContent = short ? `${short} symbol${short > 1 ? 's have' : ' has'} too few bars` : '';
     $('sSetups').replaceChildren(...SETUP_ORDER.map(([k, d]) => {
       const list = rows.map((r) => {
         const on = tfs.filter((t) => r.all[t.id] && (k === null ? tfs.every((u) => !r.all[u.id]?.setup) && r.all[t.id] : r.all[t.id].setup === k && r.all[t.id].dir === d));
