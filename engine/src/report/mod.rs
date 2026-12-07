@@ -190,9 +190,10 @@ impl<'a> Tbl<'a> {
 pub fn fm(signed: bool, dp: usize) -> impl Fn(&Cell) -> String {
     move |c: &Cell| money(c.f(), signed, dp)
 }
-/// A dollar amount's uncertainty for ``Tbl::pm``: `±$0.33`; None when there is none.
+/// A dollar amount's uncertainty for ``Tbl::pm``: `±$0.33`; None when there is none or it rounds to 0 (as the
+/// report's re-pricing does).
 pub fn pm_usd(band: Option<f64>, dp: usize) -> Option<String> {
-    band.filter(|b| b.is_finite() && *b > 0.0).map(|b| format!("±${}", util::commas(b, dp)))
+    band.filter(|b| b.is_finite() && *b >= 0.5 * 10f64.powi(-(dp as i32))).map(|b| format!("±${}", util::commas(b, dp)))
 }
 /// A percentage's uncertainty for ``Tbl::pm``, to ``dp`` places: `±4%` (`±<1%` when it rounds to 0); None when
 /// there is none.
