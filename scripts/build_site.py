@@ -1,8 +1,9 @@
 """Assemble the static GitHub Pages site into ./site (or the directory given as argv[1]).
 
 site/
-  index.html, app.js, style.css,     <- web/ (index.html references app.js / style.css with ?v=<build>,
-  strategies.js, engine-worker.js       app.js imports strategies.js and starts engine-worker.js with ?v=<build>)
+  index.html, app.js, style.css,     <- web/ (index.html references app.js / style.css with ?v=<build>, and every
+  strategies.js, engine-worker.js,      script's imports of the others carry ?v=<build>)
+  hours.js, data.js, payoff.js
   engine-<build>.wasm                <- the Rust analysis engine (engine/), compiled to WebAssembly
   manifest.json                      <- {"engine": "<wasm filename>", "build": "<build>"}
   active.json                        <- the most active options underlyings on Cboe's equity options exchanges, for the
@@ -111,12 +112,16 @@ if "'./strategies.js'" not in js:
     sys.exit("app.js no longer imports ./strategies.js")
 if "'./engine-worker.js'" not in js:
     sys.exit("app.js no longer loads ./engine-worker.js")
-app.write_text(js.replace("'./strategies.js'", f"'./strategies.js?v={build}'").replace("'./engine-worker.js'", f"'./engine-worker.js?v={build}'"))
-strat = out / "strategies.js"
-sj = strat.read_text()
-if "'./payoff.js'" not in sj:
+if "'./payoff.js'" not in (out / "strategies.js").read_text():
     sys.exit("strategies.js no longer imports ./payoff.js")
-strat.write_text(sj.replace("'./payoff.js'", f"'./payoff.js?v={build}'"))
+# every page script's imports of the other scripts carry the build, so a module imported from several scripts
+# (hours.js, data.js) is still loaded once, with one shared state
+mods = sorted(p.name for p in out.glob("*.js"))
+for f in mods:
+    src = (out / f).read_text()
+    for m in mods:
+        src = src.replace(f"'./{m}'", f"'./{m}?v={build}'")
+    (out / f).write_text(src)
 (out / "manifest.json").write_text(json.dumps({"engine": name, "build": build, "time": built_at}))
 (out / ".nojekyll").write_text("")
 print(f"site built in {out}: build {build}, {name} ({(out / name).stat().st_size / 1e6:.1f} MB)")

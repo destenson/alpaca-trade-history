@@ -9,6 +9,7 @@ pub mod forecast;
 pub mod fillodds;
 pub mod fullypaid;
 pub mod glossary;
+pub mod hours;
 pub mod interpret;
 pub mod jv;
 pub mod kalman;

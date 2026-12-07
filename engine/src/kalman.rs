@@ -16,10 +16,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Duration, NaiveDate, NaiveTime};
+use chrono::{Duration, NaiveDate};
 use kalman_filters::{EnsembleKalmanFilter, EnsembleKalmanFilterBuilder, KalmanFilterBuilder, NonlinearSystem};
 use serde_json::{json, Value};
 
+use crate::hours;
 use crate::jv;
 use crate::occ::parse_occ;
 use crate::reprice::{self as rp, bs, expiry_time, implied_vol, years};
@@ -179,7 +180,7 @@ fn iv_jump_p(t0: i64, t1: i64) -> f64 {
         return 0.0;
     }
     let (a, b) = (from_ms(t0), from_ms(t1));
-    let open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+    let open = hours::open_time();
     let opened = {
         let (da, db) = (ny_date(&a), ny_date(&b));
         let after_open = |t: &Ts| to_ny(t).time() >= open;
@@ -642,15 +643,11 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 /// squared return (the move since the previous session's last bar counted in its session's first half hour), its
 /// count, and whether it opens a session. None with too few bars.
 fn half_hours(bars: &Value) -> Option<Vec<(bool, f64, f64)>> {
-    let open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
-    let close = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
+    let open = hours::open_time();
     let mut pts: Vec<(Ts, f64)> = jv::arr(Some(bars))
         .iter()
         .filter_map(|b| Some((rp::ts(&jv::s(b, "t"))?, jv::fpos(b, "c")?)))
-        .filter(|(t, _)| {
-            let n = to_ny(t).time();
-            n >= open && n < close
-        })
+        .filter(|(t, _)| hours::in_regular_hours(t))
         .collect();
     pts.sort_by_key(|p| p.0);
     if pts.len() < 21 {

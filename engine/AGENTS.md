@@ -8,6 +8,7 @@
 - `ledger.rs` — activities to events to FIFO lots, closed trades and option combos.
 - `analysis.rs` — assembles every table the report needs from a bundle.
 - `report/` — renders an analysis to self-contained HTML, one module per tab. Charts are Plotly JSON specs whose colours are `var:<token>` strings the browser resolves from CSS custom properties.
+- `hours.rs` — market hours: the NYSE calendar (holidays, early closes) and every session time, the 23/5 overnight session included. A session time anywhere else in the engine is a bug; `web/hours.js` holds the same rules for the page.
 - `reprice.rs` — option prices after the underlying moved but the quotes did not.
 - `orders.rs` — open orders and what each would do if it filled.
 - `fillodds.rs` — Monte Carlo chance an order's limit is reached.

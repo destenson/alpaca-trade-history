@@ -176,7 +176,7 @@ pub fn run(a: &Analysis, m: Option<&Market>, now: &crate::util::Ts) -> Option<Fo
             };
             legs.push(Leg { und: s, spot, qty: p.qty, mult, opt });
         }
-        let close_of: Vec<crate::util::Ts> = dates.iter().map(|d| util::from_ny(*d, 16, 0, 0)).collect();
+        let close_of: Vec<crate::util::Ts> = dates.iter().map(|d| crate::hours::regular_close(*d)).collect();
         draws
             .iter()
             .map(|p| {

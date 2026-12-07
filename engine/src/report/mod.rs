@@ -787,11 +787,7 @@ impl<'a> Report<'a> {
 
     /// The trading day after today (weekends and NYSE holidays skipped).
     pub fn next_session(&self) -> NaiveDate {
-        let mut d = self.today() + chrono::Duration::days(1);
-        while !crate::reprice::is_trading_day(d) {
-            d += chrono::Duration::days(1);
-        }
-        d
+        crate::hours::next_trading_day(self.today())
     }
 
     /// Trading sessions left to expiration `exp`: 0 on expiration day (or after), 1 when it expires at the
@@ -801,7 +797,7 @@ impl<'a> Report<'a> {
         let mut n = 0;
         while d < exp {
             d += chrono::Duration::days(1);
-            if crate::reprice::is_trading_day(d) {
+            if crate::hours::is_trading_day(d) {
                 n += 1;
             }
         }
@@ -816,7 +812,7 @@ impl<'a> Report<'a> {
         let mut n = 0;
         while d < today {
             d += chrono::Duration::days(1);
-            if crate::reprice::is_trading_day(d) {
+            if crate::hours::is_trading_day(d) {
                 n += 1;
             }
         }
@@ -915,7 +911,7 @@ impl<'a> Report<'a> {
             if !rp::is_trading_day(d) {
                 continue;
             }
-            let dt = rp::trading_days(&m.valuation, &util::from_ny(d, 16, 0, 0)) / rp::TRADING_DAYS;
+            let dt = rp::trading_days(&m.valuation, &crate::hours::regular_close(d)) / rp::TRADING_DAYS;
             if dt >= first - 0.5 / rp::TRADING_DAYS {     // expiration day: the expiration curve
                 break;
             }
@@ -1094,7 +1090,7 @@ impl<'a> Report<'a> {
         // today, the next trading day and market holidays (NY), for the web app's DTE badges and order warnings
         let hol: Vec<String> = (0..800)
             .map(|k| self.today() + chrono::Duration::days(k))
-            .filter(|d| d.weekday().number_from_monday() <= 5 && !crate::reprice::is_trading_day(*d))
+            .filter(|d| d.weekday().number_from_monday() <= 5 && !crate::hours::is_trading_day(*d))
             .map(|d| format!("\"{}\"", d))
             .collect();
         let days = format!("<script type=\"application/json\" id=\"exp-days\">{{\"today\":\"{}\",\"next\":\"{}\",\"holidays\":[{}]}}</script>", self.today(), self.next_session(), hol.join(","));

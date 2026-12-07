@@ -5,8 +5,9 @@
 use chrono::{Duration, NaiveDate};
 
 use crate::orders::PendingOrder;
+use crate::hours;
 use crate::reprice::{self as rp, Market};
-use crate::util::{self, from_ny, ny_date};
+use crate::util::{self, ny_date};
 
 pub const SESSION: f64 = 6.5 / 24.0;
 pub const STEPS: usize = 13;
@@ -69,7 +70,7 @@ pub fn sessions_until(start: &util::Ts, end_day: NaiveDate) -> usize {
     let mut d = ny_date(start);
     let mut n = 0;
     while d <= end_day {
-        if rp::is_trading_day(d) {
+        if hours::is_trading_day(d) {
             n += 1;
         }
         d += Duration::days(1);
@@ -92,8 +93,8 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
     let t0 = market.valuation;
     let mut first = 1.0;
     if market.is_open {
-        let close = from_ny(ny_date(&t0), 16, 0, 0);
-        first = (util::secs(&t0, &close) / (6.5 * 3600.0)).max(0.02);
+        let close = hours::regular_close(ny_date(&t0));
+        first = (util::secs(&t0, &close) / (hours::REGULAR_HOURS * 3600.0)).max(0.02);
     }
     let gtc = po.tif.to_lowercase() == "gtc";
     let mut last_day = legs.iter().map(|l| l.model.as_ref().unwrap().expiry).min().unwrap();

@@ -4,13 +4,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
+use chrono::{Datelike, Duration, NaiveDate};
 use serde_json::Value;
 
+use crate::hours;
 use crate::jv;
 use crate::occ::parse_occ;
 use crate::optmath::bs_price;
-use crate::util::{self, from_ny, from_ny_naive, ny_date, to_ny, Ts};
+pub use crate::hours::{expiry_time, is_trading_day, next_open, nyse_holidays};
+use crate::util::{self, ny_date, to_ny, Ts};
 
 pub const R: f64 = 0.04;
 pub const TRADING_DAYS: f64 = 252.0;
@@ -19,79 +21,6 @@ pub const WIDE: f64 = 1.0;
 
 pub fn ts(s: &str) -> Option<Ts> {
     util::parse_ts(s)
-}
-
-pub fn expiry_time(d: NaiveDate) -> Ts {
-    from_ny(d, 16, 0, 0)
-}
-
-// ---------------------------------------------------------------------------------- calendar
-fn easter(y: i32) -> NaiveDate {
-    let (a, b, c) = (y % 19, y / 100, y % 100);
-    let (d, e) = (b / 4, b % 4);
-    let g = (8 * b + 13) / 25;
-    let h = (19 * a + b - d - g + 15) % 30;
-    let (i, k) = (c / 4, c % 4);
-    let l = (32 + 2 * e + 2 * i - h - k) % 7;
-    let m = (a + 11 * h + 22 * l) / 451;
-    let month = (h + l - 7 * m + 114) / 31;
-    NaiveDate::from_ymd_opt(y, month as u32, ((h + l - 7 * m + 114) % 31 + 1) as u32).unwrap()
-}
-
-fn nth_weekday(y: i32, month: u32, wd: u32, n: u32) -> NaiveDate {
-    let d = NaiveDate::from_ymd_opt(y, month, 1).unwrap();
-    let off = (wd + 7 - d.weekday().num_days_from_monday()) % 7;
-    d + Duration::days((off + 7 * (n - 1)) as i64)
-}
-
-fn last_weekday(y: i32, month: u32, wd: u32) -> NaiveDate {
-    let next = if month == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, month + 1, 1) }.unwrap();
-    let d = next - Duration::days(1);
-    d - Duration::days(((d.weekday().num_days_from_monday() + 7 - wd) % 7) as i64)
-}
-
-fn observed(d: NaiveDate) -> NaiveDate {
-    match d.weekday() {
-        Weekday::Sat => d - Duration::days(1),
-        Weekday::Sun => d + Duration::days(1),
-        _ => d,
-    }
-}
-
-pub fn nyse_holidays(y: i32) -> Vec<NaiveDate> {
-    let ymd = |m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-    let mut hs = vec![
-        nth_weekday(y, 1, 0, 3),
-        nth_weekday(y, 2, 0, 3),
-        easter(y) - Duration::days(2),
-        last_weekday(y, 5, 0),
-        observed(ymd(7, 4)),
-        nth_weekday(y, 9, 0, 1),
-        nth_weekday(y, 11, 3, 4),
-        observed(ymd(12, 25)),
-    ];
-    if ymd(1, 1).weekday() != Weekday::Sat {
-        hs.push(observed(ymd(1, 1)));
-    }
-    if y >= 2022 {
-        hs.push(observed(ymd(6, 19)));
-    }
-    hs
-}
-
-thread_local! {
-    static HOL: std::cell::RefCell<HashMap<i32, Vec<NaiveDate>>> = std::cell::RefCell::new(HashMap::new());
-}
-
-pub fn is_trading_day(d: NaiveDate) -> bool {
-    if d.weekday().num_days_from_monday() >= 5 {
-        return false;
-    }
-    HOL.with(|h| {
-        let mut h = h.borrow_mut();
-        let v = h.entry(d.year()).or_insert_with(|| nyse_holidays(d.year()));
-        !v.contains(&d)
-    })
 }
 
 /// Trading days between two instants: each non-holiday weekday counts its 24 hours.
@@ -238,17 +167,6 @@ impl Market {
     }
 }
 
-pub fn next_open(now: &Ts) -> Ts {
-    let d = to_ny(now);
-    let mut cand = d.date().and_time(NaiveTime::from_hms_opt(9, 30, 0).unwrap());
-    if d >= cand {
-        cand += Duration::days(1);
-    }
-    while !is_trading_day(cand.date()) {
-        cand += Duration::days(1);
-    }
-    from_ny_naive(cand)
-}
 
 pub fn market_state(
     clock: Option<&Value>,
@@ -265,8 +183,7 @@ pub fn market_state(
         jv::truthy(clock.get("is_open"))
     } else {
         let d = to_ny(&now);
-        let t = d.time();
-        d.weekday().num_days_from_monday() < 5 && t >= NaiveTime::from_hms_opt(9, 30, 0).unwrap() && t < NaiveTime::from_hms_opt(16, 0, 0).unwrap()
+        d.weekday().num_days_from_monday() < 5 && hours::in_regular_hours(&now)
     };
     let valuation = if is_open { now } else { jv::opt_s(clock, "next_open").and_then(|s| ts(&s)).unwrap_or_else(|| next_open(&now)) };
     let snaps = jv::obj(stock_snapshots);
@@ -283,7 +200,7 @@ pub fn market_state(
                 u.close = jv::fpos(bar, "c");
                 if u.close.is_some() {
                     if let Some(t) = ts(&jv::s(bar, "t")) {
-                        u.close_time = Some(from_ny(ny_date(&t), 16, 0, 0));
+                        u.close_time = Some(hours::regular_close(ny_date(&t)));
                     }
                 }
             }
@@ -621,6 +538,7 @@ pub fn quote_times(snapshots: &Value) -> HashMap<String, Ts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::from_ny;
     #[test]
     fn calendar() {
         assert!(!is_trading_day(util::date_ymd(2026, 11, 26))); // Thanksgiving
@@ -681,15 +599,10 @@ mod tests {
 pub fn realized_vol(bars: &Value) -> Option<f64> {
     // regular-session bars only: thin pre/after-hours prints add noise, and the overnight move still
     // shows up as the return from one session's last bar to the next session's first
-    let open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
-    let close = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
     let mut pts: Vec<(Ts, f64)> = jv::arr(Some(bars))
         .iter()
         .filter_map(|b| Some((ts(&jv::s(b, "t"))?, jv::fpos(b, "c")?)))
-        .filter(|(t, _)| {
-            let n = to_ny(t).time();
-            n >= open && n < close
-        })
+        .filter(|(t, _)| hours::in_regular_hours(t))
         .collect();
     pts.sort_by_key(|p| p.0);
     if pts.len() < 21 {

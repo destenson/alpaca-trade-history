@@ -7,6 +7,9 @@
 import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
+import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE } from './hours.js';
+export { expClose };
+
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
 const PLOTLY_SRI = 'sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7';
 const PICK_KEY = 'alpaca-analyzer.strategies.pick';
@@ -149,13 +152,12 @@ export function impliedVol(price, s, k, t, right) {
   }
   return (lo + hi) / 2;
 }
-const nyDay = (ms) => new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
-const nyMin = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number); return (h % 24) * 60 + m; };
-// Extended-hours session: 4:00 to 20:00 New York time (pre-market, regular hours and after hours)
-const EXT_OPEN = 4 * 60, EXT_CLOSE = 20 * 60;
-const inExt = (ms) => { const m = nyMin(ms); return m >= EXT_OPEN && m < EXT_CLOSE; };
-/** Low and high of each New York day's extended-hours session (4:00-20:00) over the last week, per symbol,
- *  from 5-minute bars (from the header's Feed, see Alpaca.stockBars): {symbol: {day: [low, high]}}. */
+// A trading day's stock sessions (hours.js): the overnight session from 20:00 the evening before, pre-market,
+// regular hours and after hours to 20:00; `sessionDay` is the trading day a print counts toward (null when nothing
+// trades then)
+const sessionDay = (ms) => (stockLive(ms) ? tradingDayOf(ms) : null);
+/** Low and high of each trading day's stock sessions (overnight from 20:00 the evening before, to 20:00) over the
+ *  last week, per symbol, from 5-minute bars (from the header's Feed, see Alpaca.stockBars): {symbol: {day: [low, high]}}. */
 export async function sessionHiLo(api, data, symbols, since = null) {
   const out = {};
   if (!symbols.length) return out;
@@ -164,33 +166,37 @@ export async function sessionHiLo(api, data, symbols, since = null) {
   for (const [sym, bars] of Object.entries(raw)) {
     const days = {};
     for (const b of bars) {
-      const t = Date.parse(b.t);
-      if (!Number.isFinite(t) || !inExt(t) || !(b.l > 0) || !(b.h > 0)) continue;
-      const d = nyDay(t), r = days[d];
+      const t = Date.parse(b.t), d = Number.isFinite(t) ? sessionDay(t) : null;
+      if (!d || !(b.l > 0) || !(b.h > 0)) continue;
+      const r = days[d];
       days[d] = r ? [Math.min(r[0], b.l), Math.max(r[1], b.h)] : [b.l, b.h];
     }
     out[sym] = days;
   }
   return out;
 }
-/** The underlying's range over the last day, [low, high]: the latest extended-hours session (4:00-20:00 New
- *  York) and, while one is trading, the current session too. `days` is the symbol's sessionHiLo entry;
- *  `snap` its stock snapshot, whose latest trade and minute bar cover the minutes the bars don't reach yet. */
-export function dayRange(days, snap, now = Date.now()) {
-  const today = nyDay(now);
-  const live = [];        // today's prints from the snapshot (inside the extended-hours session)
-  const tr = snap?.latestTrade, mb = snap?.minuteBar;
-  if (tr?.p > 0 && Date.parse(tr.t) && nyDay(Date.parse(tr.t)) === today && inExt(Date.parse(tr.t))) live.push([tr.p, tr.p]);
-  if (mb?.l > 0 && mb?.h > 0 && Date.parse(mb.t) && nyDay(Date.parse(mb.t)) === today && inExt(Date.parse(mb.t))) live.push([mb.l, mb.h]);
+/** The underlying's range over the last day, [low, high]: the latest trading day's sessions (overnight from 20:00
+ *  the evening before, to 20:00) and, while one is trading, the current day's too. `days` is the symbol's
+ *  sessionHiLo entry; `snaps` its stock snapshot or snapshots (default and overnight feeds), whose latest trades
+ *  and minute bars cover the minutes the bars don't reach yet. */
+export function dayRange(days, snaps, now = Date.now()) {
+  const today = tradingDayOf(now), cur = sessionDay(now);
+  const live = [];        // the current trading day's prints from the snapshots
+  const inCur = (t) => t && cur && sessionDay(Date.parse(t)) === cur;
+  for (const snap of [snaps].flat()) {
+    const tr = snap?.latestTrade, mb = snap?.minuteBar;
+    if (tr?.p > 0 && inCur(tr.t)) live.push([tr.p, tr.p]);
+    if (mb?.l > 0 && mb?.h > 0 && inCur(mb.t)) live.push([mb.l, mb.h]);
+  }
   const ds = Object.keys(days || {}).filter((d) => d <= today).sort();
-  const open = inExt(now) && (ds.includes(today) || live.length > 0);
+  const open = !!cur && (ds.includes(cur) || live.length > 0);
   let use;
   if (open) {
-    const prev = ds.filter((d) => d < today).pop();
-    use = [...(prev ? [days[prev]] : []), ...(days[today] ? [days[today]] : []), ...live];
+    const prev = ds.filter((d) => d < cur).pop();
+    use = [...(prev ? [days[prev]] : []), ...(days[cur] ? [days[cur]] : []), ...live];
   } else {
     const last = ds.pop();
-    use = last ? [days[last], ...(last === today ? live : [])] : [];
+    use = last ? [days[last]] : [];
   }
   if (!use.length) return null;
   return [Math.min(...use.map((r) => r[0])), Math.max(...use.map((r) => r[1]))];
@@ -266,7 +272,7 @@ export function bbCore(c, price = null) {
 /** bbCore on daily closes (`bars`: [{t, c}], any order), completed sessions only: today's bar is left out until
  *  4:00 PM New York. */
 export function bollinger(bars, price = null, now = Date.now()) {
-  const today = nyDay(now), done = nyMin(now) >= 960;
+  const today = nyDay(now), done = nyMin(now) >= REGULAR_CLOSE;
   const c = [...new Map((bars || []).map((b) => [nyDay(Date.parse(b.t)), +b.c]).filter(([d, v]) => d && v > 0 && (d < today || (d === today && done)))).entries()]
     .sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((x) => x[1]);
   return bbCore(c, price);
@@ -332,11 +338,7 @@ export function bandsTxt(b, label = 'Daily', ctx = {}) {
   const ch = (t) => (BB_CHANGES ? t : '');
   return `${label} · MA ${usd(b.ma)}${ch(` (${sgn(b.dMa, 2)}σ/bar)`)} · bands ${usd(b.lo)}–${usd(b.hi)}${ch(`, ${b.widening ? 'widening' : 'narrowing'}`)} · ${pos}${ch(` (last bar ${sgn(b.dz, 1)}σ)`)} · ${tr}${w}${set}`;
 }
-/** Expiration close (16:00 New York) of an expiration date, as a time. */
-export function expClose(exp) {
-  const noon = Date.parse(exp + 'T12:00:00Z');
-  return noon + (16 * 60 - nyMin(noon)) * 6e4;
-}
+// expClose: an expiration date's close, 16:00 New York (hours.js)
 /** Model value of every contract of one expiration (`quotes` gains model, miv, msrc): Black-Scholes at the
  *  stock price `spot` now, with the volatility its last trade implies when that trade was in the latest
  *  session `mb.session` (solved at the stock's price in that trade's minute, from `mb.bars`, [time, close]
@@ -547,7 +549,7 @@ const store = { get(k) { try { return localStorage.getItem(k); } catch (_) { ret
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* storage unavailable */ } } };
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const addDays = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
-const dteOf = (exp) => Math.max(0, Math.round((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5));
+const dteOf = (exp) => Math.max(0, Math.round((expClose(exp) - Date.now()) / 864e5));
 const expLabel = (exp) => {
   const d = new Date(exp + 'T12:00:00Z');
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: d.getUTCFullYear() !== new Date().getUTCFullYear() ? 'numeric' : undefined, timeZone: 'UTC' }) + ` (${dteOf(exp)} d)`;
@@ -559,7 +561,7 @@ const el = (tag, attrs = {}, ...kids) => {
   return e;
 };
 
-// DTE in trading sessions, from the report's today and market holidays (#exp-days): 0 on expiration day,
+// DTE in trading sessions, from the report's today (#exp-days) and the NYSE calendar (hours.js): 0 on expiration day,
 // 1 when it expires at the next session's close (weekends and NYSE holidays skipped). null before a report.
 export function expDays() {
   try { return JSON.parse(document.getElementById('exp-days')?.textContent || 'null'); } catch (_) { return null; }
@@ -567,15 +569,7 @@ export function expDays() {
 export function sessionsTo(exp) {
   const d = expDays();
   if (!d || !exp) return null;
-  const hol = new Set(d.holidays || []);
-  const end = Date.parse(exp + 'T12:00:00Z');
-  let t = Date.parse(d.today + 'T12:00:00Z'), n = 0;
-  while (t < end) {
-    t += 864e5;
-    const day = new Date(t), wd = day.getUTCDay();
-    if (wd !== 0 && wd !== 6 && !hol.has(day.toISOString().slice(0, 10))) n++;
-  }
-  return n;
+  return tradingDaysBetween(d.today, exp);
 }
 // the DTE<n> badge of an open option position or order (red at 0, brown at 1), as the report shows it
 export function dteBadge(exp) {
@@ -707,9 +701,7 @@ export function initStrategies(loadScript, acct) {
     }
     if (!clockUntil || now >= Date.parse(clockUntil)) return null;
     // the 15 minutes after a close (regular or early) still move: the indicative feed runs 15 minutes late
-    const [h, m] = new Date(now).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number);
-    const min = (h % 24) * 60 + m;
-    if ((min >= 960 && min < 975) || (min >= 780 && min < 795)) return null;
+    if (justClosed(now)) return null;
     return clockUntil;
   }
   const closedChains = new Map();    // 'und exp' -> { until, feed, q } downloaded after the close
@@ -720,10 +712,11 @@ export function initStrategies(loadScript, acct) {
     const until = await closedUntil();
     const kept = closedChains.get(`${und} ${exp}`);
     if (until && kept?.until === until) { st.feed = kept.feed; return copyQuotes(kept.q); }
-    const url = `${acct.data}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
-    let rows;
-    try { rows = await getAll(url, { expiration_date: exp, limit: 1000 }, 'snapshots'); st.feed = undefined; }
-    catch (e) { rows = await getAll(url, { expiration_date: exp, limit: 1000, feed: 'indicative' }, 'snapshots'); st.feed = 'indicative'; }
+    const api = acct.api();
+    if (!api) throw new Error('no account keys in this tab: refresh the report first');
+    const chain = await api.optionChain(und, exp);     // the shared cache (data.js): the report's own download when it has one
+    st.feed = chain.feed;
+    const rows = Object.entries(chain.rows);
     const q = {};
     for (const [sym, s] of rows) {
       const bid = +s?.latestQuote?.bp, ask = +s?.latestQuote?.ap;
@@ -764,12 +757,12 @@ export function initStrategies(loadScript, acct) {
   // the stock's range over the last day (dayRange), shaded on the chart: after loadSpot, for its snapshot
   async function loadRange(und) {
     const hl = await sessionHiLo(acct.api(), acct.data, [und]);
-    return dayRange(hl[und], lastSnap?.und === und ? lastSnap.snap : null);
+    return dayRange(hl[und], lastSnap?.und === und ? lastSnap.snaps : null);
   }
   async function loadSpot(und) {
     const api = acct.api();
     const books = await Promise.all([api.stockSnapshots([und]), api.stockSnapshots([und], 'overnight')].map((p) => p.catch(() => ({}))));
-    lastSnap = { und, snap: books[0]?.[und] || null };
+    lastSnap = { und, snaps: books.map((b) => b?.[und] || null) };
     let best = null;
     for (const b of books) { const tr = b?.[und]?.latestTrade; if (tr?.p > 0 && (!best || Date.parse(tr.t) > Date.parse(best.t))) best = tr; }
     if (best) return +best.p;
@@ -789,11 +782,10 @@ export function initStrategies(loadScript, acct) {
     const api = acct.api();
     const start = new Date(more ? c.at - 20 * 6e4 : Date.now() - 6 * 864e5).toISOString();
     const raw = (await api.stockBars([und], '1Min', start).catch(() => ({ bars: {} }))).bars[und] || [];
-    const fresh = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && nyMin(t) >= 570 && nyMin(t) < 960);
+    const fresh = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && inRegularHours(t));
     const bars = [...new Map([...(more ? c.bars : []), ...fresh]).entries()].sort((a, b) => a[0] - b[0]);
     const session = bars.length ? nyDay(bars[bars.length - 1][0]) : null;
-    const m = nyMin(Date.now());
-    const settled = until && !((m >= 960 && m < 980) || (m >= 780 && m < 800));
+    const settled = until && !justClosed(Date.now(), 20);
     st.mbars = { und, at: Date.now(), session, until: settled ? until : null, bars: bars.filter(([t]) => nyDay(t) === session) };
     return st.mbars;
   }
@@ -822,24 +814,14 @@ export function initStrategies(loadScript, acct) {
     }
     for (const s of syms) clOf(s).dayBars = dbars.get(s)?.bars || [];
   }
-  // the regular sessions of the last 100 days, [{open, close}] in ms (Alpaca's calendar), kept for an hour
-  let calP = null, calAt = 0;
-  const nyAt = (d, hm) => {
-    const [h, m] = hm.split(':').map(Number);
-    let t = Date.parse(`${d}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`) + 5 * 36e5;
-    let diff = h * 60 + m - nyMin(t);
-    if (diff > 720) diff -= 1440; else if (diff < -720) diff += 1440;
-    return t + diff * 6e4;
-  };
+  // the regular sessions of the last 100 days, [{open, close}] in ms (the NYSE calendar in hours.js: 9:30 to 16:00,
+  // 13:00 on early-close days), those that have opened
   async function sessions() {
-    if (!calP || Date.now() - calAt > 3600e3) {
-      calAt = Date.now();
-      const api = acct.api();
-      calP = api.get(`${api.base}/v2/calendar`, { start: new Date(Date.now() - 100 * 864e5).toISOString().slice(0, 10), end: todayISO() })
-        .then((list) => (Array.isArray(list) ? list : []).map((d) => ({ open: nyAt(d.date, d.open), close: nyAt(d.date, d.close) })))
-        .catch((e) => { calP = null; throw e; });
+    const out = [], now = Date.now();
+    for (let d = new Date(now - 100 * 864e5).toISOString().slice(0, 10), end = todayISO(); d <= end; d = addDays(d, 1)) {
+      if (isTradingDay(d)) out.push({ open: nyAt(d, '09:30'), close: sessionClose(d) });
     }
-    return (await calP).filter((x) => x.open <= Date.now());
+    return out.filter((x) => x.open <= now);
   }
   // a timeframe's raw bars by feed and symbol, those over 20 minutes old (settled on any feed) kept: each download
   // asks only for the bars from the last one kept on

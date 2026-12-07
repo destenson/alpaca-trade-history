@@ -3,6 +3,8 @@
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
+import * as data from './data.js';
+import { nyDay as nyDayOf, nyMin as nyMinOf, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -165,18 +167,10 @@ async function clearCache() {
   } catch (e) { /* IndexedDB unavailable */ }
 }
 
-// Is anything trading right now? Regular 9:30-16:00 is covered by the clock; pre-market (4:00), after
-// hours (to 20:00) and the overnight session (Sun-Thu 20:00 -> 4:00) can still move stock prices while
-// option quotes are frozen. Friday 20:00 -> Sunday 20:00 ET nothing trades.
-function stockSessionLive(now = new Date()) {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short',
-    hour: 'numeric', hour12: false }).formatToParts(now).map((x) => [x.type, x.value]));
-  const h = +p.hour % 24, d = p.weekday;
-  if (d === 'Sat') return false;
-  if (d === 'Sun') return h >= 20;
-  if (d === 'Fri') return h < 20;
-  return true;
-}
+// Is anything trading right now? Any stock session (hours.js): pre-market, regular, after hours and the 23/5
+// overnight session can move stock prices while option quotes are frozen. Friday 20:00 -> Sunday 20:00 ET (and
+// around holidays) nothing trades.
+const stockSessionLive = (now = new Date()) => stockLive(+now);
 
 // ------------------------------------------------------------------------ progress UI
 let currentStep = null;
@@ -203,6 +197,7 @@ class Alpaca {
     this.headers = key || secret ? { 'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret, Accept: 'application/json' }
       : { Accept: 'application/json' };
     this.calls = 0;         // requests made, shown in the refresh status
+    this.dataKey = `${env}|${key || ''}`;   // whose market-data cache (data.js) this client reads
   }
 
   async get(url, params = {}) {
@@ -262,7 +257,7 @@ class Alpaca {
     return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc', after });
   }
   positions() { return this.get(`${this.base}/v2/positions`); }
-  clock() { return this.get(`${this.base}/v2/clock`); }
+  clock() { return data.clock(this, () => this.get(`${this.base}/v2/clock`)); }
   openOrders() { return this.get(`${this.base}/v2/orders?status=open&nested=true&limit=500&direction=desc`); }
 
   async activities(after) {
@@ -313,8 +308,12 @@ class Alpaca {
   // `timeframe`: Alpaca's (1Min, 5Min, 1Day, ...); `start` ISO; `adjustment` 'raw': the prices that actually traded.
   // Returns {bars: {symbol: [raw bar]} in time order, end: the time (ms) the bars reach}. A chunk of 50 symbols that
   // fails is retried a symbol at a time, skipping the ones that fail (one bad symbol fails the whole request).
-  async stockBars(symbols, timeframe, start, { adjustment, end: until } = {}) {
-    const now = Date.now(), sipEnd = Math.min(until ?? now, now - 16 * 60e3), mode = FEED.mode;
+  // Every request goes through the shared market-data cache (data.js), which downloads with fetchBars.
+  stockBars(symbols, timeframe, start, opts = {}) {
+    return data.stockBars(this, (...a) => this.fetchBars(...a), FEED.mode, symbols, timeframe, start, opts);
+  }
+  async fetchBars(symbols, timeframe, start, { adjustment, end: until } = {}) {
+    const now = Date.now(), sipEnd = Math.min(until ?? now, now - SIP_DELAY_MS), mode = FEED.mode;
     const pull = async (feedName, endMs, startOf = () => start, syms = symbols) => {
       const out = {};
       const chunk = async (list, st0) => {
@@ -379,7 +378,7 @@ class Alpaca {
   // them since February 2024. `starts`: symbol -> ISO start.
   async optionBars(starts) {
     const out = {};
-    const end = iso(new Date(Date.now() - 16 * 60e3));
+    const end = iso(new Date(Date.now() - SIP_DELAY_MS));
     const syms = Object.keys(starts).sort((a, b) => starts[a].localeCompare(starts[b]));
     const fetchChunk = async (chunk) => {
       const params = { symbols: chunk.join(','), timeframe: '1Day', start: starts[chunk[0]], end, limit: 10000 };
@@ -398,7 +397,11 @@ class Alpaca {
     return out;
   }
 
-  async optionSnapshots(symbols) {
+  // option snapshots by contract, through the shared cache (data.js): unchanged while the options market is closed
+  optionSnapshots(symbols) {
+    return data.snapshots(this, 'option', symbols, (list) => this.fetchOptionSnapshots(list), data.optionsSettled);
+  }
+  async fetchOptionSnapshots(symbols) {
     const out = {};
     for (let i = 0; i < symbols.length; i += 100) {
       const syms = symbols.slice(i, i + 100).join(',');
@@ -415,7 +418,12 @@ class Alpaca {
 
   // Raw stock snapshots (latest trade with time/size/conditions + daily bar). `feed` 'overnight' needs a
   // market-data subscription; without one it just comes back empty.
-  async stockSnapshots(symbols, feed) {
+  // (through the shared cache, data.js: unchanged while no stock session trades)
+  stockSnapshots(symbols, feed) {
+    const book = feed || (FEED.mode === 'iex' ? 'iex' : 'default');
+    return data.snapshots(this, `stock ${book}`, symbols, (list) => this.fetchStockSnapshots(list, feed), data.stocksSettled);
+  }
+  async fetchStockSnapshots(symbols, feed) {
     const out = {};
     for (let i = 0; i < symbols.length; i += 100) {
       const syms = symbols.slice(i, i + 100).join(',');
@@ -432,23 +440,39 @@ class Alpaca {
     return out;
   }
 
+  // the latest price of each symbol, from its stock snapshot (the same one stockSnapshots gets)
   async latestPrices(symbols) {
     const out = {};
-    for (let i = 0; i < symbols.length; i += 100) {
-      let r;
-      try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: symbols.slice(i, i + 100).join(','), feed: FEED.mode === 'iex' ? 'iex' : undefined }); }
-      catch (e) {
-        try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: symbols.slice(i, i + 100).join(','), feed: 'iex' }); }
-        catch (_) { continue; }
-      }
-      for (const [s, snap] of Object.entries(r || {})) {
-        // extended-hours prints (condition T/U) can sit far from the session close on thin books
-        const ext = (snap?.latestTrade?.c || []).some((c) => c === 'T' || c === 'U');
-        const px = (ext ? snap?.dailyBar?.c : null) ?? snap?.latestTrade?.p ?? snap?.dailyBar?.c;
-        if (px) out[s] = px;
-      }
+    for (const [s, snap] of Object.entries(await this.stockSnapshots(symbols))) {
+      // extended-hours prints (condition T/U) can sit far from the session close on thin books
+      const ext = (snap?.latestTrade?.c || []).some((c) => c === 'T' || c === 'U');
+      const px = (ext ? snap?.dailyBar?.c : null) ?? snap?.latestTrade?.p ?? snap?.dailyBar?.c;
+      if (px) out[s] = px;
     }
     return out;
+  }
+
+  // One expiration's option chain snapshots (`range`: {gte, lte} strikes, optional), through the shared cache
+  // (data.js): {rows: {contract: snapshot}, feed: undefined (OPRA) or 'indicative'}. The account's own feed when it
+  // has one, else the indicative feed; throws when neither answers.
+  optionChain(und, exp, range = null) {
+    return data.optionChain(this, und, exp, range, async () => {
+      const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
+      let err;
+      for (const feed of [undefined, 'indicative']) {
+        try {
+          const rows = {}, params = { expiration_date: exp, limit: 1000, feed, strike_price_gte: range?.gte, strike_price_lte: range?.lte };
+          for (let i = 0; i < 20; i++) {
+            const r = await this.get(url, params);
+            Object.assign(rows, r?.snapshots || {});
+            if (!r?.next_page_token) break;
+            params.page_token = r.next_page_token;
+          }
+          return { rows, feed };
+        } catch (e) { err = e; }
+      }
+      throw err;
+    });
   }
 }
 
@@ -605,8 +629,7 @@ async function addFairValueData(api, b, prev, barStart) {
 // next open (the bars again at most once a minute while the session's last ones may still be missing: free
 // plans can't query the latest 15 minutes). While it's open: the bars once a minute, and for a leg with no
 // trade yet today only the strikes within 5% of its own, every 5 minutes.
-const nyDayOf = (ms) => new Date(ms).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
-const nyMinOf = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour12: false }).split(':').map(Number); return (h % 24) * 60 + m; };
+// nyDayOf, nyMinOf: New York day and minute of an instant (hours.js)
 async function lastTradeData(api, clock, optSyms, prev, snaps) {
   const p = prev?.last_trades;
   if (!clock) return p || null;
@@ -633,7 +656,7 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
   if (needBars) {
     // after the first download, only the minutes since the last one (less the 16 minutes free plans can't see yet)
     const start = iso(new Date(same && barsAt ? barsAt - 20 * 6e4 : now - (open ? 1 : 6) * 864e5));
-    let raw = {}, end = new Date(now - 16 * 6e4);
+    let raw = {}, end = new Date(now - SIP_DELAY_MS);
     try { const r = await api.stockBars(unds, '1Min', start); raw = r.bars; end = new Date(r.end); } catch (_) { raw = {}; }
     const had = bars;
     bars = {};
@@ -641,11 +664,11 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
     for (const sym of new Set([...Object.keys(had), ...Object.keys(raw)])) {
       const byT = new Map([...(had[sym] || []), ...(raw[sym] || [])].map((b) => [Date.parse(b.t), b]));
       const rows = [...byT.values()];
-      const reg = rows.map((b) => [Date.parse(b.t), +b.c]).filter(([t, c]) => Number.isFinite(t) && c > 0 && nyMinOf(t) >= 570 && nyMinOf(t) < 960).sort((a, b) => a[0] - b[0]);
+      const reg = rows.map((b) => [Date.parse(b.t), +b.c]).filter(([t, c]) => Number.isFinite(t) && c > 0 && inRegularHours(t)).sort((a, b) => a[0] - b[0]);
       if (!reg.length) continue;
       const session = nyDayOf(reg[reg.length - 1][0]);
       bars[sym] = reg.filter(([t]) => nyDayOf(t) === session).map(([t, c]) => ({ t: new Date(t).toISOString(), c }));
-      if (nyDayOf(end.getTime()) === session && nyMinOf(end.getTime()) < 960) complete = false;
+      if (nyDayOf(end.getTime()) === session && nyMinOf(end.getTime()) < REGULAR_CLOSE) complete = false;
     }
     barsAt = now;
   }
@@ -657,20 +680,11 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
     if (open) for (const x of untraded) { const m = OCC.exec(x), k = +m[4] / 1000; jobs.push([m[1], `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, k * 0.95, k * 1.05]); }
     else for (const und of unds) for (const exp of exps[und]) jobs.push([und, exp]);
     for (const [und, exp, lo, hi] of jobs) {
-      const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
-      for (const feed of [undefined, 'indicative']) {
-        try {
-          const params = { expiration_date: exp, limit: 1000, feed, strike_price_gte: lo?.toFixed(2), strike_price_lte: hi?.toFixed(2) };
-          for (let i = 0; i < 20; i++) {
-            const r = await api.get(url, params);
-            for (const [sym, sn] of Object.entries(r.snapshots || {})) {
-              if (sn?.latestTrade?.p > 0 && sn.latestTrade.t) trades[sym] = { p: +sn.latestTrade.p, t: sn.latestTrade.t };
-            }
-            if (!r.next_page_token) break;
-            params.page_token = r.next_page_token;
-          }
-          break;
-        } catch (_) { /* try the indicative feed, else leave these strikes out */ }
+      let rows = {};
+      try { rows = (await api.optionChain(und, exp, lo == null ? null : { gte: lo.toFixed(2), lte: hi.toFixed(2) })).rows; }
+      catch (_) { /* neither feed answered: leave these strikes out */ }
+      for (const [sym, sn] of Object.entries(rows)) {
+        if (sn?.latestTrade?.p > 0 && sn.latestTrade.t) trades[sym] = { p: +sn.latestTrade.p, t: sn.latestTrade.t };
       }
     }
     tradesAt = now;
@@ -683,8 +697,7 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
 // to 16:15). null while the market is open or the clock is unknown.
 function closingQuotesFrom(clock, now = Date.now(), settle = 15) {
   if (!clock || clock.is_open || !clock.next_open) return null;
-  const m = nyMinOf(now);
-  if ((m >= 16 * 60 && m < 16 * 60 + settle) || (m >= 13 * 60 && m < 13 * 60 + settle)) return null;   // regular and early closes
+  if (justClosed(now, settle)) return null;   // regular and early closes
   return clock.next_open;
 }
 // The saved option quotes are the closing quotes of the session the market is still closed after.
@@ -746,14 +759,16 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   return out;
 }
 
-// The option underlyings' range over the last day (the latest extended-hours session, plus the current one
-// while it trades), shaded on the P&L charts: b.day_range = {underlying: [low, high]}. The sessions' 5-minute
-// bars (b.session_hilo) are downloaded again at most once a minute, and only while they can still change.
+// The option underlyings' range over the last day (the latest trading day's sessions, overnight from 20:00 the
+// evening before included, plus the current one while it trades), shaded on the P&L charts: b.day_range = {underlying: [low, high]}. The sessions' 5-minute
+// bars (b.session_days) are downloaded again at most once a minute, and only while they can still change.
 async function addDayRanges(api, b, prev, unds) {
   const key = JSON.stringify(unds);
-  const p = prev?.session_hilo, now = Date.now();
-  // bars fetched after 20:16 New York time (or before 4:00 with it still before 4:00) are complete for the day
-  const settled = p && nyDayOf(p.at) === nyDayOf(now) && (nyMinOf(p.at) >= 20 * 60 + 16 || (nyMinOf(p.at) < 4 * 60 && nyMinOf(now) < 4 * 60));
+  // (session_days: trading days with the overnight session; the older session_hilo, 4:00 to 20:00 days, is left to
+  // the live app's copy of this code, which reads the same saved history)
+  const p = prev?.session_days, now = Date.now();
+  // bars fetched once no stock session trades (Friday 20:00 to Sunday 20:00, holidays) are complete until one does
+  const settled = p && data.stocksSettled(p.at, now);
   let hl = p;
   if (unds.length && !(p && p.key === key && (settled || now - p.at < 60e3))) {
     try {
@@ -773,10 +788,10 @@ async function addDayRanges(api, b, prev, unds) {
       hl = { key, at: now, data };
     } catch (_) { hl = p; }
   }
-  b.session_hilo = hl || null;
+  b.session_days = hl || null;
   b.day_range = {};
   for (const u of unds) {
-    const r = dayRange(hl?.data?.[u], b.stock_snapshots?.default?.[u], now);
+    const r = dayRange(hl?.data?.[u], [b.stock_snapshots?.default?.[u], b.stock_snapshots?.overnight?.[u]], now);
     if (r) b.day_range[u] = r;
   }
 }
@@ -1190,7 +1205,7 @@ function bundleJson(b) {
   if (histJson.acts !== b.activities || histJson.bars !== b.bars) {
     const rest = { ...b };
     for (const k of LIVE_KEYS) delete rest[k];
-    delete rest.session_hilo;     // only the app uses it (for day_range)
+    delete rest.session_hilo; delete rest.session_days;     // only the app uses them (for day_range)
     delete rest.option_quotes_final;
     delete rest.stocks_quiet_at;
     histJson = { acts: b.activities, bars: b.bars, text: JSON.stringify(rest) };
@@ -1826,8 +1841,7 @@ function regtWarning(c, extra) {
   const add = (c.place || c.swap ? orderNeed({ ...c.order, qty }, lim, extra) : 0) - (c.swap ? orderNeed(c.swap, swapLim(c.swap), extra) : 0);
   if (!(add > 0)) return null;
   // after today's close the order can only fill in the next session, where today's purchases no longer count
-  const nyHour = +new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(new Date());
-  const due = lastBundle?.clock?.is_open === false && nyHour >= 16 ? 0 : fp.due_today;
+  const due = lastBundle?.clock?.is_open === false && nyMinOf(Date.now()) >= REGULAR_CLOSE ? 0 : fp.due_today;
   const total = due + fp.open_need + add;
   if (total <= sma) return null;
   return `⚠ REG T CALL: this order needs ${money2(add)} at the close. With ${money2(due)} already due from today's purchases and ${money2(fp.open_need)} for your other open orders, ` +

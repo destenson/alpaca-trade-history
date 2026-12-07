@@ -1,0 +1,239 @@
+//! US market hours, in one place: the NYSE calendar (holidays and early closes), the regular session, and the
+//! stock sessions around it, including the 23/5 overnight session (since Sunday, December 6, 2026: see AGENTS.md).
+//! Every session time the engine uses comes from here. All times are New York wall-clock times.
+//!
+//! | Session     | Hours (ET)          | Notes                                                                       |
+//! |-------------|---------------------|-----------------------------------------------------------------------------|
+//! | Overnight   | 20:00 to 4:00       | Sunday to Thursday evenings (before a trading day); counts as the next day   |
+//! | Pre-market  | 4:00 to 9:30        |                                                                             |
+//! | Regular     | 9:30 to 16:00       | 13:00 on early-close days; the only session options trade in                |
+//! | After hours | 16:00 to 20:00      |                                                                             |
+
+use std::collections::HashMap;
+
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike, Weekday};
+
+use crate::util::{from_ny, from_ny_naive, ny_date, to_ny, Ts};
+
+/// Regular session (stocks and options): 9:30 to 16:00 New York.
+pub const REGULAR_OPEN: (u32, u32) = (9, 30);
+pub const REGULAR_CLOSE: (u32, u32) = (16, 0);
+/// Early-close days end the regular session at 13:00.
+pub const EARLY_CLOSE: (u32, u32) = (13, 0);
+/// Stocks' extended hours: pre-market from 4:00, after hours to 20:00; the overnight session runs 20:00 to 4:00.
+pub const PRE_OPEN: (u32, u32) = (4, 0);
+pub const AFTER_CLOSE: (u32, u32) = (20, 0);
+
+pub fn open_time() -> NaiveTime {
+    NaiveTime::from_hms_opt(REGULAR_OPEN.0, REGULAR_OPEN.1, 0).unwrap()
+}
+pub fn close_time() -> NaiveTime {
+    NaiveTime::from_hms_opt(REGULAR_CLOSE.0, REGULAR_CLOSE.1, 0).unwrap()
+}
+/// The regular session's open on day `d` (a time, whether or not `d` trades).
+pub fn regular_open(d: NaiveDate) -> Ts {
+    from_ny(d, REGULAR_OPEN.0, REGULAR_OPEN.1, 0)
+}
+/// The regular session's usual close (16:00) on day `d`.
+pub fn regular_close(d: NaiveDate) -> Ts {
+    from_ny(d, REGULAR_CLOSE.0, REGULAR_CLOSE.1, 0)
+}
+/// Whether the time of day of `t` falls in the regular session's hours (9:30 to 16:00 New York), any day.
+pub fn in_regular_hours(t: &Ts) -> bool {
+    let n = to_ny(t).time();
+    n >= open_time() && n < close_time()
+}
+/// Length of a full regular session in hours.
+pub const REGULAR_HOURS: f64 = 6.5;
+
+/// NYSE early-close days (13:00): the day after Thanksgiving, and Christmas Eve and July 3 when they're trading
+/// days.
+pub fn is_early_close(d: NaiveDate) -> bool {
+    if !is_trading_day(d) {
+        return false;
+    }
+    let y = d.year();
+    d == nth_weekday(y, 11, 3, 4) + Duration::days(1)
+        || (d.month() == 12 && d.day() == 24)
+        || (d.month() == 7 && d.day() == 3)
+}
+/// The regular session's actual close on trading day `d`: 13:00 on early-close days, else 16:00.
+pub fn session_close(d: NaiveDate) -> Ts {
+    if is_early_close(d) { from_ny(d, EARLY_CLOSE.0, EARLY_CLOSE.1, 0) } else { regular_close(d) }
+}
+/// The trading day after `d`.
+pub fn next_trading_day(d: NaiveDate) -> NaiveDate {
+    let mut x = d + Duration::days(1);
+    while !is_trading_day(x) {
+        x += Duration::days(1);
+    }
+    x
+}
+
+/// Which stock session is trading at `t`, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    Overnight,
+    Pre,
+    Regular,
+    After,
+}
+/// The stock session trading at `t`: the overnight session runs from 20:00 the evening before a trading day to
+/// 4:00 on it (so Sunday to Thursday evenings, and not into a holiday); pre-market, regular and after hours on
+/// trading days (the regular session ends at 13:00 on early-close days, then after hours run to 20:00).
+pub fn stock_session(t: &Ts) -> Option<Session> {
+    let l = to_ny(t);
+    let (d, m) = (l.date(), l.hour() * 60 + l.minute());
+    let hm = |x: (u32, u32)| x.0 * 60 + x.1;
+    if m >= hm(AFTER_CLOSE) {
+        // the overnight session into the next trading day starts at 20:00 the evening before it (Sunday evenings
+        // and holiday evenings included); none runs into a weekend or a holiday
+        return if is_trading_day(d + Duration::days(1)) { Some(Session::Overnight) } else { None };
+    }
+    if !is_trading_day(d) {
+        return None;
+    }
+    if m < hm(PRE_OPEN) {
+        return Some(Session::Overnight);
+    }
+    if m < hm(REGULAR_OPEN) {
+        return Some(Session::Pre);
+    }
+    let close = if is_early_close(d) { hm(EARLY_CLOSE) } else { hm(REGULAR_CLOSE) };
+    if m < close { Some(Session::Regular) } else { Some(Session::After) }
+}
+/// Whether any stock session trades at `t` (regular, extended or overnight).
+pub fn stock_live(t: &Ts) -> bool {
+    stock_session(t).is_some()
+}
+/// Whether options trade at `t`: the regular session of a trading day.
+pub fn options_open(t: &Ts) -> bool {
+    stock_session(t) == Some(Session::Regular)
+}
+/// The New York date `t` falls on.
+pub fn day_of(t: &Ts) -> NaiveDate {
+    ny_date(t)
+}
+
+/// When an option expiring on `d` stops trading: the regular close (16:00 New York; early closes aren't applied here,
+/// so every price stays as it was).
+pub fn expiry_time(d: NaiveDate) -> Ts {
+    regular_close(d)
+}
+
+// ---------------------------------------------------------------------------------- calendar
+fn easter(y: i32) -> NaiveDate {
+    let (a, b, c) = (y % 19, y / 100, y % 100);
+    let (d, e) = (b / 4, b % 4);
+    let g = (8 * b + 13) / 25;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let (i, k) = (c / 4, c % 4);
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = (h + l - 7 * m + 114) / 31;
+    NaiveDate::from_ymd_opt(y, month as u32, ((h + l - 7 * m + 114) % 31 + 1) as u32).unwrap()
+}
+
+fn nth_weekday(y: i32, month: u32, wd: u32, n: u32) -> NaiveDate {
+    let d = NaiveDate::from_ymd_opt(y, month, 1).unwrap();
+    let off = (wd + 7 - d.weekday().num_days_from_monday()) % 7;
+    d + Duration::days((off + 7 * (n - 1)) as i64)
+}
+
+fn last_weekday(y: i32, month: u32, wd: u32) -> NaiveDate {
+    let next = if month == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, month + 1, 1) }.unwrap();
+    let d = next - Duration::days(1);
+    d - Duration::days(((d.weekday().num_days_from_monday() + 7 - wd) % 7) as i64)
+}
+
+fn observed(d: NaiveDate) -> NaiveDate {
+    match d.weekday() {
+        Weekday::Sat => d - Duration::days(1),
+        Weekday::Sun => d + Duration::days(1),
+        _ => d,
+    }
+}
+
+pub fn nyse_holidays(y: i32) -> Vec<NaiveDate> {
+    let ymd = |m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let mut hs = vec![
+        nth_weekday(y, 1, 0, 3),
+        nth_weekday(y, 2, 0, 3),
+        easter(y) - Duration::days(2),
+        last_weekday(y, 5, 0),
+        observed(ymd(7, 4)),
+        nth_weekday(y, 9, 0, 1),
+        nth_weekday(y, 11, 3, 4),
+        observed(ymd(12, 25)),
+    ];
+    if ymd(1, 1).weekday() != Weekday::Sat {
+        hs.push(observed(ymd(1, 1)));
+    }
+    if y >= 2022 {
+        hs.push(observed(ymd(6, 19)));
+    }
+    hs
+}
+
+thread_local! {
+    static HOL: std::cell::RefCell<HashMap<i32, Vec<NaiveDate>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+pub fn is_trading_day(d: NaiveDate) -> bool {
+    if d.weekday().num_days_from_monday() >= 5 {
+        return false;
+    }
+    HOL.with(|h| {
+        let mut h = h.borrow_mut();
+        let v = h.entry(d.year()).or_insert_with(|| nyse_holidays(d.year()));
+        !v.contains(&d)
+    })
+}
+
+
+pub fn next_open(now: &Ts) -> Ts {
+    let d = to_ny(now);
+    let mut cand = d.date().and_time(open_time());
+    if d >= cand {
+        cand += Duration::days(1);
+    }
+    while !is_trading_day(cand.date()) {
+        cand += Duration::days(1);
+    }
+    from_ny_naive(cand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::{date_ymd, from_ny};
+
+    fn at(y: i32, m: u32, d: u32, h: u32, mi: u32) -> Ts {
+        from_ny(date_ymd(y, m, d), h, mi, 0)
+    }
+
+    #[test]
+    fn sessions_23_5() {
+        // Sunday Dec 6, 2026: the overnight session into Monday opens at 20:00
+        assert_eq!(stock_session(&at(2026, 12, 6, 19, 59)), None);
+        assert_eq!(stock_session(&at(2026, 12, 6, 20, 0)), Some(Session::Overnight));
+        assert_eq!(stock_session(&at(2026, 12, 7, 1, 10)), Some(Session::Overnight));
+        assert_eq!(stock_session(&at(2026, 12, 7, 4, 0)), Some(Session::Pre));
+        assert_eq!(stock_session(&at(2026, 12, 7, 9, 30)), Some(Session::Regular));
+        assert_eq!(stock_session(&at(2026, 12, 7, 16, 0)), Some(Session::After));
+        assert_eq!(stock_session(&at(2026, 12, 7, 20, 0)), Some(Session::Overnight));
+        // Friday evening to Sunday evening nothing trades
+        assert_eq!(stock_session(&at(2026, 12, 11, 20, 0)), None);
+        assert_eq!(stock_session(&at(2026, 12, 12, 2, 0)), None);
+        // Christmas (Friday Dec 25, 2026): no overnight session into it; Christmas Eve closes at 13:00
+        assert!(is_early_close(date_ymd(2026, 12, 24)));
+        assert_eq!(stock_session(&at(2026, 12, 24, 13, 0)), Some(Session::After));
+        assert_eq!(stock_session(&at(2026, 12, 24, 20, 0)), None);
+        // the day after Thanksgiving closes early
+        assert!(is_early_close(date_ymd(2026, 11, 27)));
+        assert!(options_open(&at(2026, 12, 7, 15, 59)));
+        assert!(!options_open(&at(2026, 12, 7, 16, 0)));
+        assert!(!options_open(&at(2026, 12, 7, 20, 30)));
+        assert_eq!(next_trading_day(date_ymd(2026, 12, 24)), date_ymd(2026, 12, 28));
+    }
+}

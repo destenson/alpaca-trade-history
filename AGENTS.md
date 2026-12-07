@@ -62,7 +62,7 @@ At Alpaca, stocks trade overnight from **8:00 PM ET**: its overnight venues (alt
 | After-hours | 4:00 PM to 8:00 PM | |
 
 - The week runs from 8:00 PM ET Sunday (9:00 PM on the exchanges) to 8:00 PM ET Friday. When an exchange holiday falls Monday to Thursday, overnight trading resumes the evening before the next trading day instead.
-- In this app, `stockSessionLive` (web/app.js) already counts the overnight session from 8:00 PM ET Sunday to Thursday.
+- In this app, every session time comes from `web/hours.js` and `engine/src/hours.rs`, which count the overnight session (from 8:00 PM ET the evening before each trading day) as part of the next trading day.
 - **Options do not trade overnight.** Options exchanges keep their usual 9:30 AM to 4:00 PM ET hours (4:15 PM for some index and ETF options), so option quotes don't change outside them, whatever the stock does.
 - At Alpaca, orders outside regular hours are limit orders with `extended_hours: true` (DAY or GTC); nothing in the API changed. `/v2/clock`'s `is_open` still means the regular session only. Overnight stock quotes and trades come from the `overnight` feed; without a real-time subscription the SIP is delayed 15 minutes, and the SIP leaves out ATS prints.
 

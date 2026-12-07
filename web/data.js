@@ -1,0 +1,208 @@
+// The shared market-data layer: every stock bar, stock snapshot, option snapshot, option chain and market clock the
+// page downloads goes through here (Alpaca's methods in app.js call these), so the report, its live updates and the
+// Strategy explorer read one cache and nothing is downloaded twice. In memory only, for the page's lifetime: the
+// report's saved history (IndexedDB) is unchanged, so the live app and /dev/ (same origin) keep reading it as before.
+//
+// When something is downloaded again ("settled until" rules, from hours.js):
+//  - stock bars: kept per (symbol, timeframe, feed, adjustment). A request covered by what's kept is answered from
+//    it while it's fresh (FRESH_MS), or while no stock session has traded since it was downloaded (Friday 20:00 to
+//    Sunday 20:00, holidays). Otherwise only the bars that can still change are asked for: intraday, those under 20
+//    minutes old (the full feed's last 15 minutes can't be queried on free plans), daily, the last 5 days (a split or
+//    dividend rewrites adjusted history: when the overlap disagrees, the symbol's whole history is downloaded again).
+//    Earlier bars than kept are downloaded on their own and joined on (daily adjusted bars: all again).
+//  - stock snapshots: kept for SNAP_MS, or while no stock session has traded since.
+//  - option snapshots and chains: kept for SNAP_MS, or while the options market has stayed closed since (from 15
+//    minutes after a close to the next open: options don't trade overnight).
+//  - the clock: kept until the market next opens or closes, at most CLOCK_MS.
+import { stockLive, nextStockOpen, optionsOpen, justClosed, nyDay, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
+
+export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 15e3;
+const TF_MS = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5, '1Day': 864e5 };
+const tfMs = (tf) => TF_MS[tf] ?? 6e4;
+const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+// requests made through the layer, by kind, and how many were answered from the cache (for measuring)
+export const stats = { net: {}, hit: {} };
+const count = (kind, hit) => { const m = hit ? stats.hit : stats.net; m[kind] = (m[kind] || 0) + 1; };
+
+/** Whether nothing a stock session trades could have changed data downloaded at `at` (complete to `at` less the
+ *  full feed's delay) by `now`. */
+export const stocksSettled = (at, now = Date.now()) => !stockLive(at - SIP_DELAY_MS) && !stockLive(at) && nextStockOpen(at) > now;
+/** The same for option quotes: downloaded while the options market was closed (and not in the 15 minutes after a
+ *  close), and it hasn't opened since. */
+export function optionsSettled(at, now = Date.now()) {
+  if (optionsOpen(at) || justClosed(at)) return false;
+  // the next regular open after `at`
+  let day = nyDay(at);
+  if (at >= regularOpen(day)) day = nextDay(day);
+  while (!isTradingDay(day)) day = nextDay(day);
+  return now < regularOpen(day);
+}
+const nextDay = (day) => { const d = new Date(day + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10); };
+
+// one cache per set of keys (paper and live accounts can have different data subscriptions)
+const stores = new Map();
+function store(api) {
+  const id = api.dataKey || '';
+  if (!stores.has(id)) stores.set(id, { bars: new Map(), snaps: new Map(), opts: new Map(), chains: new Map(), clock: null, busy: new Map() });
+  return stores.get(id);
+}
+// one download at a time per cache entry: a request for an entry being downloaded waits for it, then reads it
+async function serial(s, keys, fn) {
+  const wait = [...new Set(keys)].map((k) => s.busy.get(k)).filter(Boolean);
+  if (wait.length) { await Promise.allSettled(wait); return serial(s, keys, fn); }
+  const p = fn();
+  for (const k of keys) s.busy.set(k, p);
+  try { return await p; } finally { for (const k of keys) if (s.busy.get(k) === p) s.busy.delete(k); }
+}
+
+// ------------------------------------------------------------------------------------------- stock bars
+/** Stock bars through the cache. `net(symbols, timeframe, start, {adjustment, end})` downloads (Alpaca.fetchBars:
+ *  {bars, end}); `feedMode` is the header's Feed. Returns what `net` would: {bars: {symbol: [raw bar]} from `start`,
+ *  in time order, end: the time (ms) they reach}. A request with an `end` goes straight to the network. */
+export async function stockBars(api, net, feedMode, symbols, timeframe, start, { adjustment, end: until } = {}) {
+  if (until != null) { count(`bars ${timeframe}`, false); return net(symbols, timeframe, start, { adjustment, end: until }); }
+  const s = store(api), adj = adjustment || 'raw', startMs = Date.parse(start);
+  const key = (sym) => `${sym}|${timeframe}|${feedMode}|${adj}`;
+  const syms = [...new Set(symbols)];
+  return serial(s, syms.map(key), async () => {
+    const now = Date.now();
+    const fresh = (e) => e && now - e.at < FRESH_MS || (e && stocksSettled(e.at, now));
+    // per symbol: nothing to do, a tail (bars that can still change), or a head (earlier bars than kept) and a tail
+    const tails = new Map(), heads = new Map(), full = [];
+    for (const sym of syms) {
+      const e = s.bars.get(key(sym));
+      if (!e) { full.push(sym); continue; }
+      if (e.from > startMs) {
+        if (timeframe === '1Day' && adj === 'all') { full.push(sym); continue; }   // adjusted history: one scale
+        heads.set(sym, e.from);
+      }
+      if (!fresh(e)) tails.set(sym, tailStart(e, timeframe));
+    }
+    // symbols whose downloads start within 3 days of each other share one, from the earliest start
+    const group = (m) => {
+      const g = new Map();
+      let from = null;
+      for (const [sym, t] of [...m].sort((x, y) => y[1] - x[1])) {
+        if (from === null || from - t > 3 * 864e5) { from = t; g.set(from, []); }
+        g.get(from).push(sym);
+      }
+      return new Map([...g].map(([, list]) => [Math.min(...list.map((sym) => m.get(sym))), list]));
+    };
+    const got = async (list, from, opts = {}) => { count(`bars ${timeframe}`, false); return net(list, timeframe, iso(from), { adjustment, ...opts }); };
+    if (full.length) {
+      const r = await got(full, startMs);
+      for (const sym of full) s.bars.set(key(sym), { from: startMs, list: r.bars[sym] || [], at: now, end: r.end });
+    }
+    for (const [, list] of group(heads)) {
+      // to the latest of their first kept bars: each keeps only what comes before its own
+      const r = await got(list, startMs, { end: Math.max(...list.map((sym) => heads.get(sym))) - 1000 });
+      for (const sym of list) {
+        const e = s.bars.get(key(sym)), cut = e.list.length ? Date.parse(e.list[0].t) : Infinity;
+        e.list = [...(r.bars[sym] || []).filter((b) => Date.parse(b.t) < cut), ...e.list];
+        e.from = startMs;
+      }
+    }
+    const redo = [];
+    for (const [from, list] of group(tails)) {
+      const r = await got(list, from);
+      for (const sym of list) {
+        const e = s.bars.get(key(sym)), more = r.bars[sym] || [];
+        if (adj === 'all' && rescaled(e.list, more)) { redo.push(sym); continue; }
+        e.list = [...e.list.filter((b) => Date.parse(b.t) < from), ...more];
+        e.at = now; e.end = r.end;
+      }
+    }
+    if (redo.length) {
+      const from = Math.min(startMs, ...redo.map((sym) => s.bars.get(key(sym)).from));
+      const r = await got(redo, from);
+      for (const sym of redo) s.bars.set(key(sym), { from, list: r.bars[sym] || [], at: now, end: r.end });
+    }
+    if (!full.length && !heads.size && !tails.size) count(`bars ${timeframe}`, true);
+    const out = {};
+    let end = Infinity;
+    for (const sym of syms) {
+      const e = s.bars.get(key(sym));
+      end = Math.min(end, e.end);
+      const list = e.list.filter((b) => Date.parse(b.t) >= startMs);
+      if (list.length) out[sym] = list;
+    }
+    return { bars: out, end: Number.isFinite(end) ? end : now };
+  });
+}
+// where a kept symbol's next download starts: daily bars, 5 days before the last one (adjusted history can be
+// rewritten); intraday, the first bar that can still change (under 20 minutes old when downloaded), else the bar
+// after the last
+function tailStart(e, timeframe) {
+  const last = e.list.length ? Date.parse(e.list[e.list.length - 1].t) : null;
+  if (last == null) return e.from;
+  if (timeframe === '1Day') return Math.max(e.from, Date.parse(new Date(last - 5 * 864e5).toISOString().slice(0, 10) + 'T00:00:00Z'));
+  const settled = e.at - SIP_DELAY_MS - 4 * 6e4, len = tfMs(timeframe);
+  const open = e.list.find((b) => Date.parse(b.t) + len > settled);
+  return open ? Date.parse(open.t) : last + 1000;
+}
+// whether freshly downloaded adjusted bars disagree with the kept ones where they overlap (a split or a dividend)
+function rescaled(old, fresh) {
+  const prev = new Map(old.map((b) => [b.t, +b.c]));
+  return fresh.some((b) => prev.has(b.t) && Math.abs(+b.c / prev.get(b.t) - 1) > 0.005);
+}
+
+// --------------------------------------------------------------------------------------- snapshots
+/** Per-symbol snapshots through the cache: `kind` names the book (e.g. 'stock default', 'stock overnight',
+ *  'option'), `net(symbols)` downloads {symbol: snapshot}, `settled(at, now)` says whether a snapshot downloaded at
+ *  `at` still holds. Symbols the download had nothing for are asked for again after SNAP_MS. */
+export async function snapshots(api, kind, symbols, net, settled) {
+  const s = store(api), now = Date.now(), map = kind.startsWith('option') ? s.opts : s.snaps;
+  const key = (sym) => `${kind}|${sym}`;
+  const syms = [...new Set(symbols)];
+  return serial(s, syms.map(key), async () => {
+    const ok = (e) => e && (now - e.at < SNAP_MS || (e.v && settled(e.at, now)));   // a miss isn't kept long
+    const need = syms.filter((sym) => !ok(map.get(key(sym))));
+    if (need.length) {
+      count(`snapshots ${kind}`, false);
+      const got = await net(need);
+      for (const sym of need) map.set(key(sym), { at: now, v: got[sym] ?? null });
+    } else count(`snapshots ${kind}`, true);
+    const out = {};
+    for (const sym of syms) { const v = map.get(key(sym))?.v; if (v) out[sym] = v; }
+    return out;
+  });
+}
+
+/** One expiration's option chain snapshots (optionally a strike range) through the cache: `net()` downloads
+ *  {rows: {contract: snapshot}, feed}. */
+export async function optionChain(api, und, exp, range, net) {
+  const s = store(api), k = `${und}|${exp}|${range?.gte ?? ''}|${range?.lte ?? ''}`;
+  return serial(s, [`chain|${k}`], async () => {
+    const now = Date.now(), e = s.chains.get(k);
+    if (e && (now - e.at < SNAP_MS || optionsSettled(e.at, now))) { count('option chain', true); return e.v; }
+    // the whole expiration kept covers a strike range of it
+    const whole = range && s.chains.get(`${und}|${exp}||`);
+    if (whole && (now - whole.at < SNAP_MS || optionsSettled(whole.at, now))) {
+      count('option chain', true);
+      const rows = Object.fromEntries(Object.entries(whole.v.rows).filter(([sym]) => {
+        const k1 = +sym.slice(-8) / 1000;
+        return !(range.gte != null && k1 < +range.gte) && !(range.lte != null && k1 > +range.lte);
+      }));
+      return { rows, feed: whole.v.feed };
+    }
+    count('option chain', false);
+    const v = await net();
+    s.chains.set(k, { at: now, v });
+    return v;
+  });
+}
+
+/** The market clock through the cache: kept until the market next opens or closes, at most CLOCK_MS; the kept copy's
+ *  timestamp is the current time. */
+export async function clock(api, net) {
+  const s = store(api), now = Date.now(), c = s.clock;
+  if (c && now - c.at < CLOCK_MS && now < c.flip) { count('clock', true); return { ...c.v, timestamp: new Date(now).toISOString() }; }
+  return serial(s, ['clock'], async () => {
+    count('clock', false);
+    const v = await net();
+    const flip = Date.parse(v?.is_open ? v?.next_close : v?.next_open) || now + CLOCK_MS;
+    s.clock = { at: Date.now(), v, flip };
+    return v;
+  });
+}
