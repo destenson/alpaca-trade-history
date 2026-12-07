@@ -209,6 +209,80 @@ export function dayRange(days, snap, now = Date.now()) {
   if (!use.length) return null;
   return [Math.min(...use.map((r) => r[0])), Math.max(...use.map((r) => r[1]))];
 }
+// ------------------------------------------------------------------ 72-day MA and Bollinger bands
+export const BB_DAYS = 72, BB_K = 2;
+/** The 72-day moving average and its Bollinger bands from daily closes (`bars`: [{t, c}], any order), completed
+ *  sessions only (today's bar is left out until 4:00 PM New York), and where `price` (default: the last close)
+ *  sits: {ma, sd, lo, hi, z (the price's distance from the MA in σ), width (the bands' width over the MA), pct
+ *  (its rank among the last year's widths, 0-1, null with fewer than 20 to rank against), trend ('up', 'down' or
+ *  null), strong, near ('ma', 'band' or null), wide, narrow, setup}. null with fewer than 72 closes.
+ *  Strong trend: the MA moved at least 0.5σ over the last 20 sessions, and at least 16 of those 20 closes were on
+ *  that side of their day's MA. Near: within 0.5σ of the MA, or of a band (inside or outside it). Wide / narrow: the
+ *  top / bottom 20% of the year's widths. Setups, in this order: a strong trend near the MA ('trend', with it); a
+ *  weak trend near a band with wide bands ('revert', back to the MA); narrow bands near a band ('bounce', off the
+ *  band until it breaks out); each with its direction `dir` (1 bullish, -1 bearish). */
+export function bollinger(bars, price = null, now = Date.now()) {
+  const today = nyDay(now), done = nyMin(now) >= 960;
+  const c = [...new Map((bars || []).map((b) => [nyDay(Date.parse(b.t)), +b.c]).filter(([d, v]) => d && v > 0 && (d < today || (d === today && done)))).entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((x) => x[1]);
+  const n = c.length, N = BB_DAYS;
+  if (n < N) return null;
+  // mean and standard deviation of the N closes ending at (before) index `end`
+  const at = (end) => {
+    let s = 0, ss = 0;
+    for (let i = end - N; i < end; i++) { s += c[i]; ss += c[i] * c[i]; }
+    const m = s / N;
+    return { m, sd: Math.sqrt(Math.max(ss / N - m * m, 0)) };
+  };
+  const { m: ma, sd } = at(n);
+  const p = price > 0 ? price : c[n - 1];
+  const z = sd > 0 ? (p - ma) / sd : 0;
+  const width = 2 * BB_K * sd / ma;
+  const past = [];
+  for (let end = Math.max(N, n - 252); end < n; end++) { const a = at(end); past.push(2 * BB_K * a.sd / a.m); }
+  const pct = past.length >= 20 ? past.filter((w) => w < width).length / past.length : null;
+  let trend = null, strong = false;
+  if (n >= N + 20) {
+    const move = ma - at(n - 20).m;
+    trend = move > 0 ? 'up' : move < 0 ? 'down' : null;
+    let side = 0;
+    for (let end = n - 19; end <= n; end++) { const m = at(end).m; if (trend === 'up' ? c[end - 1] > m : c[end - 1] < m) side++; }
+    strong = trend !== null && Math.abs(move) >= 0.5 * sd && side >= 16;
+  }
+  const near = Math.abs(z) <= 0.5 ? 'ma' : Math.abs(Math.abs(z) - BB_K) <= 0.5 ? 'band' : null;
+  const wide = pct !== null && pct >= 0.8, narrow = pct !== null && pct <= 0.2;
+  let setup = null, dir = 0;
+  if (strong && near === 'ma') { setup = 'trend'; dir = trend === 'up' ? 1 : -1; }
+  else if (!strong && near === 'band' && wide) { setup = 'revert'; dir = z > 0 ? -1 : 1; }
+  else if (near === 'band' && narrow) { setup = 'bounce'; dir = z > 0 ? -1 : 1; }
+  return { ma, sd, lo: ma - BB_K * sd, hi: ma + BB_K * sd, price: p, z, width, pct, trend, strong, near, wide, narrow, setup, dir };
+}
+/** A setup's name, with its direction. */
+export function setupName(b) {
+  if (!b?.setup) return 'No setup';
+  if (b.setup === 'trend') return b.dir > 0 ? 'With the uptrend, near the MA' : 'With the downtrend, near the MA';
+  if (b.setup === 'revert') return b.dir < 0 ? 'Back to the MA from the upper band' : 'Back to the MA from the lower band';
+  return b.dir < 0 ? 'Bouncing off the upper band' : 'Bouncing off the lower band';
+}
+/** What a setup suggests trading. */
+export function setupIdea(b) {
+  if (!b?.setup) return 'Price is not near the 72-day MA or a band in a way the setups use';
+  const bull = b.dir > 0;
+  if (b.setup === 'trend') return bull ? 'Strong uptrend back at its 72-day MA: trade with the trend, e.g. a bull put spread with the short strike below the MA, or a bull call spread toward the upper band'
+    : 'Strong downtrend back at its 72-day MA: trade with the trend, e.g. a bear call spread with the short strike above the MA, or a bear put spread toward the lower band';
+  if (b.setup === 'revert') return bull ? 'Weak trend at its lower band, bands wide: trade a return to the 72-day MA, e.g. a bull call spread toward the MA, or a bull put spread with the short strike below the band'
+    : 'Weak trend at its upper band, bands wide: trade a return to the 72-day MA, e.g. a bear put spread toward the MA, or a bear call spread with the short strike above the band';
+  return bull ? 'Narrow bands, price at the lower band: it tends to bounce off the band until it breaks out, e.g. a bull put spread with the short strike below the band (breakout risk)'
+    : 'Narrow bands, price at the upper band: it tends to bounce off the band until it breaks out, e.g. a bear call spread with the short strike above the band (breakout risk)';
+}
+/** The numbers behind a setup, in words. */
+export function bandsTxt(b) {
+  if (!b) return '';
+  const pos = Math.abs(b.z) < 0.05 ? 'at the MA' : `${Math.abs(b.z).toFixed(1)}σ ${b.z > 0 ? 'above' : 'below'} the MA`;
+  const tr = b.trend ? `${b.strong ? 'strong' : 'weak'} ${b.trend}trend` : 'no trend';
+  const w = b.pct === null ? '' : ` · bands ${b.wide ? 'wide' : b.narrow ? 'narrow' : 'normal width'} (wider than ${Math.round(100 * b.pct)}% of the last year)`;
+  return `72-day MA ${usd(b.ma)} · bands ${usd(b.lo)}–${usd(b.hi)} · ${pos} · ${tr}${w}`;
+}
 /** Expiration close (16:00 New York) of an expiration date, as a time. */
 export function expClose(exp) {
   const noon = Date.parse(exp + 'T12:00:00Z');
@@ -700,6 +774,26 @@ export function initStrategies(loadScript, acct) {
     try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
     try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
   }
+  // the stock's daily closes over about 500 days, for its 72-day MA and Bollinger bands (bollinger): a year of band
+  // widths to rank against; kept for an hour per symbol, shared with the setups list
+  const dbars = new Map();   // symbol -> {at, bars}
+  async function loadDaily(syms) {
+    const need = syms.filter((s) => !(Date.now() - (dbars.get(s)?.at || 0) < 3600e3));
+    if (need.length && acct.api()) {
+      const got = await acct.api().dailyBars(need, new Date(Date.now() - 500 * 864e5).toISOString());
+      for (const s of need) dbars.set(s, { at: Date.now(), bars: got[s] || [] });
+    }
+    return Object.fromEntries(syms.map((s) => [s, dbars.get(s)?.bars || []]));
+  }
+  // the 72-day MA and bands, for the status line and the chart, once loadDaily has the symbol's closes
+  function bandsOf(und) {
+    const d = dbars.get(und);
+    return d ? bollinger(d.bars, st.spot) : null;
+  }
+  function bandsStatus(und) {
+    const b = bandsOf(und);
+    return b ? ` · ${bandsTxt(b)}${b.setup ? ` · setup: ${setupName(b).replace(/^./, (x) => x.toLowerCase())}` : ''}` : '';
+  }
   // the regime the stock's bars show, for the status line at Model: Kalman filter
   function regimeTxt(und) {
     const p = model.mode === 'kalman' ? kf.pace[und]?.volatile : null;
@@ -828,8 +922,42 @@ export function initStrategies(loadScript, acct) {
         return b;
       }));
       $('sActiveL').hidden = !syms.length;
+      activeSyms = syms.map((x) => x.symbol);
+      fillSetups();
     });
   }
+  // The held and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped like the Held row;
+  // downloaded when the list is first opened, and again as the symbols change while it's open
+  let activeSyms = [], heldSyms = [], setupsRun = 0;
+  const SETUP_ORDER = [['trend', 1], ['trend', -1], ['revert', 1], ['revert', -1], ['bounce', 1], ['bounce', -1], [null, 0]];
+  async function fillSetups() {
+    const syms = [...new Set([...heldSyms, ...activeSyms])];
+    $('sSetupsL').hidden = !syms.length;
+    if (!$('sSetupsL').open || !syms.length || !acct.api()) return;
+    const run = ++setupsRun;
+    if (!$('sSetups').childElementCount) $('sSetupsSt').textContent = `Loading daily closes for ${syms.length} symbols…`;
+    let bars, px;
+    try { [bars, px] = await Promise.all([loadDaily(syms), acct.api().latestPrices(syms).catch(() => ({}))]); }
+    catch (e) { if (run === setupsRun) $('sSetupsSt').textContent = `Could not load daily closes: ${e.message || e}`; return; }
+    if (run !== setupsRun) return;
+    const by = syms.map((s) => ({ s, b: bollinger(bars[s], px[s]) })).filter((x) => x.b);
+    $('sSetupsSt').textContent = by.length < syms.length ? `${syms.length - by.length} symbol${syms.length - by.length > 1 ? 's have' : ' has'} fewer than 72 daily closes` : '';
+    $('sSetups').replaceChildren(...SETUP_ORDER.map(([k, d]) => {
+      const list = by.filter((x) => (x.b.setup || null) === k && (k === null || x.b.dir === d)).sort((a, b) => (a.s < b.s ? -1 : 1));
+      if (!list.length) return null;
+      const name = el('span', { class: 'sgname', text: setupName(list[0].b) });
+      name.title = setupIdea(list[0].b);
+      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, b }) => {
+        const c = el('button', { type: 'button', class: 'chip small', text: s });
+        c.title = `${usd(b.price)} · ${bandsTxt(b)}`;
+        nameChip(c, s);
+        c.setAttribute('aria-pressed', String(s === st.und));
+        c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
+        return c;
+      })));
+    }).filter(Boolean));
+  }
+  $('sSetupsL').addEventListener('toggle', () => { if ($('sSetupsL').open) fillSetups(); });
   async function fillSymbols() {
     const counts = {};
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
@@ -848,6 +976,7 @@ export function initStrategies(loadScript, acct) {
       return b;
     }));
     $('sHeldL').hidden = !held.length;
+    heldSyms = held;
     fillActive(held);
     // the order being edited is gone (filled, cancelled or replaced): stop editing it
     if (st.order && !openingOrders().some((o) => o.id === st.order.id)) stopEditing();
@@ -1100,7 +1229,7 @@ export function initStrategies(loadScript, acct) {
       try { st.quotes = await withModel(exp, await loadQuotes(st.und, exp)); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
       if (seq !== st.loading) return;
       st.exp = exp; $('sExp').value = exp;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}`);
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}${bandsStatus(st.und)}`);
     }
     const m = matchStrategy(x.legs);
     if (!m) { status('This position mixes shares with options in a way the builder can\'t show.', true); return; }
@@ -1183,10 +1312,11 @@ export function initStrategies(loadScript, acct) {
     status(`Loading ${st.und} quotes for ${expLabel(st.exp)}…`);
     try {
       const q = await withModel(st.exp, await loadQuotes(st.und, st.exp));
+      await loadDaily([st.und]).catch(() => {});
       if (seq !== st.loading) return;
       st.quotes = q;
       const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}${regimeTxt(st.und)}`);
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}${regimeTxt(st.und)}${bandsStatus(st.und)}`);
       build(reset);
       renderOrders(); renderPositions();
     } catch (e) {
@@ -1610,7 +1740,7 @@ export function initStrategies(loadScript, acct) {
     if (mq?.length > 1) xc.push({ qs: mq, when: 'exp' });
     const oq = model.mode === 'kalman' && st.closed ? kf.pace[st.und]?.moves?.open : null;
     if (oq?.length > 1) xc.push({ qs: oq, when: 'open' });
-    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, xc,
+    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, bands: bandsOf(st.und), xc,
       strikes: st.legs.map((l, i) => (l.t === 'S' ? null : { k: l.strike, r: l.r, t: l.t, i })).filter(Boolean), editable: true,
       xTitle: `${st.und} price at expiration (${expLabel(st.exp)})`, yTitle: `Profit / loss ($, quantity ${st.qty})` });
     const { data, layout } = fig;

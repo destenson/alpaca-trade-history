@@ -45,6 +45,11 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <summary>Most active options</summary>
       <div id="sActive" class="sheld"></div>
     </details>
+    <details id="sSetupsL" class="sscan" hidden>
+      <summary title="Your held symbols and the most active options, by where the price sits against its 72-day moving average and Bollinger bands (2σ, completed sessions). Hover a group's name for what it suggests, a symbol for its numbers">72-day MA and Bollinger setups</summary>
+      <p id="sSetupsSt" class="muted" role="status" aria-live="polite"></p>
+      <div id="sSetups"></div>
+    </details>
     <details id="sScan" class="sscan">
       <summary>Scan the chain for strategies</summary>
       <div class="srow sscanin">

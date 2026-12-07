@@ -142,7 +142,8 @@ globalThis.aaPayoff = (() => {
    *    whole and group (the Options tab's whole position and each strategy in it), close (a closing order's P&L)
    *  points: [{name, x, y, hover}] marked spots on a 'close' line (where it fills); mark: {x, y} the estimated P&L
    *  at the current price; be: the breakevens (default: where the main curve crosses zero)
-   *  spot, spotText: the current price and its label; dayRange: [lo, hi], the last day's range
+   *  spot, spotText: the current price and its label; dayRange: [lo, hi], the last day's range; bands: {ma, lo, hi},
+ *    the 72-day moving average and its Bollinger bands
    *  xc: [{qs, when: 'exp' | 'open'}]: where the stock may be at expiration / at the next open (quantiles of its log
    *    move from spot), shaded across prices
    *  strikes: [{k, r, t, i}]: the legs (strike, signed ratio, C/P, the caller's leg index), each a labelled line;
@@ -208,6 +209,16 @@ globalThis.aaPayoff = (() => {
       shapes.push({ type: 'rect', xref: 'x', yref: 'paper', x0: r[0], x1: r[1], y0: 0, y1: 1, layer: 'below', editable: false,
         fillcolor: c.muted, opacity: 0.18, line: { width: 0 }, showlegend: true, name: `Last day's range $${r[0].toFixed(2)}–$${r[1].toFixed(2)}` });
     }
+    // the 72-day moving average and its Bollinger bands: dashed lines, one legend item (syncShade shows and hides
+    // the bands with the MA's)
+    const bb = spec.bands;
+    if (bb?.ma > 0) {
+      const col = c.series[6] || '#6250d6';
+      const ln = (x, text, lead, dash) => ({ type: 'line', xref: 'x', yref: 'paper', x0: x, x1: x, y0: 0, y1: 1, editable: false, legendgroup: 'bb', showlegend: lead,
+        ...(lead ? { name: `72-day MA ${usd(bb.ma)}, bands ${usd(bb.lo)}–${usd(bb.hi)}` } : {}),
+        line: { color: col, width: 1.5, dash }, label: { text, textangle: 0, textposition: 'end', xanchor: 'left', yanchor: 'top', font: { size: 11, color: col } } });
+      shapes.push(ln(bb.ma, `MA ${usd(bb.ma)}`, true, 'dash'), ln(bb.lo, `Lower band ${usd(bb.lo)}`, false, 'dot'), ln(bb.hi, `Upper band ${usd(bb.hi)}`, false, 'dot'));
+    }
     if (spec.spot > 0) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: spec.spot, x1: spec.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
     const legShapes = [];
     const tag = (l) => `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.k}${l.t}`;
@@ -237,7 +248,7 @@ globalThis.aaPayoff = (() => {
   function syncShade(el, plotly) {
     const sh = el.layout?.shapes || [], upd = {};
     const groups = new Map();
-    for (const lead of sh.filter((s) => /^xcloud/.test(s.legendgroup || '') && s.showlegend)) {
+    for (const lead of sh.filter((s) => /^(xcloud|bb$)/.test(s.legendgroup || '') && s.showlegend)) {
       const v = lead.visible ?? true;
       groups.set(lead.legendgroup, v);
       sh.forEach((s, j) => { if (s.legendgroup === lead.legendgroup && s !== lead && (s.visible ?? true) !== v) upd[`shapes[${j}].visible`] = v; });
