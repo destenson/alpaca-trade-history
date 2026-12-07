@@ -2675,6 +2675,6 @@ window.addEventListener('wheel', (e) => {
     return;
   }
   pageWheelAt = now;
-  if (toTable || box === capturedBox || (releasedBox && !taker)) { scrollPageBy(e, dx, dy, now); return; }   // the page's step: make sure the table can't keep it
+  if (toTable || (box && box === capturedBox) || (releasedBox && !taker)) { scrollPageBy(e, dx, dy, now); return; }   // the page's step: make sure the table can't keep it
   pageGlide = null;                                          // the page (or a non-table box) scrolls as usual
 }, { capture: true, passive: false });
