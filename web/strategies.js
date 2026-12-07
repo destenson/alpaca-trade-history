@@ -7,7 +7,7 @@
 import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
-import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours } from './hours.js';
+import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsOpen, nextOptionsOpen } from './hours.js';
 export { expClose };
 
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
@@ -674,9 +674,11 @@ export function initStrategies(loadScript, acct) {
     return byExp;
   }
   // Option quotes don't change while the options market is closed. Quotes downloaded after the close are kept
-  // until the next open (closedUntil), and asked for again only once the market has opened.
+  // until the next open (closedUntil), and asked for again only once the market has opened. With `und`, by its own
+  // options sessions too (hours.js): never while they trade, and kept only until the next one opens (7:30, before
+  // the market's open, for the underlyings with extended options sessions).
   let clockAt = 0, clockUntil = null;
-  async function closedUntil() {
+  async function closedUntil(und = null) {
     const now = Date.now();
     // while closed, the next open is already known: the clock is asked again only once it has passed
     if (clockUntil ? now >= Date.parse(clockUntil) : now - clockAt >= 60e3) {
@@ -689,7 +691,10 @@ export function initStrategies(loadScript, acct) {
     if (!clockUntil || now >= Date.parse(clockUntil)) return null;
     // the 15 minutes after a close (regular or early) still move: the indicative feed runs 15 minutes late
     if (justClosed(now)) return null;
-    return clockUntil;
+    if (!und) return clockUntil;
+    if (optionsOpen(now, und) || justClosed(now, undefined, und)) return null;
+    const next = nextOptionsOpen(now, und);
+    return next < Date.parse(clockUntil) ? new Date(next).toISOString() : clockUntil;
   }
   const closedChains = new Map();    // 'und exp' -> { until, feed, q } downloaded after the close
   const closedQuotes = new Map();    // contract -> { until, bid, ask, t } downloaded after the close
@@ -697,7 +702,7 @@ export function initStrategies(loadScript, acct) {
   // live quotes for one expiration (OPRA when the account has it, else the indicative feed)
   // (`pre`: the expiration's chain when it's already downloaded, as the scan downloads all of its expirations at once)
   async function loadQuotes(und, exp, pre = null) {
-    const until = await closedUntil();
+    const until = await closedUntil(und);
     const kept = closedChains.get(`${und} ${exp}`);
     if (until && kept?.until === until) { st.feed = kept.feed; return copyQuotes(kept.q); }
     const api = acct.api();
@@ -721,7 +726,7 @@ export function initStrategies(loadScript, acct) {
   async function loadLatest(syms) {
     const api = acct.api();
     if (!api || !syms.length) return;
-    const until = await closedUntil();
+    const until = await closedUntil(st.und);
     const put = (sym, bid, ask, t) => {
       const old = st.quotes[sym] || {};
       st.quotes[sym] = { ...old, bid, ask, t: t || old.t || null };
@@ -2003,7 +2008,7 @@ export function initStrategies(loadScript, acct) {
     const sig = legSig();
     try {
       // while the market is closed the quotes kept since the close don't change: nothing to download or redraw
-      const until = await closedUntil();
+      const until = await closedUntil(st.und);
       const closed = !!until && syms.every((s) => closedQuotes.get(s)?.until === until);
       if (closed !== !!st.liveClosed) { st.liveClosed = closed; $('sLiveStat').textContent = liveStats(nets()); }
       if (closed) return;
@@ -2330,7 +2335,7 @@ export function initStrategies(loadScript, acct) {
     sc.inputs = null;
     let rows = [], done = 0, closed = false, mb = null, chains = {};
     // the clock, the minute bars and every expiration's chain in one download, all at the same time
-    const until = await closedUntil();
+    const until = await closedUntil(und);
     const fresh = exps.filter((e) => !(until && closedChains.get(`${und} ${e}`)?.until === until));
     await Promise.all([
       acct.api().clock().then((c) => { closed = c?.is_open === false; }, () => { /* unknown: open */ }),

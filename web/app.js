@@ -5,7 +5,7 @@
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
 import * as stream from './stream.js';
-import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
+import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -620,6 +620,19 @@ function orderOptionSymbols(orders) {
   }
   return out;
 }
+// The underlyings of the option positions and open orders' option legs.
+function optionUnds(positions, orders) {
+  const syms = [...(positions || []).filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders || [])];
+  return [...new Set(syms.map((s) => OCC.exec(s)?.[1]).filter(Boolean))];
+}
+// Whether any of `unds`' options trade at `now` (some trade outside the regular session: hours.js).
+const undsTrading = (unds, now = Date.now()) => unds.some((u) => optionsOpen(now, u));
+// The first instant after `now` at which any of `unds`' options trade, when that's before the market's next open
+// (`next`, an ISO time); else `next`.
+function firstOptionsOpen(next, unds, now = Date.now()) {
+  const t = Math.min(Date.parse(next), ...unds.map((u) => nextOptionsOpen(now, u)));
+  return t < Date.parse(next) ? new Date(t).toISOString() : next;
+}
 // What the report wants streamed (stream.js), most important first: the open option legs (positions, then open
 // orders) and their underlyings, then stocks held and in open orders.
 function streamWants(positions, orders) {
@@ -818,16 +831,21 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
 
 // The next open that option quotes downloaded now stay unchanged until: set while the market is closed, except
 // in the 15 minutes after a close (the indicative feed runs 15 minutes late, and some index ETFs' options trade
-// to 16:15). null while the market is open or the clock is unknown.
-function closingQuotesFrom(clock, now = Date.now(), settle = 15) {
+// to 16:15). null while the market is open or the clock is unknown. With `unds` (the quotes' underlyings), by
+// their own options sessions too: null while any of them trades or has just closed, and the earliest of their next
+// opens when that's before the market's (the Early Morning session's 7:30).
+function closingQuotesFrom(clock, now = Date.now(), settle = 15, unds = []) {
   if (!clock || clock.is_open || !clock.next_open) return null;
   if (justClosed(now, settle)) return null;   // regular and early closes
-  return clock.next_open;
+  if (unds.some((u) => optionsOpen(now, u) || justClosed(now, settle, u))) return null;
+  return firstOptionsOpen(clock.next_open, unds, now);
 }
-// The saved option quotes are the closing quotes of the session the market is still closed after.
-function optionQuotesFinal(clock, prev) {
-  const f = prev?.option_quotes_final;
-  return f && clock && !clock.is_open && clock.next_open === f && Date.now() < Date.parse(f) ? f : null;
+// The saved option quotes are the closing quotes of the session the market is still closed after (and none of
+// `unds`' options has traded since).
+function optionQuotesFinal(clock, prev, unds = []) {
+  const f = prev?.option_quotes_final, now = Date.now();
+  return f && clock && !clock.is_open && clock.next_open && now < Date.parse(f) && Date.parse(f) <= Date.parse(clock.next_open)
+    && !undsTrading(unds, now) && unds.every((u) => nextOptionsOpen(now, u) >= Date.parse(f)) ? f : null;
 }
 
 async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
@@ -835,6 +853,7 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const orderUnds = [...orderOpts].map((s) => OCC.exec(s)[1]);
   const openOpts = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOpts])];
   const rpUnds = [...new Set([...orderUnds, ...openOpts.map((s) => OCC.exec(s)[1])])].sort();
+  const optUnds = optionUnds(positions, orders);
   // The clock and option quotes, and the stock prices and snapshots, don't depend on each other: both are downloaded
   // at the same time, and so are the model prices' data and the day ranges after them.
   const options = async () => {
@@ -842,7 +861,7 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
     try { clock = await api.clock(); } catch (_) { clock = rpUnds.length ? prev?.clock || null : null; }
     // Option quotes don't change while the options market is closed: once the session's closing quotes are in
     // (option_quotes_final names the next open they hold until), only contracts not seen before are downloaded.
-    const final = optionQuotesFinal(clock, prev);
+    const final = optionQuotesFinal(clock, prev, optUnds);
     const option_snapshots = {};
     if (openOpts.length) {
       const have = final ? prev.option_snapshots || {} : {};
@@ -889,7 +908,7 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
     return { prices, stock_snapshots };
   };
   const [{ clock, final, option_snapshots }, { prices, stock_snapshots }] = await Promise.all([options(), stocks()]);
-  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades: null, option_quotes_final: final || closingQuotesFrom(clock),
+  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades: null, option_quotes_final: final || closingQuotesFrom(clock, Date.now(), 15, optUnds),
     stocks_quiet_at: quiet ? quiet.stocks_quiet_at : !stockSessionLive(new Date(now - 5 * 6e4)) && !stockSessionLive(new Date(now)) ? now : null };
   [out.last_trades] = await Promise.all([lastTradeData(api, clock, openOpts, prev, option_snapshots), addDayRanges(api, out, prev, rpUnds)]);
   return out;
@@ -956,7 +975,8 @@ async function fetchBundle(creds, benchmarks, force = false) {
       const b = { ...cache, positions, orders, ...parents };
       // the saved quotes are the closing ones (fetch just new contracts), else fetch them all once more
       if (clockNow) b.clock = clockNow;
-      const final = optionQuotesFinal(b.clock, cache);
+      const optUnds = optionUnds(positions, orders);
+      const final = optionQuotesFinal(b.clock, cache, optUnds);
       const allOpts = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders)])];
       b.option_snapshots = { ...(b.option_snapshots || {}) };
       const newOpts = final ? allOpts.filter((s) => !b.option_snapshots[s]) : allOpts;
@@ -964,7 +984,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
         step(`Loading quotes and Greeks for ${newOpts.length} option contracts…`);
         Object.assign(b.option_snapshots, await api.optionSnapshots(newOpts));
       }
-      b.option_quotes_final = final || closingQuotesFrom(b.clock);
+      b.option_quotes_final = final || closingQuotesFrom(b.clock, Date.now(), 15, optUnds);
       const rpUnds = [...new Set([...orderOptionSymbols(orders)].map((s) => OCC.exec(s)[1]))];
       const newUnds = rpUnds.filter((u) => !(b.stock_snapshots?.default || {})[u]);
       if (stockSessionLive() || newUnds.length) {
@@ -1310,13 +1330,15 @@ let lastAutoAt = 0;
 const CLOSED_EVERY = 10 * 60e3;
 // While it's open, live updates (here and in the Strategy explorer's live price panel) run every 15 seconds.
 const LIVE_EVERY = 15e3;
-const marketClosed = () => lastBundle?.clock?.is_open === false;
+// (closed: unless options held or in open orders trade in an extended session now, hours.js)
+const marketClosed = () => lastBundle?.clock?.is_open === false && !undsTrading(optionUnds(lastBundle.positions, lastBundle.orders));
 const rpEdited = () => Boolean(rep && rep.edited());
-// Update once more a minute after the next market open (fresh quotes), whatever the page is doing.
+// Update once more a minute after the next market open (fresh quotes), whatever the page is doing; or after the
+// next extended options session's open, when options held or in open orders trade in it first.
 let openTimer = null;
-function scheduleOpen(clock) {
+function scheduleOpen(clock, unds = []) {
   clearTimeout(openTimer);
-  const t = clock && !clock.is_open && Date.parse(clock.next_open || '');
+  const t = clock && !clock.is_open && clock.next_open && Date.parse(firstOptionsOpen(clock.next_open, unds.filter((u) => !optionsOpen(Date.now(), u))));
   if (!t) return;
   const wait = Math.min(Math.max(t - Date.now(), 0) + 60e3, 2 ** 31 - 1);
   openTimer = setTimeout(function tick() {
@@ -1447,7 +1469,7 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   lastPositions = bundle.positions || [];
   stream.want('report', streamWants(lastPositions, lastOrders));
   lastCancelled = await recentCancels(new Alpaca(creds), lastOrders);
-  scheduleOpen(bundle.clock);
+  scheduleOpen(bundle.clock, optionUnds(lastPositions, lastOrders));
   const sig = bundleSig(bundle);
   if (onlyIfChanged && sig === lastSig) return null;      // nothing new: keep the report as it is
   lastSig = sig;
