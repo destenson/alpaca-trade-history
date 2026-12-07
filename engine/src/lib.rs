@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod fairvalue;
+pub mod forecast;
 pub mod fillodds;
 pub mod fullypaid;
 pub mod glossary;

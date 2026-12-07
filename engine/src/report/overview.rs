@@ -2,13 +2,73 @@
 
 use serde_json::{json, Value};
 
-use super::{isod, jf, jr, jraw, jvec, pn, profit_factor, table, Cell, Report, Tbl, GAIN, LOSS, NEUTRAL, S};
+use super::{isod, jf, jr, jraw, jvec, pn, profit_factor, table, Cell, Report, Tbl, CLOUD_Z, GAIN, LOSS, NEUTRAL, S};
+use crate::forecast::{self, Forecast, Paths};
 use crate::metrics;
 use crate::util::{self, cummax, linspace, money, num, pct};
+
+/// Each path's values less one.
+fn minus1_paths(p: &Paths) -> Paths {
+    add_paths(p, -1.0)
+}
+
+/// Each path's values plus ``c``.
+fn add_paths(p: &Paths, c: f64) -> Paths {
+    p.iter().map(|v| v.iter().map(|x| x + c).collect()).collect()
+}
 
 fn s3(i: usize) -> &'static str {
     [S[1], S[2], S[3]][i % 3]
 }
+
+/// A forecast's traces (see ``forecast``): its cloud, the paths' quantiles at a bell curve's ``CLOUD_Z``, and its
+/// median, dash-dotted in the line's color, from the line's last value ``v0`` at ``x0`` on. ``spec``: the hover's
+/// number format; ``meta`` tags the account's two forecasts, which the "Include open trades" checkbox picks from.
+#[allow(clippy::too_many_arguments)]
+fn fc_traces(x0: &str, v0: f64, f: &Forecast, paths: &Paths, color: &str, group: &str, name: &str, spec: &str, meta: Option<&str>) -> Vec<Value> {
+    let x: Vec<Value> = std::iter::once(json!(x0)).chain(f.dates.iter().map(|d| json!(isod(*d)))).collect();
+    let phi = |z: f64| 0.5 * (1.0 + util::erf(z / std::f64::consts::SQRT_2));
+    let q = |p: f64| std::iter::once(v0).chain(forecast::quantile(paths, p)).collect::<Vec<f64>>();
+    let bands: Vec<(Vec<f64>, Vec<f64>)> = CLOUD_Z.iter().map(|z| (q(phi(-z)), q(phi(*z)))).collect();
+    let mut out = Report::cloud(&x, &bands, color, group);
+    let cd: Vec<Value> = bands[0].0.iter().zip(&bands[0].1).map(|(a, b)| json!([jr(*a, 5), jr(*b, 5)])).collect();
+    out.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} forecast", name), "x": x, "y": jvec(&q(0.5), 5), "customdata": cd,
+        "line": {"color": color, "width": 1.5, "dash": "dashdot"}, "showlegend": false, "legendgroup": group,
+        "hovertemplate": format!("%{{x}}<br>{} forecast %{{y:{s}}} (±2σ %{{customdata[0]:{s}}} to %{{customdata[1]:{s}}})<extra></extra>", name, s = spec)}));
+    if let Some(m) = meta {
+        for t in out.iter_mut() {
+            t["meta"] = json!(m);
+        }
+    }
+    out
+}
+
+/// The account's forecasts as ``fc_traces``, from its returns' paths ``r`` turned into the chart's values by ``of``:
+/// both of them (tagged for the checkbox) when it has open trades, else the one from its own past returns.
+#[allow(clippy::too_many_arguments)]
+fn fc_account(x0: &str, v0: f64, f: &Forecast, of: impl Fn(&Paths) -> Paths, color: &str, group: &str, name: &str, spec: &str) -> Vec<Value> {
+    match &f.open {
+        Some(op) => {
+            let mut out = fc_traces(x0, v0, f, &of(op), color, group, name, spec, Some("fc:open"));
+            out.extend(fc_traces(x0, v0, f, &of(&f.hist), color, group, name, spec, Some("fc:hist")));
+            out
+        }
+        None => fc_traces(x0, v0, f, &of(&f.hist), color, group, name, spec, None),
+    }
+}
+
+/// The "Include open trades" checkbox (the report's script shows one forecast or the other, see ``fc_account``),
+/// put into a figure's card above its chart.
+fn with_fc_check(fig: String, f: Option<&Forecast>) -> String {
+    if f.map(|f| f.open.is_none()).unwrap_or(true) {
+        return fig;
+    }
+    let lab = "<label class=\"check fcopen\" title=\"On: the forecast follows every open position on its underlying's simulated price (options valued by Black-Scholes at their model volatility, at intrinsic value from their expiration). Off: it resamples the account's own past daily returns at its recent volatility\"><input type=\"checkbox\" class=\"fc-open\" checked> Include open trades in the forecast</label>";
+    fig.replacen("<div class=\"plot\"", &format!("{}<div class=\"plot\"", lab), 1)
+}
+
+/// What the forecasts are, for the charts' subtitles.
+const FC_SUB: &str = "Dash-dotted: the next month's forecast (the median), its cloud shading out to ±2σ; drawn by resampling past trading days at each series' volatility now (the header Model's), with no drift.";
 
 impl<'a> Report<'a> {
     pub fn overview(&mut self) {
@@ -61,6 +121,7 @@ impl<'a> Report<'a> {
             }
             parts.push(Self::tiles(&tiles));
         }
+        let fc = self.forecast();
         if let Some(e) = &a.equity {
             let x: Vec<String> = e.dates.iter().map(|d| isod(*d)).collect();
             let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": if self.share { "Portfolio" } else { "Account equity" }, "x": x,
@@ -71,8 +132,23 @@ impl<'a> Report<'a> {
             }
             for (i, (sym, bf)) in a.bench.iter().enumerate() {
                 data.push(json!({"type": "scatter", "mode": "lines", "name": if self.share { sym.clone() } else { format!("{} with same deposits", sym) },
-                    "x": x, "y": jvec(&bf.value, 2), "line": {"color": s3(i), "width": 2},
+                    "x": x, "y": jvec(&bf.value, 2), "line": {"color": s3(i), "width": 2}, "legendgroup": sym,
                     "hovertemplate": format!("%{{x}}<br>{} $%{{y:,.2f}}<extra></extra>", sym)}));
+            }
+            if let (Some(f), Some(x0)) = (&fc, x.last()) {
+                data[0]["legendgroup"] = json!("acct");
+                let eq0 = *e.equity.last().unwrap();
+                data.extend(fc_account(x0, eq0, f, |r| forecast::levels(eq0, r), S[0], "acct", "Equity", "$,.2f"));
+                // deposits are known: flat to the end
+                let nd = *e.net_deposits.last().unwrap();
+                let fx: Vec<String> = std::iter::once(x0.clone()).chain(f.dates.iter().map(|d| isod(*d))).collect();
+                data.push(json!({"type": "scatter", "mode": "lines", "name": "Net deposits", "x": fx, "y": vec![jr(nd, 2); fx.len()], "showlegend": false, "legendgroup": "deps",
+                    "line": {"color": NEUTRAL, "width": 2, "shape": "hv", "dash": "dot"}, "hovertemplate": "%{x}<br>Deposits $%{y:,.2f}<extra></extra>"}));
+                data[1]["legendgroup"] = json!("deps");
+                for (i, (sym, bf)) in a.bench.iter().enumerate() {
+                    let (Some(p), Some(v0)) = (f.bench.get(sym), bf.value.last()) else { continue };
+                    data.extend(fc_traces(x0, *v0, f, &forecast::levels(*v0, p), s3(i), sym, sym, "$,.2f", None));
+                }
             }
             let nm = money(self.notional, false, 0);
             let title = if self.share { format!("Growth of {} vs. benchmarks", nm) } else { "Equity vs. deposits vs. benchmarks".into() };
@@ -81,7 +157,9 @@ impl<'a> Report<'a> {
             } else {
                 "Benchmarks buy the benchmark with every deposit on the day it lands, so dollar values are directly comparable."
             };
-            parts.push(self.fig("f_equity", data, json!({"yaxis": {"tickprefix": "$"}, "hovermode": "x unified"}), 360, "", &title, sub, true));
+            let sub = if fc.is_some() { format!("{} {}", sub, FC_SUB) } else { sub.to_string() };
+            let fig = self.fig("f_equity", data, json!({"yaxis": {"tickprefix": "$"}, "hovermode": "x unified"}), 360, "", &title, &sub, true);
+            parts.push(with_fc_check(fig, fc.as_deref()));
             parts.push(self.waterfall());
         }
         self.section("overview", "Overview", parts.concat());
@@ -150,18 +228,42 @@ impl<'a> Report<'a> {
         let x: Vec<String> = e.dates.iter().map(|d| isod(*d)).collect();
         let mut parts = Vec::new();
         let minus1 = |v: &[f64]| v.iter().map(|t| t - 1.0).collect::<Vec<f64>>();
-        let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Portfolio", "x": x, "y": jvec(&minus1(&e.twr), 5), "line": {"color": S[0], "width": 2}})];
+        let fc = self.forecast();
+        let x0 = x.last().cloned().unwrap_or_default();
+        let lastv = |v: &[f64]| v.last().copied().unwrap_or(f64::NAN);
+        let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Portfolio", "x": x, "y": jvec(&minus1(&e.twr), 5), "line": {"color": S[0], "width": 2}, "legendgroup": "acct"})];
         for (i, (sym, bf)) in a.bench.iter().enumerate() {
-            data.push(json!({"type": "scatter", "mode": "lines", "name": sym, "x": x, "y": jvec(&minus1(&bf.twr), 5), "line": {"color": s3(i), "width": 2}}));
+            data.push(json!({"type": "scatter", "mode": "lines", "name": sym, "x": x, "y": jvec(&minus1(&bf.twr), 5), "line": {"color": s3(i), "width": 2}, "legendgroup": sym}));
         }
-        parts.push(self.fig("f_twr", data, json!({"yaxis": {"tickformat": "+.0%"}, "hovermode": "x unified"}), 340, "", "Time-weighted return",
-            "Deposits removed (Modified Dietz, daily) – this is the skill-only comparison against simply holding the index.", true));
+        if let Some(f) = &fc {
+            let t0 = lastv(&e.twr);
+            data.extend(fc_account(&x0, t0 - 1.0, f, |r| minus1_paths(&forecast::levels(t0, r)), S[0], "acct", "Portfolio", "+.1%"));
+            for (i, (sym, bf)) in a.bench.iter().enumerate() {
+                let Some(p) = f.bench.get(sym) else { continue };
+                let t0 = lastv(&bf.twr);
+                data.extend(fc_traces(&x0, t0 - 1.0, f, &minus1_paths(&forecast::levels(t0, p)), s3(i), sym, sym, "+.1%", None));
+            }
+        }
+        let sub = "Deposits removed (Modified Dietz, daily) – this is the skill-only comparison against simply holding the index.";
+        let sub = if fc.is_some() { format!("{} {}", sub, FC_SUB) } else { sub.to_string() };
+        let fig = self.fig("f_twr", data, json!({"yaxis": {"tickformat": "+.0%"}, "hovermode": "x unified"}), 340, "", "Time-weighted return", &sub, true);
+        parts.push(with_fc_check(fig, fc.as_deref()));
 
-        let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Your cumulative P&L", "x": x, "y": jvec(&e.cum_pnl, 2), "line": {"color": S[0], "width": 2}})];
+        let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Your cumulative P&L", "x": x, "y": jvec(&e.cum_pnl, 2), "line": {"color": S[0], "width": 2}, "legendgroup": "acct"})];
         for (i, (sym, bf)) in a.bench.iter().enumerate() {
-            data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} buy & hold P&L", sym), "x": x, "y": jvec(&bf.cum_pnl, 2), "line": {"color": s3(i), "width": 2}}));
+            data.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} buy & hold P&L", sym), "x": x, "y": jvec(&bf.cum_pnl, 2), "line": {"color": s3(i), "width": 2}, "legendgroup": sym}));
         }
-        parts.push(self.fig("f_cumpnl", data, json!({"yaxis": {"tickprefix": "$"}, "hovermode": "x unified"}), 320, "", "Cumulative P&L in dollars vs. buy & hold", "", false));
+        if let Some(f) = &fc {
+            let (c0, eq0) = (lastv(&e.cum_pnl), lastv(&e.equity));
+            data.extend(fc_account(&x0, c0, f, |r| add_paths(&forecast::levels(eq0, r), c0 - eq0), S[0], "acct", "Your cumulative P&L", "$,.2f"));
+            for (i, (sym, bf)) in a.bench.iter().enumerate() {
+                let Some(p) = f.bench.get(sym) else { continue };
+                let (c0, v0) = (lastv(&bf.cum_pnl), lastv(&bf.value));
+                data.extend(fc_traces(&x0, c0, f, &add_paths(&forecast::levels(v0, p), c0 - v0), s3(i), sym, &format!("{} buy & hold P&L", sym), "$,.2f", None));
+            }
+        }
+        let fig = self.fig("f_cumpnl", data, json!({"yaxis": {"tickprefix": "$"}, "hovermode": "x unified"}), 320, "", "Cumulative P&L in dollars vs. buy & hold", if fc.is_some() { FC_SUB } else { "" }, false);
+        parts.push(with_fc_check(fig, fc.as_deref()));
 
         let data = vec![json!({"type": "bar", "x": x, "y": jvec(&e.pnl, 2), "name": "Daily P&L",
             "marker": {"color": e.pnl.iter().map(|v| pn(*v)).collect::<Vec<_>>()},
@@ -205,14 +307,33 @@ impl<'a> Report<'a> {
 
         if let Some(ro) = &a.rolling {
             if ro.vol.iter().filter(|v| !v.is_nan()).count() > 2 {
-                let data = vec![json!({"type": "scatter", "mode": "lines", "name": "Rolling vol (21d, ann.)", "x": x, "y": jvec(&ro.vol, 4), "line": {"color": S[0], "width": 2}, "showlegend": false})];
-                parts.push(self.fig("f_rvol", data, json!({"yaxis": {"tickformat": ".0%"}}), 240, "", "Rolling 21-day volatility (annualized)", "", false));
-                let data = vec![json!({"type": "scatter", "mode": "lines", "name": "Rolling Sharpe", "x": x, "y": jvec(&ro.sharpe, 3), "line": {"color": S[0], "width": 2}, "showlegend": false})];
-                parts.push(self.fig("f_rsharpe", data, json!({}), 240, "", "Rolling 21-day Sharpe", "", false));
+                let ann = crate::reprice::TRADING_DAYS.sqrt();
+                let sub = if fc.is_some() { FC_SUB } else { "" };
+                // the account's rolling statistic ahead: each path's own returns after the latest 21 days' (see ``forecast::rolling``)
+                let pb = a.bench.get(&a.primary_benchmark).map(|b| b.ret.as_slice());
+                let pbp = fc.as_ref().and_then(|f| f.bench.get(&a.primary_benchmark));
+                let roll = |stat: &dyn Fn(&[f64], Option<&[f64]>) -> f64, v0: f64, name: &str, spec: &str| -> Vec<Value> {
+                    match &fc {
+                        Some(f) if v0.is_finite() => fc_account(&x0, v0, f, |r| forecast::rolling(&e.ret, r, pb, pbp, stat), S[0], "acct", name, spec),
+                        _ => vec![],
+                    }
+                };
+                let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Rolling vol (21d, ann.)", "x": x, "y": jvec(&ro.vol, 4), "line": {"color": S[0], "width": 2}, "showlegend": false})];
+                data.extend(roll(&|w, _| util::std1(w) * ann, lastv(&ro.vol), "Rolling vol", ".1%"));
+                let fig = self.fig("f_rvol", data, json!({"yaxis": {"tickformat": ".0%"}}), 240, "", "Rolling 21-day volatility (annualized)", sub, false);
+                parts.push(with_fc_check(fig, fc.as_deref()));
+                let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Rolling Sharpe", "x": x, "y": jvec(&ro.sharpe, 3), "line": {"color": S[0], "width": 2}, "showlegend": false})];
+                data.extend(roll(&|w, _| util::mean(w) / util::std1(w) * ann, lastv(&ro.sharpe), "Rolling Sharpe", ".2f"));
+                let fig = self.fig("f_rsharpe", data, json!({}), 240, "", "Rolling 21-day Sharpe", sub, false);
+                parts.push(with_fc_check(fig, fc.as_deref()));
                 if let Some(beta) = &ro.beta {
-                    let data = vec![json!({"type": "scatter", "mode": "lines", "name": "Rolling beta", "x": x, "y": jvec(beta, 3), "line": {"color": S[0], "width": 2}, "showlegend": false})];
+                    let mut data = vec![json!({"type": "scatter", "mode": "lines", "name": "Rolling beta", "x": x, "y": jvec(beta, 3), "line": {"color": S[0], "width": 2}, "showlegend": false})];
+                    if pbp.is_some() {
+                        data.extend(roll(&|w, b| b.map(|b| util::cov1(w, b) / util::var1(b)).unwrap_or(f64::NAN), lastv(beta), "Rolling beta", ".2f"));
+                    }
                     let t = format!("Rolling 21-day beta to {}", a.primary_benchmark);
-                    parts.push(self.fig("f_rbeta", data, json!({}), 240, "", &t, "", false));
+                    let fig = self.fig("f_rbeta", data, json!({}), 240, "", &t, sub, false);
+                    parts.push(with_fc_check(fig, fc.as_deref()));
                 }
             }
         }

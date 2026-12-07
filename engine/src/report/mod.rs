@@ -24,6 +24,8 @@ pub const S: [&str; 8] = ["var:series-1", "var:series-2", "var:series-3", "var:s
 pub const GAIN: &str = "var:gain";
 pub const LOSS: &str = "var:loss";
 pub const NEUTRAL: &str = "var:muted";
+/// The bands of a cloud (see ``Report::cloud``): a bell curve's standard deviations, outermost first.
+pub const CLOUD_Z: [f64; 8] = [2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5, 0.25];
 
 pub fn pn(v: f64) -> &'static str {
     if v >= 0.0 {
@@ -664,6 +666,9 @@ pub struct Report<'a> {
     pub pricing: rp::Pricing,
     /// the header's Model setting at Kalman filter (see ``rp::Market::kalman``)
     pub kalman: bool,
+    /// the one-month forecasts (see ``forecast``), worked out once
+    pub fc: Option<std::rc::Rc<crate::forecast::Forecast>>,
+    pub fc_ready: bool,
 }
 
 impl<'a> Report<'a> {
@@ -682,7 +687,23 @@ impl<'a> Report<'a> {
             generated,
             pricing: rp::Pricing::Auto,
             kalman: false,
+            fc: None,
+            fc_ready: false,
         }
+    }
+
+    /// The one-month forecasts of the account and the benchmarks (see ``forecast``); None in the shared view.
+    pub fn forecast(&mut self) -> Option<std::rc::Rc<crate::forecast::Forecast>> {
+        if self.share {
+            return None;
+        }
+        if !self.fc_ready {
+            let now = self.now;
+            self.market();
+            self.fc = crate::forecast::run(self.a, self.market.as_ref(), &now).map(std::rc::Rc::new);
+            self.fc_ready = true;
+        }
+        self.fc.clone()
     }
 
     pub fn today(&self) -> NaiveDate {
@@ -784,6 +805,30 @@ impl<'a> Report<'a> {
         let sub = if subtitle.is_empty() { String::new() } else { format!("<p class=\"sub\">{}</p>", subtitle) };
         let foot = if note.is_empty() { String::new() } else { format!("<p class=\"note\">{}</p>", note) };
         format!("<figure class=\"card{}\">{}{}<div class=\"plot\" id=\"{}\"></div>{}</figure>", if wide { " wide" } else { "" }, head, sub, fid, foot)
+    }
+
+    /// A line's uncertainty as a cloud behind it, as the web app's ``cloud()`` (strategies.js) draws it: one faint
+    /// band for each of ``CLOUD_Z`` (outermost first), so the shading is densest at the line and fades out like a bell
+    /// curve. ``bands``: each band's (low, high) at every ``x``; ``group``: the legend group it shows and hides with.
+    pub fn cloud(x: &[Value], bands: &[(Vec<f64>, Vec<f64>)], color: &str, group: &str) -> Vec<Value> {
+        bands
+            .iter()
+            .map(|(lo, hi)| {
+                let xs: Vec<Value> = x.iter().chain(x.iter().rev()).cloned().collect();
+                let ys: Vec<Value> = hi.iter().chain(lo.iter().rev()).map(|v| jr(*v, 4)).collect();
+                json!({"type": "scatter", "mode": "lines", "x": xs, "y": ys, "fill": "toself", "fillcolor": color, "opacity": 0.06,
+                    "line": {"width": 0}, "hoverinfo": "skip", "showlegend": false, "legendgroup": group})
+            })
+            .collect()
+    }
+
+    /// ``cloud`` around ``ys`` with standard error ``sd`` at each point.
+    pub fn cloud_sd(x: &[Value], ys: &[f64], sd: &[f64], color: &str, group: &str) -> Vec<Value> {
+        let bands: Vec<(Vec<f64>, Vec<f64>)> = CLOUD_Z
+            .iter()
+            .map(|z| (ys.iter().zip(sd).map(|(y, s)| y - z * s).collect(), ys.iter().zip(sd).map(|(y, s)| y + z * s).collect()))
+            .collect();
+        Self::cloud(x, &bands, color, group)
     }
 
     pub fn tiles(items: &[(String, String, String)]) -> String {

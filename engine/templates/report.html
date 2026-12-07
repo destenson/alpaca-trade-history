@@ -241,11 +241,28 @@ function draw(id) {
   // a chart drawn while hidden (another tab, or a reading not picked) gets Plotly's 700 px default width and
   // keeps it: draw it when it is shown instead
   if (el.offsetParent === null) { drawn.delete(id); return; }
+  spec = fcPick(spec);
   if (spec.symlog) spec = symlogSpec(spec);
   Plotly.react(el, resolve(spec.data), layoutFor(spec), { displaylogo: false, responsive: true,
     modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'] });
   drawn.add(id);
 }
+// the forecasts' "Include open trades" checkbox: the account's forecast with its open trades (traces tagged
+// fc:open) or from its own past returns (fc:hist); one setting for every chart, kept on this device
+function fcOpen() { try { return localStorage.getItem('aa-fc-open') !== '0'; } catch (e) { return true; } }
+function fcPick(spec) {
+  const want = fcOpen() ? 'fc:open' : 'fc:hist';
+  if (!spec.data.some((t) => t.meta === 'fc:open' || t.meta === 'fc:hist')) return spec;
+  return Object.assign({}, spec, { data: spec.data.filter((t) => t.meta !== 'fc:open' && t.meta !== 'fc:hist' || t.meta === want) });
+}
+root.querySelectorAll('input.fc-open').forEach((cb) => {
+  cb.checked = fcOpen();
+  cb.addEventListener('change', () => {
+    try { localStorage.setItem('aa-fc-open', cb.checked ? '1' : '0'); } catch (e) {}
+    root.querySelectorAll('input.fc-open').forEach((o) => { o.checked = cb.checked; });
+    for (const id of Object.keys(FIGS)) if (drawn.has(id) && FIGS[id].data.some((t) => t.meta === 'fc:open')) draw(id);
+  });
+});
 function drawVisible() {
   root.querySelectorAll('section.tab.on .plot').forEach(el => { if (el.offsetParent !== null) draw(el.id); });
 }
