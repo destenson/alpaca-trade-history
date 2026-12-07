@@ -9,6 +9,7 @@
 - `strategies.js` — the Strategy explorer, the prices it asks for, the feed choice, the Kalman request.
 - `hours.js` — market hours: the NYSE calendar and every session time, the 23/5 overnight session included (the engine's twin is `engine/src/hours.rs`). Never write a session time anywhere else.
 - `data.js` — the shared market-data cache every bar, snapshot, option chain and clock request goes through (via the Alpaca client), so the report and the explorer never download the same data twice. Add a new market-data request as an Alpaca method that calls into it.
+- `stream.js` — Alpaca's websocket streams (order events, stock prints, option quotes), held by one tab per account and shared with the others; what it receives goes into `data.js`'s cache.
 - `payoff.js` — the payoff chart drawing, shared with the report because the engine compiles this file in.
 - `style.css` — theme tokens and layout.
 - `engine-worker.js` — starts the engine in a worker, so a run never blocks scrolling.

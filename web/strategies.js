@@ -1407,6 +1407,7 @@ export function initStrategies(loadScript, acct) {
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       if (st.order && st.order.x.und !== und) stopEditing();
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null;
+      acct.want?.({ stocks: [und] });
       renderBands();
       loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; draw(); } }).catch(() => {});
       sc.run++; sc.rows = []; sc.qcache = {}; sc.about = ''; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;

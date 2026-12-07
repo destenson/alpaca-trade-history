@@ -4,6 +4,7 @@
 
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
+import * as stream from './stream.js';
 import { nyDay as nyDayOf, nyMin as nyMinOf, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
@@ -524,6 +525,14 @@ function orderOptionSymbols(orders) {
     for (const sym of [o.symbol, ...(o.legs || []).map((l) => l.symbol)]) if (sym && OCC.test(sym)) out.add(sym);
   }
   return out;
+}
+// What the report wants streamed (stream.js), most important first: the open option legs (positions, then open
+// orders) and their underlyings, then stocks held and in open orders.
+function streamWants(positions, orders) {
+  const legs = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOptionSymbols(orders)])];
+  const stocks = [...legs.map((s) => OCC.exec(s)[1]), ...positions.filter((p) => !OCC.test(p.symbol)).map((p) => p.symbol),
+    ...orders.flatMap((o) => [o.symbol, ...(o.legs || []).map((l) => l.symbol)]).filter((x) => x && !OCC.test(x))];
+  return { stocks, options: legs };
 }
 const actDate = (a) => (a.transaction_time || a.date || '').slice(0, 10);
 const posKey = (ps) => ps.map((p) => `${p.symbol}:${p.qty}`).sort().join(',');
@@ -1236,10 +1245,20 @@ const userBusy = (ms = 1200) => Date.now() - lastScrollAt < ms || pointerHeld ||
 async function whenStill(ms = 1200) {
   while (userBusy(ms)) await new Promise((r) => setTimeout(r, 200));
 }
+// Order events stream (stream.js): positions and open orders are downloaded on an event (or a reconnection, which
+// may have missed some), and at least every ORDERS_EVERY in case something changes them without one; otherwise
+// a live update keeps the ones it has. Without the stream they're downloaded on every live update.
+const ORDERS_EVERY = 5 * 60e3;
+let ordersDirty = false, lastOrdersAt = 0, orderTimer = null;
+function orderEvent() {
+  ordersDirty = true;
+  clearTimeout(orderTimer);
+  orderTimer = setTimeout(liveTick, 400);
+}
 async function liveTick() {
   if (liveBusy || refreshing || !lastCreds || !lastBundle || document.hidden || $('result').hidden || currentView !== 'full'
       || $('ordDlg').open || rpEdited()) return;
-  if (marketClosed() && Date.now() - Math.max(lastLiveAt, lastAutoAt) < CLOSED_EVERY) return;
+  if (!ordersDirty && marketClosed() && Date.now() - Math.max(lastLiveAt, lastAutoAt) < CLOSED_EVERY) return;
   lastLiveAt = Date.now();
   liveBusy = true;
   spin();
@@ -1247,8 +1266,11 @@ async function liveTick() {
   stepSink = () => {};
   try {
     const api = new Alpaca(lastCreds);
-    const [positions, orders] = await Promise.all([api.positions(), api.openOrders()]);
+    const keep = stream.ordersLive() && !ordersDirty && Date.now() - lastOrdersAt < ORDERS_EVERY;
+    if (!keep) { ordersDirty = false; lastOrdersAt = Date.now(); }
+    const [positions, orders] = keep ? [lastBundle.positions || [], lastBundle.orders || []] : await Promise.all([api.positions(), api.openOrders()]);
     if (posKey(positions) !== posKey(lastBundle.positions || [])) { stepSink = sink; liveBusy = false; return refresh(false, true); }
+    stream.want('report', streamWants(positions, orders));
     const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(lastBundle.activities), lastBundle.bars, lastBundle);
     const b = { ...lastBundle, positions, orders, ...snaps, prices: { ...(lastBundle.prices || {}), ...snaps.prices } };
     if (!snaps.clock) b.clock = lastBundle.clock;
@@ -1267,6 +1289,7 @@ async function liveTick() {
     stepSink = sink;
     liveBusy = false;
     spin();
+    if (ordersDirty) orderEvent();      // an order event came in meanwhile
   }
 }
 setInterval(liveTick, LIVE_EVERY);
@@ -1292,10 +1315,12 @@ let lastBundle = null;     // what the report on screen was built from (live upd
 async function analyze(creds, force = false, onlyIfChanged = false) {
   const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
   const engine = loadEngine();   // download the engine in parallel with the API calls
+  ordersDirty = false; lastOrdersAt = Date.now();     // positions and open orders are downloaded now
   const { bundle, meta } = await fetchBundle(creds, benchmarks, force);
   lastMeta = meta;
   lastOrders = bundle.orders || [];
   lastPositions = bundle.positions || [];
+  stream.want('report', streamWants(lastPositions, lastOrders));
   lastCancelled = await recentCancels(new Alpaca(creds), lastOrders);
   scheduleOpen(bundle.clock);
   const sig = bundleSig(bundle);
@@ -1339,6 +1364,7 @@ function applyResult(out) {
 
 async function run(creds) {
   lastCreds = creds;
+  stream.start(creds, { feed: () => FEED.mode, onOrder: orderEvent });
   $('login').hidden = true;
   $('unlock').hidden = true;
   $('progress').hidden = false;
@@ -1540,6 +1566,8 @@ const strategies = initStrategies(loadScript, {
   openGroups: () => reports?.open_groups || [],
   // the compiled engine, for the explorer's Kalman filters
   engine: () => loadEngine(),
+  // the explorer's symbol, streamed after the report's (stream.js)
+  want: (w) => stream.want('explorer', w),
   // an open order changed in the explorer: a new limit only -> the usual change popup (replaced in place);
   // other legs or quantity -> cancel it and place the new order, putting the original back if that fails
   edit: (id, ref) => openOrderDialog({ id, ref }),

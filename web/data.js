@@ -16,9 +16,12 @@
 //  - option snapshots and chains: kept for SNAP_MS, or while the options market has stayed closed since (from 15
 //    minutes after a close to the next open: options don't trade overnight).
 //  - the clock: kept until the market next opens or closes, at most CLOCK_MS.
+//  - streamed symbols (stream.js): their prints and quotes are written into the kept snapshots as they arrive
+//    (streamPatch), and the snapshots are kept for STREAM_SNAP_MS while they stream (for the Greeks, IV and daily bar
+//    the stream doesn't carry). A download never puts back an older print or quote than a streamed one.
 import { stockLive, nextStockOpen, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
 
-export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 15e3;
+export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 15e3, STREAM_SNAP_MS = 5 * 60e3;
 const TF_MS = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5, '1Day': 864e5 };
 const tfMs = (tf) => TF_MS[tf] ?? 6e4;
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -44,9 +47,9 @@ const nextDay = (day) => { const d = new Date(day + 'T12:00:00Z'); d.setUTCDate(
 
 // one cache per set of keys (paper and live accounts can have different data subscriptions)
 const stores = new Map();
-function store(api) {
-  const id = api.dataKey || '';
-  if (!stores.has(id)) stores.set(id, { bars: new Map(), snaps: new Map(), opts: new Map(), chains: new Map(), clock: null, busy: new Map() });
+function store(api) { return storeOf(api.dataKey || ''); }
+function storeOf(id) {
+  if (!stores.has(id)) stores.set(id, { bars: new Map(), snaps: new Map(), opts: new Map(), chains: new Map(), clock: null, busy: new Map(), streamed: null });
   return stores.get(id);
 }
 // one download at a time per cache entry: a request for an entry being downloaded waits for it, then reads it
@@ -164,12 +167,16 @@ export async function snapshots(api, kind, symbols, net, settled) {
   const key = (sym) => `${kind}|${sym}`;
   const syms = [...new Set(symbols)];
   return serial(s, syms.map(key), async () => {
-    const ok = (e) => e && (now - e.at < SNAP_MS || (e.v && settled(e.at, now)));   // a miss isn't kept long
-    const need = syms.filter((sym) => !ok(map.get(key(sym))));
+    // a miss isn't kept long; a streamed symbol's snapshot is kept while it streams
+    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || (e.v && settled(e.at, now)));
+    const need = syms.filter((sym) => !ok(sym, map.get(key(sym))));
     if (need.length) {
       count(`snapshots ${kind}`, false);
       const got = await net(need);
-      for (const sym of need) map.set(key(sym), { at: now, v: got[sym] ?? null });
+      for (const sym of need) {
+        const old = map.get(key(sym)), v = got[sym] ?? null;
+        map.set(key(sym), { at: now, v: old?.p && v ? newer(old.v, v) : v, p: old?.p && !!v });
+      }
     } else count(`snapshots ${kind}`, true);
     const out = {};
     for (const sym of syms) { const v = map.get(key(sym))?.v; if (v) out[sym] = v; }
@@ -213,4 +220,33 @@ export async function clock(api, net) {
     s.clock = { at: Date.now(), v, flip };
     return v;
   });
+}
+
+// ----------------------------------------------------------------------------------------- streams
+// the books a stream writes into: option quotes and trades into 'option', stock trades into the usual stock books
+// (not 'stock overnight', a feed of its own)
+const STREAM_BOOKS = { option: ['option'], stock: ['stock default', 'stock iex'] };
+const streams = (s, kind, sym) => !!s.streamed && (kind === 'option' ? s.streamed.option.has(sym) : STREAM_BOOKS.stock.includes(kind) && s.streamed.stock.has(sym));
+const tOf = (x) => Date.parse(x?.t || '') || 0;
+// a downloaded snapshot, keeping the kept one's print and quote where they're newer
+function newer(old, v) {
+  const out = { ...v };
+  for (const f of ['latestTrade', 'latestQuote']) if (old?.[f] && tOf(old[f]) > tOf(v[f])) out[f] = old[f];
+  return out;
+}
+/** Which symbols stream now for these keys (`dataKey`: the Alpaca client's): {stocks, options}, or null for none. */
+export function setStreamed(dataKey, subs) {
+  storeOf(dataKey).streamed = subs ? { stock: new Set(subs.stocks || []), option: new Set(subs.options || []) } : null;
+}
+/** A streamed print or quote (`field`: 'latestTrade' or 'latestQuote') for `sym` (`kind`: 'stock' or 'option'): written
+ *  into the kept snapshots that are older. A symbol with no snapshot kept yet waits for its first download. */
+export function streamPatch(dataKey, kind, sym, field, value) {
+  const s = stores.get(dataKey);
+  if (!s || !value) return;
+  const map = kind === 'option' ? s.opts : s.snaps;
+  for (const book of STREAM_BOOKS[kind] || []) {
+    const k = `${book}|${sym}`, e = map.get(k);
+    if (!e?.v || tOf(e.v[field]) >= tOf(value)) continue;
+    map.set(k, { ...e, v: { ...e.v, [field]: value }, p: true });
+  }
 }
