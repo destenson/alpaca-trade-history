@@ -268,6 +268,31 @@ export async function optionChain(api, und, exp, range, net) {
   });
 }
 
+/** Several expirations' whole option chains in one download (and its pages) through the cache: `net(from, to)`
+ *  downloads {rows: {contract: snapshot}, feed} for every expiration from `from` to `to`. Each expiration is kept
+ *  as optionChain keeps it, so a later optionChain call for one of them is answered from here. {exp: {rows, feed}} */
+export async function optionChains(api, und, exps, net) {
+  const s = store(api), list = [...new Set(exps)].sort();
+  const k = (exp) => `${und}|${exp}||`;
+  return serial(s, list.map((exp) => `chain|${k(exp)}`), async () => {
+    const now = Date.now(), out = {};
+    const kept = (exp) => { const e = s.chains.get(k(exp)); return e && (now - e.at < SNAP_MS || optionsSettled(e.at, now)) ? e : null; };
+    const need = list.filter((exp) => !kept(exp));
+    count('option chain', !need.length);
+    if (need.length) {
+      const v = await net(need[0], need[need.length - 1]);
+      const by = Object.fromEntries(need.map((exp) => [exp, {}]));
+      for (const [sym, snap] of Object.entries(v.rows || {})) {
+        const d = sym.slice(-15, -9), exp = `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`;
+        if (by[exp]) by[exp][sym] = snap;
+      }
+      for (const exp of need) s.chains.set(k(exp), { at: now, v: { rows: by[exp], feed: v.feed } });
+    }
+    for (const exp of list) out[exp] = s.chains.get(k(exp)).v;
+    return out;
+  });
+}
+
 /** The market clock through the cache: kept until the market next opens or closes, at most CLOCK_MS; the kept copy's
  *  timestamp is the current time. */
 export async function clock(api, net) {

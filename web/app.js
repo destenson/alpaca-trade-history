@@ -5,7 +5,7 @@
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
 import * as stream from './stream.js';
-import { nyDay as nyDayOf, nyMin as nyMinOf, regularOpen, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
+import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -315,7 +315,8 @@ class Alpaca {
   // twice, for the multi-leg orders' leg ids and for recent cancels)
   async closedOrders(after) {
     const k = this.dataKey, c = closedSeen.get(k), now = Date.now(), from = after ? Date.parse(after) : -Infinity;
-    if (c && now - c.at < 30e3 && from >= c.from && (c.list.length < 500 || from > c.from)) {
+    if (c && now - c.at < 30e3 && from === c.from) return c.list;     // the same download
+    if (c && now - c.at < 30e3 && from > c.from) {
       const last = c.list.length ? Date.parse(c.list[c.list.length - 1].submitted_at) : Infinity;
       // the kept list holds every order submitted after `after` unless it was cut at 500 before reaching it
       if (c.list.length < 500 || from >= last) return c.list.filter((o) => !after || Date.parse(o.submitted_at) > from);
@@ -347,11 +348,16 @@ class Alpaca {
     const merged = { timestamp: [], equity: [], cashflow: {}, timeframe: '1D' };
     const seen = new Set();
     let cur = new Date(startISO);
-    const end = new Date();
+    const end = new Date(), windows = [];
     while (cur < end) {
       const nxt = new Date(Math.min(cur.getTime() + 365 * 864e5, end.getTime()));
-      const r = await this.get(`${this.base}/v2/account/portfolio/history`, {
-        timeframe: '1D', start: iso(cur), end: iso(nxt), cashflow_types: 'ALL', pnl_reset: 'no_reset' });
+      windows.push([cur, nxt]);
+      cur = nxt;
+    }
+    // every window at the same time, merged in order
+    const got = await Promise.all(windows.map(([a, b]) => this.get(`${this.base}/v2/account/portfolio/history`, {
+      timeframe: '1D', start: iso(a), end: iso(b), cashflow_types: 'ALL', pnl_reset: 'no_reset' })));
+    for (const r of got) {
       (r.timestamp || []).forEach((t, i) => {
         if (seen.has(t)) return;
         seen.add(t);
@@ -363,7 +369,6 @@ class Alpaca {
           col.push(arr[i] ?? 0);
         }
       });
-      cur = nxt;
     }
     for (const col of Object.values(merged.cashflow)) while (col.length < merged.timestamp.length) col.push(0);
     return merged;
@@ -408,6 +413,12 @@ class Alpaca {
       return out;
     };
     if (mode === 'iex') return { bars: await pull('iex', until ?? now), end: until ?? now };
+    // mix: IEX from the bar the full feed's end falls in, downloaded at the same time as the full feed (the full feed
+    // has every print before it, so the merge below is the same as starting IEX at each symbol's last full-feed bar)
+    const mixed = mode === 'mix' && (until ?? now) > sipEnd;
+    const len = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5 }[timeframe];
+    const edge = timeframe === '1Day' ? nyAt(nyDayOf(sipEnd), 0) : len ? Math.floor(sipEnd / len) * len : null;
+    const early = mixed && edge != null ? pull('iex', until ?? now, () => iso(new Date(Math.max(Date.parse(start), edge)))).catch(() => ({})) : null;
     let bars, end = sipEnd;
     try { bars = await pull(undefined, sipEnd); }
     catch (e) {
@@ -415,10 +426,10 @@ class Alpaca {
       note('(using IEX feed)');
       return { bars: await pull('iex', until ?? now), end: until ?? now };
     }
-    if (mode === 'mix' && (until ?? now) > sipEnd) {
+    if (mixed) {
       // IEX from each symbol's last full-feed bar (its close is newer there), or from the start
       const lastT = (s) => bars[s]?.length ? bars[s][bars[s].length - 1].t : start;
-      const tail = await pull('iex', until ?? now, lastT).catch(() => ({}));
+      const tail = early ? await early : await pull('iex', until ?? now, lastT).catch(() => ({}));
       for (const [s, list] of Object.entries(tail)) {
         const from = bars[s]?.length ? Date.parse(bars[s][bars[s].length - 1].t) : -Infinity;
         const more = list.filter((b) => Date.parse(b.t) >= from);
@@ -527,23 +538,28 @@ class Alpaca {
   // (data.js): {rows: {contract: snapshot}, feed: undefined (OPRA) or 'indicative'}. The account's own feed when it
   // has one, else the indicative feed; throws when neither answers.
   optionChain(und, exp, range = null) {
-    return data.optionChain(this, und, exp, range, async () => {
-      const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
-      let err;
-      for (const feed of [undefined, 'indicative']) {
-        try {
-          const rows = {}, params = { expiration_date: exp, limit: 1000, feed, strike_price_gte: range?.gte, strike_price_lte: range?.lte };
-          for (let i = 0; i < 20; i++) {
-            const r = await this.get(url, params);
-            Object.assign(rows, r?.snapshots || {});
-            if (!r?.next_page_token) break;
-            params.page_token = r.next_page_token;
-          }
-          return { rows, feed };
-        } catch (e) { err = e; }
-      }
-      throw err;
-    });
+    return data.optionChain(this, und, exp, range, () => this.fetchChain(und, { expiration_date: exp, strike_price_gte: range?.gte, strike_price_lte: range?.lte }));
+  }
+  // Several expirations' chains in one download (data.js keeps each like optionChain): {exp: {rows, feed}}
+  optionChains(und, exps) {
+    return data.optionChains(this, und, exps, (from, to) => this.fetchChain(und, from === to ? { expiration_date: from } : { expiration_date_gte: from, expiration_date_lte: to }));
+  }
+  async fetchChain(und, query) {
+    const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
+    let err;
+    for (const feed of [undefined, 'indicative']) {
+      try {
+        const rows = {}, params = { ...query, limit: 1000, feed };
+        for (let i = 0; i < 100; i++) {
+          const r = await this.get(url, params);
+          Object.assign(rows, r?.snapshots || {});
+          if (!r?.next_page_token) break;
+          params.page_token = r.next_page_token;
+        }
+        return { rows, feed };
+      } catch (e) { err = e; }
+    }
+    throw err;
   }
 }
 
@@ -738,13 +754,24 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
     trades = {};
     // closed: every strike of each expiration; open: the strikes within 5% of each untraded leg's
     const jobs = [];
-    if (open) for (const x of untraded) { const m = OCC.exec(x), k = +m[4] / 1000; jobs.push([m[1], `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, k * 0.95, k * 1.05]); }
-    else for (const und of unds) for (const exp of exps[und]) jobs.push([und, exp]);
-    for (const [und, exp, lo, hi] of jobs) {
-      let rows = {};
-      try { rows = (await api.optionChain(und, exp, lo == null ? null : { gte: lo.toFixed(2), lte: hi.toFixed(2) })).rows; }
-      catch (_) { /* neither feed answered: leave these strikes out */ }
+    // (one download per expiration: the untraded legs of one expiration share one strike range, from the lowest to
+    // the highest; all of them at the same time)
+    if (open) {
+      const by = new Map();
+      for (const x of untraded) {
+        const m = OCC.exec(x), k = +m[4] / 1000, exp = `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`;
+        const j = by.get(`${m[1]} ${exp}`);
+        if (j) { j[2] = Math.min(j[2], k * 0.95); j[3] = Math.max(j[3], k * 1.05); j[4].push([k * 0.95, k * 1.05]); }
+        else by.set(`${m[1]} ${exp}`, [m[1], exp, k * 0.95, k * 1.05, [[k * 0.95, k * 1.05]]]);
+      }
+      jobs.push(...by.values());
+    } else for (const und of unds) for (const exp of exps[und]) jobs.push([und, exp]);
+    const got = await Promise.all(jobs.map(([und, exp, lo, hi]) => api.optionChain(und, exp, lo == null ? null : { gte: lo.toFixed(2), lte: hi.toFixed(2) })
+      .then((c) => c.rows, () => ({}))));      // neither feed answered: leave these strikes out
+    for (const [i, rows] of got.entries()) {
+      const near = jobs[i][4];      // only the strikes within 5% of one of the legs, as each leg's own range would have it
       for (const [sym, sn] of Object.entries(rows)) {
+        if (near) { const k = +sym.slice(-8) / 1000; if (!near.some(([a, b]) => k >= +a.toFixed(2) && k <= +b.toFixed(2))) continue; }
         if (sn?.latestTrade?.p > 0 && sn.latestTrade.t) trades[sym] = { p: +sn.latestTrade.p, t: sn.latestTrade.t };
       }
     }
@@ -953,6 +980,13 @@ async function fetchBundle(creds, benchmarks, force = false) {
   }
 
   step('Checking keys and loading account…');
+  // what doesn't depend on anything downloads at the same time as the key check: the new activity and, on an update,
+  // the equity history since the last download (a refused key still reports the key check's error)
+  const quiet = (p) => { p.catch(() => {}); return p; };
+  const lastAct = cache && cache.activities.map(actDate).filter(Boolean).sort().pop();
+  const actsP = quiet(cache ? api.activities(lastAct ? new Date(Date.parse(lastAct) - 3 * 864e5).toISOString().slice(0, 10) : undefined) : api.activities());
+  const lastTs = cache?.portfolio_history?.timestamp?.at(-1);
+  const histP = cache && lastTs ? quiet(api.portfolioHistory(iso(new Date((lastTs - 7 * 86400) * 1000)))) : null;
   let account;
   try { account = await api.account(); }
   catch (e) {
@@ -963,31 +997,25 @@ async function fetchBundle(creds, benchmarks, force = false) {
   }
   let activities, portfolio_history, bars, barStart, barsFullAt, newActs = [];
   if (cache) {
-    const last = cache.activities.map(actDate).filter(Boolean).sort().pop();
-    const after = last ? new Date(Date.parse(last) - 3 * 864e5).toISOString().slice(0, 10) : undefined;
     step('Downloading new account activity…');
-    const fresh = await api.activities(after);
+    const fresh = await actsP;
     const known = new Set(cache.activities.map((a) => a.id));
     newActs = fresh.filter((a) => !a.id || !known.has(a.id));
     activities = mergeActivities(cache.activities, fresh);
     note(`${newActs.length} new`);
-    const lastTs = cache.portfolio_history.timestamp.at(-1);
-    step('Updating daily equity history…');
-    portfolio_history = lastTs
-      ? mergeHistory(cache.portfolio_history, await api.portfolioHistory(iso(new Date((lastTs - 7 * 86400) * 1000))))
-      : cache.portfolio_history;
   } else {
     step('Downloading account activity…');
-    activities = await api.activities();
-    const first = activities.map(actDate).filter(Boolean).sort()[0] || new Date(now - 365 * 864e5).toISOString().slice(0, 10);
-    step('Downloading daily equity history…');
-    portfolio_history = await api.portfolioHistory(`${first}T00:00:00Z`);
-    note(`${portfolio_history.timestamp.length} days`);
+    activities = await actsP;
   }
   const first = activities.map(actDate).filter(Boolean).sort()[0] || new Date(now - 365 * 864e5).toISOString().slice(0, 10);
   barStart = new Date(new Date(first).getTime() - 7 * 864e5).toISOString().slice(0, 10) + 'T00:00:00Z';
-  step('Downloading open positions…');
-  const positions = pre ? pre.positions : await api.positions();
+  // the equity history, positions, open orders and daily prices don't depend on each other: all at the same time
+  step('Downloading equity history, positions, open orders and daily prices…');
+  const phP = cache ? (histP ? histP.then((h) => mergeHistory(cache.portfolio_history, h)) : Promise.resolve(cache.portfolio_history))
+    : api.portfolioHistory(`${first}T00:00:00Z`);
+  const posP = quiet(pre ? Promise.resolve(pre.positions) : api.positions());
+  const ordP = quiet(pre ? Promise.resolve(pre.orders) : api.openOrders());
+  quiet(phP);
   const allSyms = syms(activities);
   let barsTried;
   const weekly = !cache || !(now - (cache.barsFullAt || 0) < BARS_FULL_DAYS * 864e5) || cache.barStart !== barStart;
@@ -1012,12 +1040,12 @@ async function fetchBundle(creds, benchmarks, force = false) {
     if (redo.length) bars = { ...bars, ...await api.dailyBars(redo, barStart) };
     barsFullAt = cache.barsFullAt;
   }
-  step('Downloading open orders…');
-  const orders = pre ? pre.orders : await api.openOrders();
-  const snaps = await fetchSnapshots(api, positions, orders, tradedUnderlyings(activities), bars, cache);
-  const bundle = { account, activities, portfolio_history, positions, bars, orders, ...await legParents(api, cache, orders), ...snaps };
-  await addIntraday(api, bundle);
-  const fv = await addFairValueData(api, bundle, cache, barStart);
+  const [ph, positions, orders] = await Promise.all([phP, posP, ordP]);
+  portfolio_history = ph;
+  if (!cache) note(`${portfolio_history.timestamp.length} days`);
+  const [snaps, parents] = await Promise.all([fetchSnapshots(api, positions, orders, tradedUnderlyings(activities), bars, cache), legParents(api, cache, orders)]);
+  const bundle = { account, activities, portfolio_history, positions, bars, orders, ...parents, ...snaps };
+  const [, fv] = await Promise.all([addIntraday(api, bundle), addFairValueData(api, bundle, cache, barStart)]);
   await saveCache(creds, { ...bundle, ...fv, barStart, barsFullAt, barsTried, savedAt: now });
   return { bundle, meta: { mode: cache ? 'update' : 'full', calls: api.calls, newActs: newActs.length } };
 }

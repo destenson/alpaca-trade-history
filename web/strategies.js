@@ -695,13 +695,14 @@ export function initStrategies(loadScript, acct) {
   const closedQuotes = new Map();    // contract -> { until, bid, ask, t } downloaded after the close
   const copyQuotes = (q) => Object.fromEntries(Object.entries(q).map(([k, v]) => [k, { ...v }]));
   // live quotes for one expiration (OPRA when the account has it, else the indicative feed)
-  async function loadQuotes(und, exp) {
+  // (`pre`: the expiration's chain when it's already downloaded, as the scan downloads all of its expirations at once)
+  async function loadQuotes(und, exp, pre = null) {
     const until = await closedUntil();
     const kept = closedChains.get(`${und} ${exp}`);
     if (until && kept?.until === until) { st.feed = kept.feed; return copyQuotes(kept.q); }
     const api = acct.api();
     if (!api) throw new Error('no account keys in this tab: refresh the report first');
-    const chain = await api.optionChain(und, exp);     // the shared cache (data.js): the report's own download when it has one
+    const chain = pre || await api.optionChain(und, exp);     // the shared cache (data.js): the report's own download when it has one
     st.feed = chain.feed;
     const rows = Object.entries(chain.rows);
     const q = {};
@@ -731,8 +732,9 @@ export function initStrategies(loadScript, acct) {
       if (k && k.until === until) put(sym, k.bid, k.ask, k.t); else need.push(sym);
     }
     if (!need.length) return;
-    const r = await api.get(`${acct.data}/v1beta1/options/quotes/latest`, { symbols: need.join(','), feed: st.feed });
-    for (const [sym, q] of Object.entries(r?.quotes || {})) {
+    // through the shared option snapshots (data.js), which the report's live updates and the streams keep current
+    const r = await api.optionSnapshots(need);
+    for (const [sym, q] of Object.entries(r).map(([k, v]) => [k, v?.latestQuote])) {
       const bid = +q?.bp > 0 ? +q.bp : null, ask = +q?.ap > 0 ? +q.ap : null;
       put(sym, bid, ask, q?.t);
       if (until) closedQuotes.set(sym, { until, bid, ask, t: q?.t || null });
@@ -924,7 +926,7 @@ export function initStrategies(loadScript, acct) {
   async function optionable(sym) {
     if (!hasOpts.has(sym)) {
       if (!acct.api()) return false;
-      hasOpts.set(sym, asset(sym).then((a) => {
+      hasOpts.set(sym, optionAsset(sym).then((x) => (x === undefined ? asset(sym) : x)).then((a) => {
         if (!a) hasOpts.delete(sym);
         return Array.isArray(a?.attributes) && a.attributes.includes('has_options');
       }));
@@ -936,7 +938,25 @@ export function initStrategies(loadScript, acct) {
   // device so they're never looked up again; other failures are asked again next time
   const UNKNOWN_KEY = 'alpaca-analyzer.unknownSymbols';
   const unknown = new Set((() => { try { return JSON.parse(localStorage.getItem(UNKNOWN_KEY) || '[]'); } catch (_) { return []; } })());
+  // Every active symbol with options, in one download per page (instead of a lookup per symbol): what optionable and
+  // tradesOptions ask, and most names; a symbol not in it is looked up on its own only for its name.
+  let optionAssets = null;
+  function optionList() {
+    const api = acct.api();
+    if (!api) return Promise.resolve(null);
+    optionAssets ||= api.get(`${api.base}/v2/assets`, { status: 'active', attributes: 'has_options' })
+      .then((list) => new Map((Array.isArray(list) ? list : []).map((a) => [a.symbol, a])))
+      .catch(() => { optionAssets = null; return null; });
+    return optionAssets;
+  }
+  // the asset record when the symbol has options (null when it doesn't); undefined when the list couldn't be had
+  const optionAsset = (sym) => optionList().then((m) => (m ? m.get(sym) || null : undefined));
   function asset(sym) {
+    if (unknown.has(sym)) return Promise.resolve(null);
+    if (!assets.has(sym)) return optionAsset(sym).then((a) => (a !== undefined && a !== null ? a : lookup(sym)));
+    return assets.get(sym);
+  }
+  function lookup(sym) {
     if (unknown.has(sym)) return Promise.resolve(null);
     if (!assets.has(sym)) {
       const api = acct.api();
@@ -981,7 +1001,7 @@ export function initStrategies(loadScript, acct) {
   // Without an account to ask, every symbol passes.
   function tradesOptions(sym) {
     if (!acct.api()) return Promise.resolve(true);
-    return asset(sym).then((a) => a?.status === 'active' && a.tradable === true && Array.isArray(a.attributes) && a.attributes.includes('has_options'));
+    return optionAsset(sym).then((x) => (x === undefined ? asset(sym) : x)).then((a) => a?.status === 'active' && a.tradable === true && Array.isArray(a.attributes) && a.attributes.includes('has_options'));
   }
   // The most active options underlyings (Cboe's list, saved with each deployment), top 50 by volume, those held and
   // those whose options Alpaca can't trade left out.
@@ -2308,9 +2328,15 @@ export function initStrategies(loadScript, acct) {
     $('scRun').disabled = true; $('scStop').hidden = false;
     sc.qcache = {};                           // fresh quotes on every scan
     sc.inputs = null;
-    let rows = [], done = 0, closed = false, mb = null;
-    try { closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: open */ }
-    try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
+    let rows = [], done = 0, closed = false, mb = null, chains = {};
+    // the clock, the minute bars and every expiration's chain in one download, all at the same time
+    const until = await closedUntil();
+    const fresh = exps.filter((e) => !(until && closedChains.get(`${und} ${e}`)?.until === until));
+    await Promise.all([
+      acct.api().clock().then((c) => { closed = c?.is_open === false; }, () => { /* unknown: open */ }),
+      loadMinuteBars(und).then((x) => { mb = x; }, () => { mb = null; }),
+      fresh.length ? acct.api().optionChains(und, fresh).then((x) => { chains = x; }, () => { /* each expiration on its own */ }) : null,
+    ]);
     if (closed) { try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ } }
     await pricingReady(await engineMod());
     // the stock's realized volatility, from its 5-minute bars (the engine's, with the first expiration's filters)
@@ -2320,7 +2346,7 @@ export function initStrategies(loadScript, acct) {
       for (const exp of exps) {
         if (run !== sc.run || und !== st.und) return;
         $('scStatus').textContent = `Scanning ${und}: ${expLabel(exp)} (${++done} of ${exps.length})…`;
-        const quotes = await loadQuotes(und, exp);
+        const quotes = await loadQuotes(und, exp, chains[exp]);
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
         modelExp(st.chain[exp], quotes, spot, mb);
