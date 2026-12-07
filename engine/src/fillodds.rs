@@ -78,6 +78,11 @@ pub fn sessions_until(start: &util::Ts, end_day: NaiveDate) -> usize {
 }
 
 pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<FillOdds> {
+    fill_odds_at(po, market, iv_shift, 0.0)
+}
+
+/// ``fill_odds`` with the stock's volatility alone (not the legs') ``vol_shift`` (relative) higher.
+fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f64) -> Option<FillOdds> {
     let legs: Vec<_> = po.legs.iter().filter(|l| l.is_option() && l.model.is_some()).collect();
     if po.net.is_none() || po.spot.map(|s| s == 0.0).unwrap_or(true) || legs.is_empty() || legs.len() != po.legs.len() {
         return None;
@@ -102,7 +107,7 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
     // the stock moves at its legs' volatility; at Model: Kalman filter, at the pace its bars show (each path its
     // own, drifting and jumping as the filter has it, so the moves are fat-tailed), when it has bars
     let pace = market.underlyings.get(&po.underlying).and_then(|u| u.pace.clone()).filter(|_| market.kalman);
-    let sigma = (pace.as_ref().map(|p| p.vol).unwrap_or_else(|| util::mean(&ivs)) * (1.0 + iv_shift)).max(0.05);
+    let sigma = (pace.as_ref().map(|p| p.vol).unwrap_or_else(|| util::mean(&ivs)) * (1.0 + iv_shift) * (1.0 + vol_shift)).max(0.05);
 
     let key = if po.id.is_empty() { po.legs_label() } else { po.id.clone() };
     let seed = u64::from_str_radix(&util::sha1_hex(&key)[..8], 16).unwrap_or(0);
@@ -137,7 +142,7 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
         }
         Some((hs, wv.sqrt()))
     }).flatten();
-    let scale = pace.as_ref().map(|p| p.scale(t_end.max(1.0), seed)).unwrap_or(1.0);
+    let scale = pace.as_ref().map(|p| p.scale(t_end.max(1.0), seed)).unwrap_or(1.0) * (1.0 + vol_shift);
     let mut hs: Vec<f64> = pace.as_ref().map(|p| (0..np).map(|_| p.draw(&mut rng)).collect()).unwrap_or_default();
     let mut z = vec![0.0; half];
     let mut step = |log_s: &mut Vec<f64>, dt: f64, open: bool, rng: &mut util::Rng| {
@@ -286,8 +291,9 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
 }
 
 /// ``fill_odds``, and at Model: Kalman filter how uncertain its chances are: half the change in each when the
-/// volatility is one standard error higher and lower (the stock's filtered pace's, or without its bars the legs'
-/// filtered volatilities'), together with the simulation's sampling error. The same seed runs every time, so the
+/// stock's volatility is one standard error higher and lower (its filtered pace's, or without its bars the legs'
+/// filtered volatilities'), the legs' values held as they are (their own errors are in the quotes' surprises),
+/// together with the simulation's sampling error. The same seed runs every time, so the
 /// change comes from the volatility alone.
 pub fn fill_odds_sd(po: &PendingOrder, market: &Market) -> Option<FillOdds> {
     let mut f = fill_odds(po, market, 0.0)?;
@@ -300,7 +306,7 @@ pub fn fill_odds_sd(po: &PendingOrder, market: &Market) -> Option<FillOdds> {
         (!r.is_empty()).then(|| util::mean(&r))
     };
     let Some(rel) = pace.or_else(leg_rel).map(|r| r.clamp(0.0, 0.9)) else { return Some(f) };
-    let (Some(hi), Some(lo)) = (fill_odds(po, market, rel), fill_odds(po, market, -rel)) else { return Some(f) };
+    let (Some(hi), Some(lo)) = (fill_odds_at(po, market, 0.0, rel), fill_odds_at(po, market, 0.0, -rel)) else { return Some(f) };
     let np = (2 * (PATHS / 2)) as f64;
     let sd = |p: f64, a: f64, b: f64| ((a - b) / 2.0).hypot((p * (1.0 - p) / np).sqrt());
     let mut h = [None; 5];
