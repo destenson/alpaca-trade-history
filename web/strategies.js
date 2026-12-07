@@ -1493,31 +1493,33 @@ export function initStrategies(loadScript, acct) {
   };
 
   // A Gaussian cloud around line y (sd: its standard error at each point, or one for all): stacked bands out to
-  // 2 standard errors, each faint, so the shading is densest at the line and fades out like the bell curve
-  function cloud(xs, ys, sd, col) {
+  // 2 standard errors, each faint, so the shading is densest at the line and fades out like the bell curve; `group`:
+  // the legend group it shows and hides with (its line's)
+  function cloud(xs, ys, sd, col, group) {
     const out = [];
     const sds = Array.isArray(sd) ? sd : ys.map(() => sd);
     for (const z of [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25]) {
       const up = ys.map((y, i) => y + z * sds[i]), dn = ys.map((y, i) => y - z * sds[i]);
       out.push({ x: [...xs, ...[...xs].reverse()], y: [...up, ...dn.reverse()], mode: 'lines', line: { width: 0, shape: 'linear' }, fill: 'toself',
-        fillcolor: rgba(col, 0.06), hoverinfo: 'skip', showlegend: false });
+        fillcolor: rgba(col, 0.06), hoverinfo: 'skip', showlegend: false, legendgroup: group });
     }
     return out;
   }
   // the stock's price at expiration as a cloud across prices: stacked bands between the quantiles of its moves `qs`
   // (see moveCdf) that a bell curve has at 2, 1.75, … 0.25 standard deviations, each faint like the cloud's, so the
-  // shading is densest where it most likely finishes; behind the curves, in the legend once
+  // shading is densest where it most likely finishes; behind the curves, in the legend once, all of it shown and
+  // hidden together
   const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
   function xcloud(qs, spot, col) {
     return [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25].map((z, i) => {
       const lo = moveAt(qs, spot, phi(-z)), hi = moveAt(qs, spot, phi(z));
       return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
-        showlegend: i === 0, name: `${st.und} at expiration, model (±2σ $${lo.toFixed(2)}–$${hi.toFixed(2)} shaded)` };
+        showlegend: i === 0, legendgroup: 'xcloud', name: `${st.und} at expiration, model (±2σ $${lo.toFixed(2)}–$${hi.toFixed(2)} shaded)` };
     });
   }
   // a line with its uncertainty: the cloud (see cloud) under it, then the line, dash-dotted in the model's color;
   // `trace`: the line's own name, hover and data
-  const cloudLine = (xs, ys, sd, col, trace) => [...cloud(xs, ys, sd, col), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, ...trace }];
+  const cloudLine = (xs, ys, sd, col, trace) => [...cloud(xs, ys, sd, col, trace.name), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, legendgroup: trace.name, ...trace }];
   let legShapes = [];   // shape index -> leg index (the draggable strike handles)
   let drawing = Promise.resolve();
   function draw() {
@@ -1559,12 +1561,14 @@ export function initStrategies(loadScript, acct) {
     const data = [];
     const ym = at.mid ? xs.map((x) => pnlAt(at.mid.legs, x, at.mid.c)) : null;
     const yf = at.lim ? xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)) : ym;     // the shaded curve
+    // the profit and loss shading shows and hides with the curve it shades
+    const pl = 'pl';
     if (ym) {
-      data.push({ x: xs, y: yf.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false });
-      data.push({ x: xs, y: yf.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false });
-      data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', line: { color: c.accent, width: at.lim ? 1.5 : 2.5, dash: at.lim ? 'dot' : 'solid' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
+      data.push({ x: xs, y: yf.map((y) => Math.max(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.gain, 0.16), hoverinfo: 'skip', showlegend: false, legendgroup: pl });
+      data.push({ x: xs, y: yf.map((y) => Math.min(y, 0)), mode: 'lines', line: { width: 0 }, fill: 'tozeroy', fillcolor: rgba(c.loss, 0.16), hoverinfo: 'skip', showlegend: false, legendgroup: pl });
+      data.push({ x: xs, y: ym, mode: 'lines', name: 'Filled at mid', ...(at.lim ? {} : { legendgroup: pl }), line: { color: c.accent, width: at.lim ? 1.5 : 2.5, dash: at.lim ? 'dot' : 'solid' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>mid</extra>' });
     }
-    if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: st.limitName ? `At ${st.limitName}` : 'Filled at your limit', line: { color: c.accent, width: 2.5 }, hovertemplate: `$%{x:.2f} → %{y:$,.0f}<extra>${st.limitName || 'your limit'}</extra>` });
+    if (at.lim) data.push({ x: xs, y: xs.map((x) => pnlAt(at.lim.legs, x, at.lim.c)), mode: 'lines', name: st.limitName ? `At ${st.limitName}` : 'Filled at your limit', legendgroup: pl, line: { color: c.accent, width: 2.5 }, hovertemplate: `$%{x:.2f} → %{y:$,.0f}<extra>${st.limitName || 'your limit'}</extra>` });
     if (at.nat) data.push({ x: xs, y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), mode: 'lines', name: 'Filled at natural', line: { color: c.s2, width: 1.8, dash: 'dash' }, hovertemplate: '$%{x:.2f} → %{y:$,.0f}<extra>natural</extra>' });
     // at Model: Kalman filter, the P/L filled at the model value, in a cloud of its uncertainty (the model premium's
     // standard error, which shifts the whole curve)
@@ -1614,6 +1618,7 @@ export function initStrategies(loadScript, acct) {
     if (!chart.__stratHooked) {
       chart.__stratHooked = true;
       chart.on('plotly_relayout', onDrag);
+      chart.on('plotly_afterplot', syncShade);
     }
     drawn = true;
     drawQuotes(c);
@@ -1734,6 +1739,16 @@ export function initStrategies(loadScript, acct) {
     } finally { polling = false; }
   }
   setInterval(poll, 5000);
+  // after each redraw (a legend click among them): Plotly shows or hides only the price shading's band that is in the
+  // legend, so the rest of its bands (see xcloud) follow it
+  function syncShade() {
+    const chart = $('sChart'), sh = chart.layout?.shapes || [];
+    const lead = sh.find((s) => s.legendgroup === 'xcloud' && s.showlegend);
+    if (!lead) return;
+    const v = lead.visible ?? true, upd = {};
+    sh.forEach((s, j) => { if (s.legendgroup === 'xcloud' && s !== lead && (s.visible ?? true) !== v) upd[`shapes[${j}].visible`] = v; });
+    if (Object.keys(upd).length) plotly.relayout(chart, upd);
+  }
   // a strike handle was dragged: snap that leg to the nearest listed strike
   function onDrag(ev) {
     let changed = false;
