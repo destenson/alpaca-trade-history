@@ -106,15 +106,16 @@ function saveLater(s, api, k, timeframe, now, grew = false) {
 /** Stock bars through the cache. `net(symbols, timeframe, start, {adjustment, end})` downloads (Alpaca.fetchBars:
  *  {bars, end}); `feedMode` is the header's Feed. Returns what `net` would: {bars: {symbol: [raw bar]} from `start`,
  *  in time order, end: the time (ms) they reach}. A request with an `end` goes straight to the network. */
-export async function stockBars(api, net, feedMode, symbols, timeframe, start, { adjustment, end: until } = {}) {
+export async function stockBars(api, net, feedMode, symbols, timeframe, start, { adjustment, end: until, alone = false } = {}) {
   if (until != null) { count(`bars ${timeframe}`, false); return net(symbols, timeframe, start, { adjustment, end: until }); }
   const s = store(api), adj = adjustment || 'raw', startMs = Date.parse(start);
   const key = (sym) => `${sym}|${timeframe}|${feedMode}|${adj}`;
   const syms = [...new Set(symbols)];
   // the other symbols kept for this timeframe, feed and adjustment (not being downloaded now): when this request has
-  // to download the latest bars, theirs come in the same download, so the next request finds them fresh
+  // to download the latest bars, theirs come in the same download, so the next request finds them fresh (`alone`: not,
+  // for a request that must not wait on or download for other symbols, such as the explorer's for the symbol it shows)
   const suffix = `|${timeframe}|${feedMode}|${adj}`, asked = new Set(syms);
-  const others = [...s.bars.keys()].filter((k) => k.endsWith(suffix) && !s.busy.has(k)).map((k) => k.slice(0, -suffix.length)).filter((x) => !asked.has(x));
+  const others = alone ? [] : [...s.bars.keys()].filter((k) => k.endsWith(suffix) && !s.busy.has(k)).map((k) => k.slice(0, -suffix.length)).filter((x) => !asked.has(x));
   return serial(s, [...syms, ...others].map(key), async () => {
     await loadSaved(s, api, syms.map(key));
     const now = Date.now();

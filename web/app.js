@@ -456,15 +456,15 @@ class Alpaca {
 
   // Daily bars, split/dividend adjusted, as {t, c}. `adjustment` 'raw': the prices that actually traded (for valuing
   // what was held on each day).
-  async dailyBars(symbols, startISO, adjustment = 'all') {
-    const { bars } = await this.stockBars(symbols, '1Day', startISO, { adjustment });
+  async dailyBars(symbols, startISO, adjustment = 'all', opts = {}) {
+    const { bars } = await this.stockBars(symbols, '1Day', startISO, { ...opts, adjustment });
     return Object.fromEntries(Object.entries(bars).map(([s, list]) => [s, list.map((b) => ({ t: b.t, c: b.c }))]));
   }
 
   // 5-minute closes over the last two weeks (regular and extended hours; the engine keeps the regular session)
-  async intradayBars(symbols) {
+  async intradayBars(symbols, opts = {}) {
     try {
-      const { bars } = await this.stockBars(symbols, '5Min', iso(new Date(Date.now() - 14 * 864e5)));
+      const { bars } = await this.stockBars(symbols, '5Min', iso(new Date(Date.now() - 14 * 864e5)), opts);
       return Object.fromEntries(Object.entries(bars).map(([s, list]) => [s, list.map((b) => ({ t: b.t, c: b.c }))]));
     } catch (_) { return {}; }
   }

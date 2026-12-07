@@ -775,7 +775,7 @@ export function initStrategies(loadScript, acct) {
     const more = c && c.und === und && c.bars.length;
     const api = acct.api();
     const start = new Date(more ? c.at - 20 * 6e4 : Date.now() - 6 * 864e5).toISOString();
-    const raw = (await api.stockBars([und], '1Min', start).catch(() => ({ bars: {} }))).bars[und] || [];
+    const raw = (await api.stockBars([und], '1Min', start, { alone: true }).catch(() => ({ bars: {} }))).bars[und] || [];
     const fresh = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && inRegularHours(t));
     const bars = [...new Map([...(more ? c.bars : []), ...fresh]).entries()].sort((a, b) => a[0] - b[0]);
     const session = bars.length ? nyDay(bars[bars.length - 1][0]) : null;
@@ -791,8 +791,8 @@ export function initStrategies(loadScript, acct) {
   async function loadPaceBars(und) {
     if (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3) return;
     st.pbars = { und, at: Date.now() };
-    try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
-    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
+    try { const b = (await acct.api().intradayBars([und], { alone: true }))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
+    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString(), 'all', { alone: true }))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
   }
   // ---- the 72-bar MA and Bollinger bands on each timeframe (bbCore): the closes behind them, by symbol
   const bbCl = new Map();    // symbol -> {day: closes, '1h': [[start, close]], ...}
@@ -802,7 +802,7 @@ export function initStrategies(loadScript, acct) {
   async function loadDaily(syms) {
     const need = syms.filter((s) => !(Date.now() - (dbars.get(s)?.at || 0) < 3600e3));
     if (need.length) {
-      const got = await acct.api().dailyBars(need, new Date(Date.now() - 500 * 864e5).toISOString());
+      const got = await acct.api().dailyBars(need, new Date(Date.now() - 500 * 864e5).toISOString(), 'all', { alone: syms.length === 1 });
       for (const s of need) dbars.set(s, { at: Date.now(), bars: got[s] || [] });
     }
     for (const s of syms) clOf(s).dayBars = dbars.get(s)?.bars || [];
@@ -833,7 +833,7 @@ export function initStrategies(loadScript, acct) {
     let end = Date.now();
     for (const list of [syms.filter((s) => ibars.has(key(s))), syms.filter((s) => !ibars.has(key(s)))]) {
       if (!list.length) continue;
-      const r = await acct.api().stockBars(list, tf.src, iso(Math.min(...list.map(from))));
+      const r = await acct.api().stockBars(list, tf.src, iso(Math.min(...list.map(from))), { alone: syms.length === 1 });
       Object.assign(bars, r.bars);
       end = Math.min(end, r.end);
     }
@@ -1036,12 +1036,15 @@ export function initStrategies(loadScript, acct) {
       }));
       $('sActiveL').hidden = !syms.length;
       activeSyms = syms.map((x) => x.symbol);
-      fillSetups();
+      // the setups list again only when its symbols changed; otherwise only the loaded symbol's chip is marked
+      if (setupsKey() !== setupsFor) fillSetups();
+      else for (const c of $('sSetups').querySelectorAll('button.chip')) c.setAttribute('aria-pressed', String(c.firstChild.textContent === st.und));
     });
   }
   // The held and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped like the Held row;
   // downloaded when the list is first opened, and again as the symbols change while it's open
-  let activeSyms = [], heldSyms = [], setupsRun = 0;
+  let activeSyms = [], heldSyms = [], setupsRun = 0, setupsFor = null;   // setupsFor: the symbols (setupsKey) it was filled for
+  const setupsKey = () => [...new Set([...heldSyms, ...activeSyms])].join(',');
   const STATES = ['confirmed', 'forming', 'rejected', null];
   const SETUP_ORDER = [['trend', 1], ['trend', -1], ['revert', 1], ['revert', -1], ['bounce', 1], ['bounce', -1], [null, 0]];
   // the timeframe badges: each turned on or off on its own, the list and the chart following them
@@ -1064,6 +1067,7 @@ export function initStrategies(loadScript, acct) {
     $('sSetupsL').hidden = !syms.length;
     if (!$('sSetupsL').open || !syms.length || !acct.api()) return;
     const run = ++setupsRun;
+    setupsFor = setupsKey();
     const tfs = tfsOn();
     if (!tfs.length) { $('sSetups').replaceChildren(); $('sSetupsSt').textContent = 'Turn on a timeframe to see its setups.'; return; }
     const px = await acct.api().latestPrices(syms).catch(() => ({}));
@@ -1431,10 +1435,11 @@ export function initStrategies(loadScript, acct) {
       const exps = Object.keys(chain).sort();
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       if (st.order && st.order.x.und !== und) stopEditing();
-      st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null;
+      st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null; st.ready = null;
+      if (st.mb?.und !== und) st.mb = null;
       acct.want?.({ stocks: [und] });
       renderBands();
-      loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; draw(); } }).catch(() => {});
+      loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; if (st.ready?.startsWith(und + ' ')) draw(); } }).catch(() => {});
       sc.run++; sc.rows = []; sc.qcache = {}; sc.about = ''; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
       // first expiration at least a week out (the nearest one when there is none)
@@ -1462,19 +1467,36 @@ export function initStrategies(loadScript, acct) {
     st.mb = mb;
     return q;
   }
+  // The card is drawn as soon as the expiration's quotes are in; the model values follow (the limit moving with them
+  // while nobody set it, as when the header's Model changes), then the MA and bands of any timeframe not already
+  // loaded for the symbol (the setups list's bars are used as they are: the minute timer keeps them current)
   async function loadExp(reset) {
     const seq = ++st.loading;
-    status(`Loading ${st.und} quotes for ${expLabel(st.exp)}…`);
+    const und = st.und, exp = st.exp;
+    status(`Loading ${und} quotes for ${expLabel(exp)}…`);
+    const done = () => {
+      const n = Object.values(st.quotes).filter((x) => x.bid != null || x.ask != null).length;
+      status(`${und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(exp)} · quotes as of ${quoteTime()}${regimeTxt(und)}`);
+    };
     try {
-      const q = await withModel(st.exp, await loadQuotes(st.und, st.exp));
-      await loadBands([st.und]);
+      const q = await loadQuotes(und, exp);
       if (seq !== st.loading) return;
       st.quotes = q;
-      const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}${regimeTxt(st.und)}`);
+      done();
       renderBands();
       build(reset);
+      st.ready = `${und} ${exp}`;
       renderOrders(); renderPositions();
+      await withModel(exp, q);
+      if (seq !== st.loading || st.quotes !== q) return;
+      done();
+      const n = nets();
+      if (st.limitAuto !== null && st.limitAuto !== undefined && st.limit === st.limitAuto && n.entry !== null) st.limit = st.limitAuto = n.entry;
+      renderLegs(); update();
+      if (st.showPos) renderPositions(false);
+      const c = bbCl.get(und) || {};
+      const missing = TIMEFRAMES.filter((t) => !(t.id === 'day' ? c.dayBars : c[t.id])).map((t) => t.id);
+      if (missing.length) { await loadBands([und], missing); if (st.und === und) { renderBands(); draw(); } }
     } catch (e) {
       if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true);
     }
