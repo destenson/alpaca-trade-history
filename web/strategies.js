@@ -1107,7 +1107,6 @@ export function initStrategies(loadScript, acct) {
     editingBanner();
     renderOrders(false); renderPositions(false);
     update();
-    $('sName').scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
   function editingBanner() {
     const x = st.order?.x, p = st.posx;
