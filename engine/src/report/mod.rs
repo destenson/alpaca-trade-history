@@ -843,7 +843,7 @@ impl<'a> Report<'a> {
             m.kf = crate::kalman::run(&m, &a.bundle.option_snapshots, bars, &trades, &want, &self.now);
             m.kalman = self.kalman;
             for u in m.underlyings.values_mut() {
-                u.kf_vol = a.bundle.intraday.get(&u.symbol).and_then(crate::kalman::stock_vol);
+                u.kf_vol = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::stock_vol_of(&u.symbol, b));
                 if self.kalman {
                     u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);
                 }

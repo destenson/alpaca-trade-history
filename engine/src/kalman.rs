@@ -9,8 +9,8 @@
 //!   smoothing spline) run forward and then back (Rauch-Tung-Striebel). Every strike reads its volatility off the
 //!   smoothed smile, so a contract with no measurement of its own gets one from its neighbors, each weighted by
 //!   how sure its own filter is.
-//! * The stock's volatility from its 5-minute bars: the log of each half hour's realized variance measures the
-//!   log of the variance, which also follows a random walk (a stochastic-volatility filter).
+//! * The stock's volatility from its 5-minute bars, through the crate's particle filter: each half hour's realized
+//!   variance measures the variance, which drifts and can also jump (news, earnings), see ``stock_vol``.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -32,7 +32,7 @@ pub const MIN_SD: f64 = 0.003;
 pub const TRADE_SD: f64 = 0.02;
 /// The smile's stiffness: how fast its slope can change across log-moneyness (per unit of log-moneyness).
 pub const SMILE_Q: f64 = 2.0;
-/// The stock volatility filter's drift: variance of the log variance's change per half hour.
+/// The stock volatility filter's drift: variance of the log variance's change per half hour (besides its jumps).
 pub const VOL_Q: f64 = 0.007;
 /// Contracts with no measurement for this long are dropped from the saved state.
 pub const KEEP_DAYS: i64 = 10;
@@ -333,29 +333,13 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 }
 
 // ----------------------------------------------------------------------------- stock volatility
-fn digamma(mut x: f64) -> f64 {
-    let mut r = 0.0;
-    while x < 6.0 {
-        r -= 1.0 / x;
-        x += 1.0;
-    }
-    let f = 1.0 / (x * x);
-    r + x.ln() - 0.5 / x - f * (1.0 / 12.0 - f * (1.0 / 120.0 - f * (1.0 / 252.0 - f * (1.0 / 240.0 - f / 132.0))))
-}
-fn trigamma(mut x: f64) -> f64 {
-    let mut r = 0.0;
-    while x < 6.0 {
-        r += 1.0 / (x * x);
-        x += 1.0;
-    }
-    let f = 1.0 / (x * x);
-    r + 1.0 / x + f / 2.0 + (1.0 / (6.0 * x * x * x)) * (1.0 - f * (1.0 / 5.0 - f * (1.0 / 7.0 - f / 5.0)))
-}
-
 /// The stock's annualized volatility now from its 5-minute bars ([{t, c}], any order; regular sessions only), and
-/// its relative standard error. Each half hour's sum of squared log returns (the move since the previous session's
-/// last bar counted in its session's first half hour) measures that half hour's variance; the log of it, less its
-/// known bias (a log chi-square), is a measurement of the log variance, which drifts as a random walk.
+/// its relative standard error, through a particle filter (the crate's, seeded, so the same bars always give the
+/// same answer). The state is the log variance of a 5-minute return. Each half hour's squared returns (the move
+/// since the previous session's last bar counted in its session's first half hour) measure it with their exact
+/// chi-square likelihood. Between half hours it drifts (a random walk), and it can also jump (``JUMP_SD``): with
+/// odds ``JUMP_P`` each half hour and ``JUMP_P_OPEN`` at each session's open, where news such as earnings lands,
+/// so a sudden change of pace is taken up at once instead of being averaged in slowly.
 pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
     let open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
     let close = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
@@ -384,28 +368,93 @@ pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
         b.0 += r * r;
         b.1 += 1;
     }
-    const PER_DAY: f64 = 78.0; // 5-minute returns in a session
-    let mut h: Option<(f64, f64)> = None;
-    for (ss, n) in blocks.into_values() {
+    // each half hour: (a new session, mean squared return, count)
+    let mut obs: Vec<(bool, f64, f64)> = vec![];
+    let mut last_day = None;
+    for ((day, _), (ss, n)) in blocks {
         if n == 0 || !(ss > 0.0) {
             continue;
         }
-        let k = n as f64 / 2.0;
-        // the log of the mean squared 5-minute return: E[ln(chi2_n / n)] = digamma(n/2) + ln(2/n) above the log
-        // variance, with variance trigamma(n/2)
-        let z = (ss / n as f64).ln() - (digamma(k) + (2.0 / n as f64).ln());
-        let r = trigamma(k);
-        h = match h {
-            None => Some((z, r)),
-            Some((x, p)) => step1(x, p, VOL_Q, z, r).or(Some((x, p))),
-        };
+        obs.push((last_day.map(|d| d != day).unwrap_or(false), ss / n as f64, n as f64));
+        last_day = Some(day);
     }
-    let (x, p) = h?;
-    // x: log of one 5-minute return's variance
-    let vol = (x.exp() * PER_DAY * rp::TRADING_DAYS).sqrt();
-    let rel = (p.sqrt() / 2.0).min(10.0);
+    let first = obs.first()?.1;
+    let mut pf = kalman_filters::ParticleFilterBuilder::<f64>::new(1, PARTICLES)
+        .initial_mean(vec![first.ln()])
+        .initial_std(vec![1.0])
+        .process_noise_std(vec![VOL_Q.sqrt()])
+        .measurement_noise_std(vec![1.0])
+        .dt(1.0)
+        .seed(SEED)
+        .build()
+        .ok()?;
+    // the jumps' own draws (the crate's process noise is Gaussian only): a fixed sequence, like the filter's seed
+    let rng = std::cell::Cell::new(SEED ^ 0x9e37_79b9_7f4a_7c15);
+    let next = || {
+        let mut x = rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rng.set(x);
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for (i, &(new_day, m, n)) in obs.iter().enumerate() {
+        if i > 0 {
+            let p = if new_day { JUMP_P_OPEN } else { JUMP_P };
+            pf.predict(|x, _| {
+                if next() < p {
+                    // a normal draw (Box-Muller) for the jump's size
+                    let (u, v) = (next().max(1e-300), next());
+                    vec![x[0] + JUMP_SD * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()]
+                } else {
+                    x.to_vec()
+                }
+            });
+        }
+        // n * m / e^h is chi-square with n degrees of freedom: the log likelihood of h, less its peak (at h = ln m)
+        pf.update(&[m], |x, z| {
+            let d = x[0] - z[0].ln();
+            let ll = -(n / 2.0) * (d + (-d).exp() - 1.0);
+            ll.exp()
+        })
+        .ok()?;
+        if pf.effective_sample_size() < PARTICLES as f64 / 2.0 {
+            pf.resample().ok()?;
+        }
+    }
+    let (h, var) = (pf.mean()[0], pf.covariance()[0]);
+    const PER_DAY: f64 = 78.0; // 5-minute returns in a session
+    let vol = (h.exp() * PER_DAY * rp::TRADING_DAYS).sqrt();
+    let rel = (var.max(0.0).sqrt() / 2.0).min(10.0);
     (vol.is_finite() && vol > 0.0).then_some((vol, rel))
 }
+
+thread_local! {
+    /// ``stock_vol``'s answers by symbol, with the bars they came from (their count and last time): the engine
+    /// builds the market several times a run, and the bars only change on a full refresh.
+    static VOLS: std::cell::RefCell<HashMap<String, ((usize, String), Option<(f64, f64)>)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// ``stock_vol`` for ``symbol``'s bars, worked out once for the same bars.
+pub fn stock_vol_of(symbol: &str, bars: &Value) -> Option<(f64, f64)> {
+    let a = jv::arr(Some(bars));
+    let key = (a.len(), a.last().map(|b| jv::s(b, "t")).unwrap_or_default());
+    if let Some(v) = VOLS.with(|c| c.borrow().get(symbol).filter(|(k, _)| *k == key).map(|(_, v)| *v)) {
+        return v;
+    }
+    let v = stock_vol(bars);
+    VOLS.with(|c| c.borrow_mut().insert(symbol.to_string(), (key, v)));
+    v
+}
+
+/// The particle filter's size, and its seed.
+const PARTICLES: usize = 1000;
+const SEED: u64 = 20_261_207;
+/// The odds that the stock's pace jumps in a half hour, at a session's open, and the jump's size (standard
+/// deviation of the log variance's change: about a 1.6-fold change of volatility).
+pub const JUMP_P: f64 = 0.01;
+pub const JUMP_P_OPEN: f64 = 0.08;
+pub const JUMP_SD: f64 = 1.0;
 
 // ------------------------------------------------------------------------------- the engine's run
 thread_local! {
@@ -577,8 +626,31 @@ mod tests {
                 bars.push(json!({"t": t.to_rfc3339(), "c": p}));
             }
         }
+        let (v, _) = stock_vol(&Value::Array(bars.clone())).unwrap();
+        assert!((v - 0.25).abs() < 0.25 * 0.1, "{}", v);
+        // the same bars give the same answer (the filter is seeded)
+        assert_eq!(stock_vol(&Value::Array(bars)).unwrap().0, v);
+    }
+
+    #[test]
+    fn stock_vol_follows_a_jump_at_the_open() {
+        // sessions at 20% volatility, then the first hour of one at 60%: the estimate has moved most of the way
+        // already (without the jumps, a random walk alone, it gets about a third of the way)
+        let mut bars = vec![];
+        let mut p = 100.0;
+        let mut sign = 1.0;
+        let days: Vec<_> = (1..=12u32).map(|d| date_ymd(2026, 11, d + 2)).filter(|d| rp::is_trading_day(*d)).collect();
+        for (k, day) in days.iter().enumerate() {
+            let vol = if k + 1 == days.len() { 0.60 } else { 0.20 };
+            let sd = vol / (78.0 * 252.0f64).sqrt();
+            for i in 0..if k + 1 == days.len() { 12 } else { 78 } {
+                let t = from_ny(*day, 9, 30, 0) + Duration::minutes(5 * i);
+                p *= (sign * sd).exp();
+                sign = -sign;
+                bars.push(json!({"t": t.to_rfc3339(), "c": p}));
+            }
+        }
         let (v, _) = stock_vol(&Value::Array(bars)).unwrap();
-        // constant-size returns sit above the chi-square mean; within a quarter of the level is the check
-        assert!((v - 0.25).abs() < 0.25 * 0.3, "{}", v);
+        assert!(v > 0.45 && v < 0.65, "{}", v);
     }
 }
