@@ -88,8 +88,8 @@ globalThis.aaPayoff = (() => {
       return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
         showlegend: i === 0, legendgroup: group, name };
     });
-    // its center (the median), a labelled dashed line like the current price's, in `mc` (a color that stands out
-    // on the shading; at expiration only: at the next open it sits about at the current price)
+    // its center (the median), a labelled dashed line like the current price's, in `mc` (the main text color: white in the dark theme, which stands out
+    // on the green and blue shadings; at expiration only: at the next open it sits about at the current price)
     const mid = moveAt(qs, spot, 0.5);
     if (center) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: mid, x1: mid, y0: 0, y1: 1, editable: false, showlegend: false, legendgroup: group,
       line: { color: mc, width: 1, dash: 'dash' }, label: { text: `${name} ${usd(mid)}`, textangle: 0, textposition: 'start', xanchor: 'right', yanchor: 'bottom', font: { size: 11, color: mc } } });
@@ -198,7 +198,7 @@ globalThis.aaPayoff = (() => {
     for (const x of spec.xc || []) {
       if (!(x.qs?.length > 1) || !(spec.spot > 0)) continue;
       const open = x.when === 'open';
-      const s = xcloud(x.qs, spec.spot, open ? c.accent : c.s3, open ? 'xcloud-open' : 'xcloud', open ? 'Spot (at next open)' : 'Spot (at exp)', 0, !open, c.series[6] || c.ink);
+      const s = xcloud(x.qs, spec.spot, open ? c.accent : c.s3, open ? 'xcloud-open' : 'xcloud', open ? 'Spot (at next open)' : 'Spot (at exp)', 0, !open, c.ink);
       shapes.push(...s.shapes);
       data.push(s.tip);
     }
