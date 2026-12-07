@@ -385,12 +385,24 @@ class Alpaca {
   stockBars(symbols, timeframe, start, opts = {}) {
     return data.stockBars(this, (...a) => this.fetchBars(...a), FEED.mode, symbols, timeframe, start, opts);
   }
-  async fetchBars(symbols, timeframe, start, { adjustment, end: until } = {}) {
-    const now = Date.now(), sipEnd = Math.min(until ?? now, now - SIP_DELAY_MS), mode = FEED.mode;
+  // A browser repeats the CORS preflight for every new URL, so a download up to now keeps its URLs the same for a
+  // while: the full feed's end is rounded down to 5 minutes (the minutes after it come from IEX in mix mode), IEX's
+  // downloads leave the end out (now), and intraday starts are rounded down to 15 minutes (the bars before `start`
+  // are dropped again).
+  async fetchBars(symbols, timeframe, start0, { adjustment, end: until } = {}) {
+    const now = Date.now(), mode = FEED.mode, live = until == null, Q = 15 * 6e4;
+    const sipEnd = live ? Math.floor((now - SIP_DELAY_MS) / 3e5) * 3e5 : Math.min(until, now - SIP_DELAY_MS);
+    const from = Date.parse(start0);
+    const start = live && timeframe !== '1Day' && Number.isFinite(from) ? iso(new Date(Math.floor(from / Q) * Q)) : start0;
+    const res = await this.fetchBarsAt(symbols, timeframe, start, adjustment, until, now, mode, sipEnd, live);
+    if (start !== start0) for (const [sym, list] of Object.entries(res.bars)) res.bars[sym] = list.filter((b) => Date.parse(b.t) >= from);
+    return res;
+  }
+  async fetchBarsAt(symbols, timeframe, start, adjustment, until, now, mode, sipEnd, live) {
     const pull = async (feedName, endMs, startOf = () => start, syms = symbols) => {
       const out = {};
       const chunk = async (list, st0) => {
-        const params = { symbols: list.join(','), timeframe, start: st0, end: iso(new Date(endMs)), adjustment, limit: 10000, feed: feedName };
+        const params = { symbols: list.join(','), timeframe, start: st0, end: endMs == null ? undefined : iso(new Date(endMs)), adjustment, limit: 10000, feed: feedName };
         for (;;) {
           const r = await this.get(`${DATA}/v2/stocks/bars`, params);
           for (const [sym, bars] of Object.entries(r?.bars || {})) (out[sym] ||= []).push(...bars);
@@ -412,24 +424,25 @@ class Alpaca {
       }
       return out;
     };
-    if (mode === 'iex') return { bars: await pull('iex', until ?? now), end: until ?? now };
+    const iexEnd = live ? null : until;
+    if (mode === 'iex') return { bars: await pull('iex', iexEnd), end: until ?? now };
     // mix: IEX from the bar the full feed's end falls in, downloaded at the same time as the full feed (the full feed
     // has every print before it, so the merge below is the same as starting IEX at each symbol's last full-feed bar)
     const mixed = mode === 'mix' && (until ?? now) > sipEnd;
     const len = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5 }[timeframe];
-    const edge = timeframe === '1Day' ? nyAt(nyDayOf(sipEnd), 0) : len ? Math.floor(sipEnd / len) * len : null;
-    const early = mixed && edge != null ? pull('iex', until ?? now, () => iso(new Date(Math.max(Date.parse(start), edge)))).catch(() => ({})) : null;
+    const edge = timeframe === '1Day' ? nyAt(nyDayOf(sipEnd), 0) : len ? Math.floor(sipEnd / Math.max(len, live ? 15 * 6e4 : len)) * Math.max(len, live ? 15 * 6e4 : len) : null;
+    const early = mixed && edge != null ? pull('iex', iexEnd, () => iso(new Date(Math.max(Date.parse(start), edge)))).catch(() => ({})) : null;
     let bars, end = sipEnd;
     try { bars = await pull(undefined, sipEnd); }
     catch (e) {
       if (e.status !== 403) throw e;
       note('(using IEX feed)');
-      return { bars: await pull('iex', until ?? now), end: until ?? now };
+      return { bars: await pull('iex', iexEnd), end: until ?? now };
     }
     if (mixed) {
       // IEX from each symbol's last full-feed bar (its close is newer there), or from the start
       const lastT = (s) => bars[s]?.length ? bars[s][bars[s].length - 1].t : start;
-      const tail = early ? await early : await pull('iex', until ?? now, lastT).catch(() => ({}));
+      const tail = early ? await early : await pull('iex', iexEnd, lastT).catch(() => ({}));
       for (const [s, list] of Object.entries(tail)) {
         const from = bars[s]?.length ? Date.parse(bars[s][bars[s].length - 1].t) : -Infinity;
         const more = list.filter((b) => Date.parse(b.t) >= from);
@@ -1277,7 +1290,9 @@ let lastFocusCheck = 0;
 window.addEventListener('focus', () => {
   if ($('result').hidden || Date.now() - lastFocusCheck < 30e3) return;
   lastFocusCheck = Date.now();
-  checkForUpdate().then((upd) => { if (!upd) autoRefresh(); });
+  // the page stayed visible behind the other window (DevTools, say): its live updates kept running and already have
+  // what changes (positions, open orders, quotes; a fill changes the positions, which starts a full refresh)
+  checkForUpdate().then((upd) => { if (!upd && !(Date.now() - lastLiveAt < 2 * LIVE_EVERY)) autoRefresh(); });
 });
 let refreshing = false;
 // The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh

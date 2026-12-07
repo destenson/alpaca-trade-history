@@ -201,11 +201,11 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
   });
 }
 // where a kept symbol's next download starts: the bars that could still change when it was last downloaded, and
-// none before. Bars ending before then (its time less the full feed's 15-minute delay and a few minutes' margin) are
+// none before. Bars ending before then (its time less the full feed's 16-minute delay, 5 for its rounding and a few minutes' margin) are
 // final; the download starts at the bar that was still open then (intraday bars are aligned to their length; a daily
 // bar starts at midnight New York), so every symbol downloaded at the same time shares one download.
 function tailStart(e, timeframe) {
-  const settled = e.at - SIP_DELAY_MS - 4 * 6e4;
+  const settled = e.at - SIP_DELAY_MS - 9 * 6e4;     // (the full feed's end is rounded down to 5 minutes)
   if (timeframe === '1Day') return Math.max(e.from, nyAt(nyDay(settled), 0));
   const len = tfMs(timeframe);
   return Math.max(e.from, Math.floor(settled / len) * len);
