@@ -103,6 +103,23 @@ export function fitIv(sm, spot, k) {
 /** P(S_T < x) under the distribution the smile prices in (no drift): the slope of the put price in the strike,
  *  N(−d2) plus vega times the smile's slope there. The slope is taken over a quarter of a standard move either
  *  side, so noise between neighboring strikes doesn't swing it. */
+/** The chance the stock finishes at or below x, from `qs`: evenly spaced quantiles of its log move (the engine's
+ *  fat-tailed moves at Model: Kalman filter, see kf.pace), straight between them. */
+export function moveCdf(qs, spot, x) {
+  if (!(x > 0)) return 0;
+  if (!Number.isFinite(x)) return 1;
+  const m = Math.log(x / spot), n = qs.length;
+  if (m < qs[0]) return 0.5 / n * Math.max(0, 1 - (qs[0] - m) / Math.max(qs[1] - qs[0], 1e-9));
+  if (m >= qs[n - 1]) return 1 - 0.5 / n * Math.max(0, 1 - (m - qs[n - 1]) / Math.max(qs[n - 1] - qs[n - 2], 1e-9));
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) { const c = (lo + hi) >> 1; if (qs[c] <= m) lo = c; else hi = c; }
+  return (lo + 0.5 + (m - qs[lo]) / Math.max(qs[hi] - qs[lo], 1e-12)) / n;
+}
+/** A quantile p of `qs` (as for moveCdf), as a price. */
+export const moveAt = (qs, spot, p) => {
+  const u = Math.min(Math.max(p * qs.length - 0.5, 0), qs.length - 1), i = Math.floor(u), j = Math.min(i + 1, qs.length - 1);
+  return spot * Math.exp(qs[i] + (qs[j] - qs[i]) * (u - i));
+};
 export function smileCdf(sm, spot, t, x) {
   if (!(x > 0)) return 0;
   if (!Number.isFinite(x)) return 1;
@@ -275,7 +292,9 @@ export const kf = (() => {
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });
-  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false };
+  // pace: underlying -> the engine's answer about the stock's pace ({vol, volatile, moves: {expiration: quantiles}});
+  // bars: underlying -> its 5-minute bars, sent with its next request
+  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {} };
   o.ready = (async () => {
     try {
       const db = await open();
@@ -311,6 +330,7 @@ export const kf = (() => {
     const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.aa_out_ptr(), x.aa_out_len())));
     if (out.error) throw new Error(out.error);
     o.merge(out.kf);
+    if (req.und && out.pace) o.pace[req.und] = { ...out.pace, moves: { ...o.pace[req.und]?.moves, ...out.pace.moves } };
     return out.est || {};
   };
   return o;
@@ -329,8 +349,12 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
     if (x.bid > 0 && x.ask >= x.bid && x.t && x.s0q > 0) quotesIn.push([sym, x.bid, x.ask, x.t, x.s0q]);
     if (x.last?.p > 0 && x.last.t && x.s0t > 0 && x.tiv) trades.push([sym, x.last.p, x.last.t, x.s0t]);
   }
+  // the stock's pace too: its regime, and its fat-tailed moves to this expiration (its bars once, when loaded)
+  const m0 = OCC.exec(syms[0]), exp = `20${m0[2].slice(0, 2)}-${m0[2].slice(2, 4)}-${m0[2].slice(4, 6)}`;
+  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: Math.max(0, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7)) + 0.5 } };
+  if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
   let est;
-  try { est = await kf.call(mod, { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms }); } catch (e) { console.warn('Kalman filters failed:', e); return; }
+  try { est = await kf.call(mod, req); } catch (e) { console.warn('Kalman filters failed:', e); return; }
   const kalman = model.mode === 'kalman';
   for (const sym of syms) {
     const x = quotes[sym], e = est[sym];
@@ -669,6 +693,19 @@ export function initStrategies(loadScript, acct) {
 
   // the stock's realized volatility over its last 20 trading days: daily closes, squared log returns averaged
   // (no drift), annualized with 252 sessions; null with fewer than 20 returns. Kept for an hour per underlying.
+  // at Model: Kalman filter, the stock's 5-minute bars over two weeks for the engine's pace filter (its regime and
+  // fat-tailed moves, see kf.pace), sent with the next Kalman request; again after an hour
+  async function loadPaceBars(und) {
+    if (model.mode !== 'kalman' || (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3)) return;
+    st.pbars = { und, at: Date.now() };
+    try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
+  }
+  // the regime the stock's bars show, for the status line at Model: Kalman filter
+  function regimeTxt(und) {
+    const p = model.mode === 'kalman' ? kf.pace[und]?.volatile : null;
+    if (p == null) return '';
+    return ` · ${p >= 0.5 ? 'volatile' : 'calm'} regime (${Math.round(100 * Math.max(p, 1 - p))}% likely)`;
+  }
   async function loadRealizedVol(und) {
     if (st.rvol?.und === und && Date.now() - st.rvol.at < 3600e3) return st.rvol.v;
     const api = acct.api();
@@ -1046,7 +1083,7 @@ export function initStrategies(loadScript, acct) {
       try { st.quotes = await withModel(exp, await loadQuotes(st.und, exp)); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
       if (seq !== st.loading) return;
       st.exp = exp; $('sExp').value = exp;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}`);
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}`);
     }
     const m = matchStrategy(x.legs);
     if (!m) { status('This position mixes shares with options in a way the builder can\'t show.', true); return; }
@@ -1119,6 +1156,7 @@ export function initStrategies(loadScript, acct) {
     try { mb = await loadMinuteBars(st.und); } catch (_) { /* no model values */ }
     if (st.chain?.[exp] && st.spot) {
       modelExp(st.chain[exp], q, st.spot, mb);
+      await loadPaceBars(st.und);
       await kfExp(await engineMod(), st.chain[exp], q, st.spot, st.und);
     }
     st.mb = mb;
@@ -1132,7 +1170,7 @@ export function initStrategies(loadScript, acct) {
       if (seq !== st.loading) return;
       st.quotes = q;
       const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}`);
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}${regimeTxt(st.und)}`);
       build(reset);
       renderOrders(); renderPositions();
     } catch (e) {
@@ -1466,6 +1504,17 @@ export function initStrategies(loadScript, acct) {
     }
     return out;
   }
+  // the stock's price at expiration as a cloud across prices: stacked bands between the quantiles of its moves `qs`
+  // (see moveCdf) that a bell curve has at 2, 1.75, … 0.25 standard deviations, each faint like the cloud's, so the
+  // shading is densest where it most likely finishes; behind the curves, in the legend once
+  function xcloud(qs, spot, col) {
+    const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
+    return [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25].map((z, i) => {
+      const lo = moveAt(qs, spot, phi(-z)), hi = moveAt(qs, spot, phi(z));
+      return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
+        showlegend: i === 0, name: `${st.und} at expiration, model (±2σ $${lo.toFixed(2)}–$${hi.toFixed(2)} shaded)` };
+    });
+  }
   // a line with its uncertainty: the cloud (see cloud) under it, then the line, dash-dotted in the model's color;
   // `trace`: the line's own name, hover and data
   const cloudLine = (xs, ys, sd, col, trace) => [...cloud(xs, ys, sd, col), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, ...trace }];
@@ -1525,6 +1574,10 @@ export function initStrategies(loadScript, acct) {
     }
     if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
     const shapes = [];
+    // at Model: Kalman filter, where the stock is likely to finish by expiration: its fat-tailed moves (see
+    // kf.pace) shaded across prices as the model's cloud is (see cloud), out to the same reach as ±2σ
+    const mq = model.mode === 'kalman' && st.spot ? kf.pace[st.und]?.moves?.[st.exp] : null;
+    if (mq?.length > 1) shapes.push(...xcloud(mq, st.spot, c.s3));
     // the current price is part of the day: an overnight print outside the range widens it
     if (st.range) shapes.push(rangeShape(st.spot > 0 ? [Math.min(st.range[0], st.spot), Math.max(st.range[1], st.spot)] : st.range, c.muted));
     if (st.spot) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: st.spot, x1: st.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
@@ -1855,7 +1908,9 @@ export function initStrategies(loadScript, acct) {
     // own IV, not the at-the-money one for all)
     const sm = smile(all.map((k) => [k, ivOf(q('C', k)), chain.P.has(k) ? ivOf(q('P', k)) : null]), spot);
     const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t, 0);   // expected payoff per share
-    const cdf = (x) => smileCdf(sm, spot, T, x);
+    // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
+    const mq = model.mode === 'kalman' ? kf.pace[st.und]?.moves?.[exp] : null;
+    const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x);
     const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
     const out = [];
     for (const s0 of STRATEGIES) {
@@ -1981,6 +2036,7 @@ export function initStrategies(loadScript, acct) {
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
         modelExp(st.chain[exp], quotes, spot, mb);
+        await loadPaceBars(und);
         await kfExp(await engineMod(), st.chain[exp], quotes, spot, und);
         rows.push(...scanExp(exp, quotes, spot, closed, rv));
         keepTop();
@@ -2224,6 +2280,7 @@ export function initStrategies(loadScript, acct) {
       const mod = await engineMod();
       if (st.chain?.[st.exp] && st.spot && st.quotes) {
         modelExp(st.chain[st.exp], st.quotes, st.spot, st.mb);
+        await loadPaceBars(st.und);
         await kfExp(mod, st.chain[st.exp], st.quotes, st.spot, st.und);
       }
       const inp = sc.inputs;

@@ -461,7 +461,7 @@ function unquotedUnderlyings(orders, snaps) {
 // with no quotes yet, and at Model: Kalman filter the pace behind the chance of filling and of profit (they're loaded
 // whichever Model is chosen, so switching to it finds them)
 async function addIntraday(api, b) {
-  const want = [...new Set(orderOptionSymbols(b.orders).map((s) => OCC.exec(s)[1]))].sort();
+  const want = [...new Set([...orderOptionSymbols(b.orders)].map((s) => OCC.exec(s)[1]))].sort();
   if (!want.length) { b.intraday = {}; return; }
   const unquoted = unquotedUnderlyings(b.orders, b.option_snapshots);
   step(unquoted.length ? `No option quotes yet for ${unquoted.join(', ')}: loading recent 5-minute prices to estimate volatility…` : 'Loading recent 5-minute prices…');

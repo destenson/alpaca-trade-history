@@ -960,6 +960,18 @@ pub fn run(m: &rp::Market, snapshots: &Value, bars: &Value, trades: &Value, want
     STATE.with(|s| update(&mut s.borrow_mut(), obs, want, &spots, now))
 }
 
+/// How many fat-tailed moves the explorer's answer is drawn from, and how many quantiles it sends of them.
+const MOVE_DRAWS: usize = 4000;
+const MOVE_QS: usize = 200;
+
+/// ``n`` evenly spaced quantiles (at (i + ½) / n) of sorted ``xs``.
+fn quantiles(xs: &[f64], n: usize) -> Vec<f64> {
+    if xs.is_empty() {
+        return vec![];
+    }
+    (0..n).map(|i| xs[(((i as f64 + 0.5) / n as f64) * xs.len() as f64) as usize % xs.len()]).collect()
+}
+
 /// How each of ``syms``' quotes move, from its filter: its half spread (dollars) and the standard deviation of a
 /// quote's surprise (in volatility). Only contracts with a quote taken in.
 pub fn quoting(syms: &[String]) -> HashMap<String, (f64, f64)> {
@@ -970,9 +982,11 @@ pub fn quoting(syms: &[String]) -> HashMap<String, (f64, f64)> {
 }
 
 /// The Strategy explorer's request: {now: ms, spots: {underlying: price}, quotes: [[contract, bid, ask, time, stock
-/// price]], trades: [[contract, price, time, stock price then]], want: [contract], kf: saved filters}. The
-/// measurements go into the filters (this page's own, merged with ``kf``); the answer is {est: {contract: [iv,
-/// standard error]}, kf: the filters to save}.
+/// price]], trades: [[contract, price, time, stock price then]], want: [contract], kf: saved filters, und: the
+/// underlying, bars: its 5-minute bars (optional), days: {expiration: trading days}}. The measurements go into the
+/// filters (this page's own, merged with ``kf``); the answer is {est: {contract: [iv, standard error]}, kf: the
+/// filters to save, pace: {vol, volatile: the chance it's in its volatile regime, moves: {expiration: quantiles of
+/// its log move by then}} or null}.
 pub fn chain(req: &Value) -> Value {
     merge(req.get("kf"));
     let now = req.get("now").and_then(|v| v.as_f64()).map(|m| from_ms(m as i64)).unwrap_or_default();
@@ -995,7 +1009,20 @@ pub fn chain(req: &Value) -> Value {
     let want: Vec<String> = jv::arr(req.get("want")).iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let est = STATE.with(|s| update(&mut s.borrow_mut(), obs, &want, &spots, &now));
     let est: serde_json::Map<String, Value> = est.into_iter().map(|(k, (iv, sd))| (k, json!([iv, sd]))).collect();
-    json!({"est": est, "kf": saved(&now)})
+    // the stock's pace (from ``bars`` when sent, else the last ones sent for it): its regime, and its fat-tailed
+    // moves over each of ``days`` (expiration -> trading days), as quantiles
+    let und = jv::s(req, "und");
+    let pace = match req.get("bars").filter(|b| !jv::arr(Some(b)).is_empty()) {
+        Some(b) => pace_of(&und, b),
+        None => PACES.with(|c| c.borrow().get(&und).and_then(|(_, v)| v.clone())),
+    };
+    let pace = pace.map(|p| {
+        let moves: serde_json::Map<String, Value> = jv::obj(req.get("days"))
+            .map(|o| o.iter().filter_map(|(k, d)| Some((k.clone(), json!(quantiles(&p.moves(d.as_f64()?, MOVE_DRAWS, 1), MOVE_QS))))).collect())
+            .unwrap_or_default();
+        json!({"vol": p.vol, "volatile": p.volatile, "moves": moves})
+    });
+    json!({"est": est, "kf": saved(&now), "pace": pace})
 }
 
 #[cfg(test)]
