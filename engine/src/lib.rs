@@ -208,15 +208,6 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     Ok(out)
 }
 
-// The engine has no entropy source (it runs with no imports): every random draw comes from a seed, so asking for
-// entropy fails (see getrandom in Cargo.toml).
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-fn no_entropy(_: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
-}
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-getrandom::register_custom_getrandom!(no_entropy);
-
 // ------------------------------------------------------------------------------- wasm interface
 // A tiny C-style ABI so the page needs no generated glue: JS copies two UTF-8 strings into memory
 // allocated with ``aa_alloc``, calls ``aa_run`` and reads the JSON result back with ``aa_out_ptr``
