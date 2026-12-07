@@ -49,7 +49,7 @@ const nextDay = (day) => { const d = new Date(day + 'T12:00:00Z'); d.setUTCDate(
 const stores = new Map();
 function store(api) { return storeOf(api.dataKey || ''); }
 function storeOf(id) {
-  if (!stores.has(id)) stores.set(id, { bars: new Map(), snaps: new Map(), opts: new Map(), chains: new Map(), clock: null, busy: new Map(), streamed: null });
+  if (!stores.has(id)) stores.set(id, { tried: new Set(), bars: new Map(), snaps: new Map(), opts: new Map(), chains: new Map(), clock: null, busy: new Map(), streamed: null });
   return stores.get(id);
 }
 // one download at a time per cache entry: a request for an entry being downloaded waits for it, then reads it
@@ -59,6 +59,40 @@ async function serial(s, keys, fn) {
   const p = fn();
   for (const k of keys) s.busy.set(k, p);
   try { return await p; } finally { for (const k of keys) if (s.busy.get(k) === p) s.busy.delete(k); }
+}
+
+// ----------------------------------------------------------------------------------- saved bars
+// Stock bars are also saved on this device (app.js supplies `saved`: get(id) and put(id, entry), encrypted in their
+// own IndexedDB database, which the live app's older code never opens), so a new page loads them instead of
+// downloading them again. 1-minute bars aren't saved (they're only needed for the latest session); an entry is
+// written when its history grows, and for new latest bars at most every SAVE_MS, and intraday bars older than KEEP_INTRADAY_DAYS are dropped from it. Adjusted daily
+// history is downloaded again in full every FULL_DAYS (dividends rewrite it).
+export const SAVE_MS = 5 * 60e3, KEEP_INTRADAY_DAYS = 120, FULL_DAYS = 7;
+let saved = null;
+export function useSaved(store) { saved = store; }
+const savable = (timeframe) => timeframe !== '1Min';
+const slim = (b) => ({ t: b.t, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v });
+async function loadSaved(s, api, keys) {
+  if (!saved) return;
+  await Promise.all(keys.filter((k) => !s.bars.has(k) && !s.tried.has(k)).map(async (k) => {
+    s.tried.add(k);
+    try {
+      const e = await saved.get(`${api.dataKey || ''}|${k}`);
+      if (e && Array.isArray(e.list) && !s.bars.has(k)) s.bars.set(k, { ...e, savedAt: Date.now() });
+    } catch (_) { /* unreadable: downloaded again */ }
+  }));
+}
+function saveLater(s, api, k, timeframe, now, grew = false) {
+  const e = s.bars.get(k);
+  // new history (a first, earlier or full download) is saved at once; new latest bars at most every SAVE_MS
+  if (!saved || !e || !savable(timeframe) || (!grew && now - (e.savedAt || 0) < SAVE_MS)) return;
+  e.savedAt = now;
+  let { from, list } = e;
+  if (timeframe !== '1Day') {
+    const cut = now - KEEP_INTRADAY_DAYS * 864e5;
+    if (from < cut) { from = cut; list = list.filter((b) => Date.parse(b.t) >= cut); }
+  }
+  saved.put(`${api.dataKey || ''}|${k}`, { from, list: list.map(slim), at: e.at, end: e.end, fullAt: e.fullAt }).catch(() => {});
 }
 
 // ------------------------------------------------------------------------------------------- stock bars
@@ -75,6 +109,7 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
   const suffix = `|${timeframe}|${feedMode}|${adj}`, asked = new Set(syms);
   const others = [...s.bars.keys()].filter((k) => k.endsWith(suffix) && !s.busy.has(k)).map((k) => k.slice(0, -suffix.length)).filter((x) => !asked.has(x));
   return serial(s, [...syms, ...others].map(key), async () => {
+    await loadSaved(s, api, syms.map(key));
     const now = Date.now();
     const fresh = (e) => e && now - e.at < FRESH_MS || (e && stocksSettled(e.at, now));
     // per symbol: nothing to do, a tail (bars that can still change), or a head (earlier bars than kept) and a tail
@@ -82,6 +117,8 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
     for (const sym of syms) {
       const e = s.bars.get(key(sym));
       if (!e) { full.push(sym); continue; }
+      // adjusted daily history: all of it again every FULL_DAYS
+      if (timeframe === '1Day' && adj === 'all' && !(now - (e.fullAt ?? e.at) < FULL_DAYS * 864e5)) { full.push(sym); continue; }
       if (e.from > startMs) {
         if (timeframe === '1Day' && adj === 'all') { full.push(sym); continue; }   // adjusted history: one scale
         heads.set(sym, e.from);
@@ -101,8 +138,10 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
     };
     const got = async (list, from, opts = {}) => { count(`bars ${timeframe}`, false); return net(list, timeframe, iso(from), { adjustment, ...opts }); };
     if (full.length) {
-      const r = await got(full, startMs);
-      for (const sym of full) s.bars.set(key(sym), { from: startMs, list: r.bars[sym] || [], at: now, end: r.end });
+      // from the request's start, or from earlier when a kept symbol (downloaded again in full) reached further back
+      const from = Math.min(startMs, ...full.map((sym) => s.bars.get(key(sym))?.from ?? Infinity));
+      const r = await got(full, from);
+      for (const sym of full) s.bars.set(key(sym), { from, list: r.bars[sym] || [], at: now, end: r.end, fullAt: now });
     }
     for (const [, list] of group(heads)) {
       // to the latest of their first kept bars: each keeps only what comes before its own
@@ -128,8 +167,10 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
     if (redo.length) {
       const from = Math.min(startMs, ...redo.map((sym) => s.bars.get(key(sym)).from));
       const r = await got(redo, from);
-      for (const sym of redo) s.bars.set(key(sym), { from, list: r.bars[sym] || [], at: now, end: r.end });
+      for (const sym of redo) s.bars.set(key(sym), { from, list: r.bars[sym] || [], at: now, end: r.end, fullAt: now });
     }
+    const grew = new Set([...full, ...heads.keys(), ...redo]);
+    for (const sym of new Set([...grew, ...tails.keys()])) saveLater(s, api, key(sym), timeframe, now, grew.has(sym));
     if (!full.length && !heads.size && !tails.size) count(`bars ${timeframe}`, true);
     const out = {};
     let end = Infinity;

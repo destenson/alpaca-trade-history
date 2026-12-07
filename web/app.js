@@ -112,6 +112,7 @@ async function deviceUnlock() {
 async function lockDevice() {
   try { await idbDo('readwrite', (st) => st.delete(UNLOCK_ID)); } catch (e) { /* IndexedDB unavailable */ }
   await clearCache();
+  await clearSavedBars();
 }
 
 // ---------------------------------------------------------------------- data cache
@@ -127,13 +128,18 @@ async function cacheId(creds) {
   const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${creds.env}:${creds.key}`));
   return 'cache:' + b64(h).slice(0, 22);
 }
+// one key creation at a time: saves running together (the report's and the saved bars') must not each make their own
+let keyMaking = null;
 async function cacheKey(create) {
-  let key = await idbDo('readonly', (st) => st.get(CACHE_KEY_ID));
-  if (!key && create) {
-    key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-    await idbDo('readwrite', (st) => st.put(key, CACHE_KEY_ID));
-  }
-  return key;
+  if (keyMaking) return keyMaking;
+  const key = await idbDo('readonly', (st) => st.get(CACHE_KEY_ID));
+  if (key || !create) return key;
+  keyMaking ||= (async () => {
+    const k = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    await idbDo('readwrite', (st) => st.put(k, CACHE_KEY_ID));
+    return k;
+  })();
+  return keyMaking.catch((e) => { keyMaking = null; throw e; });
 }
 async function loadCache(creds) {
   try {
@@ -161,7 +167,52 @@ async function saveCache(creds, data) {
     console.warn('Could not save the data cache:', e);
   }
 }
+// Stock bars the shared market-data cache (data.js) keeps between visits: their own IndexedDB database (the live
+// app's older code never opens it, so /dev/ can't disturb it), one record per symbol, timeframe, feed and
+// adjustment, under a hashed id and encrypted with the data cache's key (which symbols you follow is account data).
+// Lock and "Forget saved keys" delete it.
+const BARS_DB = 'alpaca-analyzer-bars';
+let barsDb = null;
+function barsDbOpen() {
+  barsDb ||= new Promise((resolve, reject) => {
+    const r = indexedDB.open(BARS_DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('bars');
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => { barsDb = null; reject(r.error); };
+  });
+  return barsDb;
+}
+async function barsDo(mode, fn) {
+  const db = await barsDbOpen();
+  return new Promise((resolve, reject) => {
+    const req = fn(db.transaction('bars', mode).objectStore('bars'));
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+const barsId = async (k) => b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(k))).slice(0, 32);
+data.useSaved({
+  async get(k) {
+    const id = await barsId(k);
+    const rec = await barsDo('readonly', (st) => st.get(id)).catch(() => null);
+    const key = rec && await cacheKey(false);
+    if (!rec || !key) return null;
+    return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.ct)));
+  },
+  async put(k, entry) {
+    const key = await cacheKey(true), iv = crypto.getRandomValues(new Uint8Array(12)), id = await barsId(k);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(entry)));
+    await barsDo('readwrite', (st) => st.put({ iv, ct }, id));
+  },
+});
+async function clearSavedBars() {
+  barsDb?.then((db) => db.close()).catch(() => {});
+  barsDb = null;
+  await new Promise((resolve) => { const r = indexedDB.deleteDatabase(BARS_DB); r.onsuccess = r.onerror = r.onblocked = () => resolve(); });
+}
+
 async function clearCache() {
+  keyMaking = null;
   try {
     const keys = await idbDo('readonly', (st) => st.getAllKeys());
     for (const k of keys) if (String(k).startsWith('cache')) await idbDo('readwrite', (st) => st.delete(k));
