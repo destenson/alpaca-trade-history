@@ -9,13 +9,15 @@
 //!   smoothing spline) run forward and then back (Rauch-Tung-Striebel). Every strike reads its volatility off the
 //!   smoothed smile, so a contract with no measurement of its own gets one from its neighbors, each weighted by
 //!   how sure its own filter is.
+//! * Each expiration's whole smile, through the crate's ensemble Kalman filter (``Smile``): a quote at one strike
+//!   moves its neighbors too, and every contract reads its volatility off it.
 //! * The stock's volatility from its 5-minute bars, through the crate's particle filter: each half hour's realized
 //!   variance measures the variance, which drifts and can also jump (news, earnings), see ``stock_vol``.
 
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Duration, NaiveDate, NaiveTime};
-use kalman_filters::KalmanFilterBuilder;
+use kalman_filters::{EnsembleKalmanFilter, EnsembleKalmanFilterBuilder, KalmanFilterBuilder, NonlinearSystem};
 use serde_json::{json, Value};
 
 use crate::jv;
@@ -186,9 +188,10 @@ fn iv_jump_p(t0: i64, t1: i64) -> f64 {
 }
 
 /// Takes in new measurements, oldest first; one already taken in (by its time) is skipped. A measurement older
-/// than the filter's latest is still used, without drift.
-pub fn apply(state: &mut State, mut obs: Vec<Obs>) {
+/// than the filter's latest is still used, without drift. Returns the measurements taken in.
+pub fn apply(state: &mut State, mut obs: Vec<Obs>) -> Vec<Obs> {
     obs.sort_by_key(|o| o.t);
+    let mut taken = vec![];
     for o in obs {
         if !(o.iv.is_finite() && o.iv > 0.0 && o.r.is_finite() && o.r > 0.0) {
             continue;
@@ -197,6 +200,7 @@ pub fn apply(state: &mut State, mut obs: Vec<Obs>) {
             None => {
                 let (tq, tt) = if o.kind == Kind::Quote { (o.t, 0) } else { (0, o.t) };
                 state.insert(o.sym.clone(), Track { iv: o.iv, var: o.r, t: o.t, tq, tt });
+                taken.push(o);
             }
             Some(e) => {
                 let seen = if o.kind == Kind::Quote { e.tq } else { e.tt };
@@ -211,9 +215,11 @@ pub fn apply(state: &mut State, mut obs: Vec<Obs>) {
                 }
                 e.t = e.t.max(o.t);
                 if o.kind == Kind::Quote { e.tq = o.t } else { e.tt = o.t }
+                taken.push(o);
             }
         }
     }
+    taken
 }
 
 /// A contract's filtered volatility now, and its variance (grown by the drift since its last measurement).
@@ -334,38 +340,280 @@ pub fn smooth_smile(pts: &[(f64, f64, f64)], xs: &[f64]) -> Option<Vec<(f64, f64
     Some(xs.iter().map(|x| at.get(&key(*x)).copied().unwrap_or((f64::NAN, f64::NAN))).collect())
 }
 
-/// Each of ``syms``' volatility now and its standard error, read off its expiration's smoothed smile (every
-/// tracked contract of that expiration taking part, each weighted by how sure its own filter is now).
-/// ``spots``: underlying -> stock price now. A contract whose expiration has no tracked contract gets nothing.
-pub fn estimates(state: &State, syms: &[String], spots: &HashMap<String, f64>, now: &Ts) -> HashMap<String, (f64, f64)> {
-    let mut by_exp: HashMap<(String, NaiveDate), Vec<(f64, f64, f64)>> = HashMap::new();
-    for (sym, e) in state {
-        let Some(c) = parse_occ(sym) else { continue };
-        let Some(&s) = spots.get(&c.underlying).filter(|s| **s > 0.0) else { continue };
-        if expiry_time(c.expiry) <= *now {
-            continue;
+// ------------------------------------------------------------------------------ the whole smile
+/// One expiration's smile followed as a whole, through the crate's ensemble Kalman filter: the state is the
+/// volatility at each of its strikes, and each ensemble member is one possible smile, smooth across strikes (a
+/// level, a slope and a little of each strike's own), so a quote at one strike moves its neighbors too, more the
+/// nearer they are (the update is localized in log-moneyness, ``SMILE_LOC``), and they stay moved. Between
+/// measurements every member drifts as a contract's filter does (``NU``), again smoothly across strikes. It is
+/// started from the contracts' own filters (``smooth_smile``) and kept for as long as the page is open.
+pub struct Smile {
+    ks: Vec<f64>,
+    enkf: EnsembleKalmanFilter<f64, AtStrike>,
+    t: i64,
+    rng: Rng,
+}
+
+/// The ensemble filter's system: ``n`` strikes, the volatility unchanged by the forecast (the drift is added to
+/// the members directly, smoothly across strikes), and a measurement of the strike at index ``at``.
+pub struct AtStrike {
+    n: usize,
+    at: usize,
+}
+
+impl NonlinearSystem<f64> for AtStrike {
+    fn state_transition(&self, s: &[f64], _: Option<&[f64]>, _: f64) -> Vec<f64> {
+        s.to_vec()
+    }
+    fn measurement(&self, s: &[f64]) -> Vec<f64> {
+        vec![s[self.at]]
+    }
+    fn state_jacobian(&self, _: &[f64], _: Option<&[f64]>, _: f64) -> Vec<f64> {
+        (0..self.n * self.n).map(|i| if i % (self.n + 1) == 0 { 1.0 } else { 0.0 }).collect()
+    }
+    fn measurement_jacobian(&self, _: &[f64]) -> Vec<f64> {
+        (0..self.n).map(|i| if i == self.at { 1.0 } else { 0.0 }).collect()
+    }
+    fn state_dim(&self) -> usize {
+        self.n
+    }
+    fn measurement_dim(&self) -> usize {
+        1
+    }
+}
+
+/// The ensemble's size, how far a measurement reaches across strikes (in log-moneyness, where its pull reaches
+/// zero), and the share of a member's spread that is each strike's own rather than the smile's level and slope.
+pub const SMILE_MEMBERS: usize = 48;
+pub const SMILE_LOC: f64 = 0.3;
+const SMILE_OWN: f64 = 0.35;
+
+/// A smooth random shape across log-moneyness ``xs``: unit variance at every point, mostly a common level and
+/// slope (``SMILE_OWN`` of each point's own), for the members' spread and drift.
+fn smooth_noise(xs: &[f64], rng: &mut Rng) -> Vec<f64> {
+    let (a, b) = (rng.normal(), rng.normal());
+    let lev = 1.0 - SMILE_OWN * SMILE_OWN;
+    xs.iter()
+        .map(|x| {
+            let s = x / SMILE_LOC;
+            let raw = lev.sqrt() * (a + b * s) + SMILE_OWN * rng.normal();
+            raw / (lev * (1.0 + s * s) + SMILE_OWN * SMILE_OWN).sqrt()
+        })
+        .collect()
+}
+
+impl Smile {
+    /// A smile at strikes ``ks`` (in order) with volatility ``mean`` and standard error ``sd`` there, as of ``t``.
+    fn new(ks: Vec<f64>, mean: &[f64], sd: &[f64], spot: f64, t: i64, seed: u64) -> Option<Smile> {
+        let n = ks.len();
+        if n == 0 {
+            return None;
         }
-        let (iv, var) = now_est(e, now);
-        by_exp.entry((c.underlying, c.expiry)).or_default().push(((c.strike / s).ln(), iv, var));
+        let mut enkf = EnsembleKalmanFilterBuilder::new(AtStrike { n, at: 0 })
+            .initial_mean(mean.to_vec())
+            .initial_spread(vec![0.0; n])
+            .ensemble_size(SMILE_MEMBERS)
+            .process_noise(vec![0.0; n * n])
+            .measurement_noise(vec![1.0])
+            .inflation_factor(1.0)
+            .localization_radius(SMILE_LOC)
+            .dt(1.0)
+            .seed(seed)
+            .build()
+            .ok()?;
+        let mut rng = Rng::new(seed ^ 0x5eed);
+        let xs: Vec<f64> = ks.iter().map(|k| (k / spot).ln()).collect();
+        for j in 0..SMILE_MEMBERS {
+            let z = smooth_noise(&xs, &mut rng);
+            for i in 0..n {
+                enkf.ensemble[i * SMILE_MEMBERS + j] = (mean[i] + sd[i] * z[i]).max(1e-3);
+            }
+        }
+        Some(Smile { ks, enkf, t, rng })
     }
-    let mut want: HashMap<(String, NaiveDate), Vec<(String, f64)>> = HashMap::new();
-    for sym in syms {
-        let Some(c) = parse_occ(sym) else { continue };
-        let Some(&s) = spots.get(&c.underlying).filter(|s| **s > 0.0) else { continue };
-        want.entry((c.underlying, c.expiry)).or_default().push((sym.clone(), (c.strike / s).ln()));
+
+    /// Every member's volatility at strike ``k``: straight between the strikes either side, flat beyond them.
+    fn member_at(&self, j: usize, k: f64) -> f64 {
+        let m = SMILE_MEMBERS;
+        let at = |i: usize| self.enkf.ensemble[i * m + j];
+        let i = self.ks.partition_point(|x| *x < k);
+        if i == 0 {
+            return at(0);
+        }
+        if i >= self.ks.len() {
+            return at(self.ks.len() - 1);
+        }
+        let (k0, k1) = (self.ks[i - 1], self.ks[i]);
+        let w = if k1 > k0 { (k - k0) / (k1 - k0) } else { 0.0 };
+        at(i - 1) * (1.0 - w) + at(i) * w
     }
-    let mut out = HashMap::new();
-    for (k, qs) in want {
-        let Some(pts) = by_exp.get(&k) else { continue };
-        let xs: Vec<f64> = qs.iter().map(|q| q.1).collect();
-        let Some(v) = smooth_smile(pts, &xs) else { continue };
-        for ((sym, _), (iv, sd)) in qs.into_iter().zip(v) {
-            if iv.is_finite() && iv > 1e-3 && sd.is_finite() {
-                out.insert(sym, (iv, sd));
+
+    /// Adds strikes it doesn't have yet, each member read across from its neighbors.
+    fn add_strikes(&mut self, more: &[f64], spot: f64) {
+        let mut ks = self.ks.clone();
+        ks.extend(more.iter().copied().filter(|k| !self.ks.iter().any(|x| (x - k).abs() < 1e-9)));
+        if ks.len() == self.ks.len() {
+            return;
+        }
+        ks.sort_by(|a, b| a.total_cmp(b));
+        ks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let n = ks.len();
+        let m = SMILE_MEMBERS;
+        let mut ens = vec![0.0; n * m];
+        for (i, k) in ks.iter().enumerate() {
+            for j in 0..m {
+                ens[i * m + j] = self.member_at(j, *k);
+            }
+        }
+        let mean: Vec<f64> = (0..n).map(|i| ens[i * m..(i + 1) * m].iter().sum::<f64>() / m as f64).collect();
+        let seed = self.rng.u64();
+        if let Some(mut s) = Smile::new(ks, &mean, &vec![0.0; n], spot, self.t, seed) {
+            s.enkf.ensemble = ens;
+            s.rng = std::mem::replace(&mut self.rng, Rng::new(0));
+            *self = s;
+        }
+    }
+
+    /// Lets every member drift on to ``t1`` (ms).
+    fn drift_to(&mut self, t1: i64, spot: f64) {
+        if t1 <= self.t {
+            return;
+        }
+        let y = rp::trading_days(&from_ms(self.t), &from_ms(t1)) / rp::TRADING_DAYS;
+        self.t = t1;
+        if !(y > 0.0) {
+            return;
+        }
+        let xs: Vec<f64> = self.ks.iter().map(|k| (k / spot).ln()).collect();
+        let m = SMILE_MEMBERS;
+        for j in 0..m {
+            let z = smooth_noise(&xs, &mut self.rng);
+            for (i, zi) in z.iter().enumerate() {
+                let v = &mut self.enkf.ensemble[i * m + j];
+                *v = (*v * (1.0 + NU * y.sqrt() * zi)).max(1e-3);
             }
         }
     }
-    out
+
+    /// Takes in one measurement of the volatility at strike ``k``.
+    fn take(&mut self, k: f64, o: &Obs, spot: f64) {
+        let Some(i) = self.ks.iter().position(|x| (x - k).abs() < 1e-9) else { return };
+        self.drift_to(o.t, spot);
+        let xs: Vec<f64> = self.ks.iter().map(|k| (k / spot).ln()).collect();
+        self.enkf.system.at = i;
+        self.enkf.R = vec![o.r];
+        if self.enkf.update_localized(&[o.iv], &xs, &[xs[i]]).is_ok() {
+            for v in self.enkf.ensemble.iter_mut() {
+                *v = v.max(1e-3);
+            }
+        }
+    }
+
+    /// The volatility at strike ``k`` as of ``now`` and its standard error (the members' spread, grown by the
+    /// drift since the last measurement).
+    fn at(&self, k: f64, now: &Ts) -> Option<(f64, f64)> {
+        let m = SMILE_MEMBERS;
+        let v: Vec<f64> = (0..m).map(|j| self.member_at(j, k)).collect();
+        let mean = v.iter().sum::<f64>() / m as f64;
+        let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (m - 1) as f64;
+        let sd = (var + drift(mean, self.t, ms(now))).sqrt();
+        (mean.is_finite() && mean > 1e-3 && sd.is_finite()).then_some((mean, sd))
+    }
+}
+
+type SmileKey = (String, NaiveDate);
+
+thread_local! {
+    /// Each expiration's smile (see ``Smile``), for as long as the page is open.
+    static SMILES: std::cell::RefCell<HashMap<SmileKey, Smile>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// A smile started from the contracts' own filters of that expiration (``smooth_smile``), at their strikes and
+/// ``more``; None when none of them is tracked.
+fn smile_from_tracks(state: &State, key: &SmileKey, more: &[f64], spot: f64) -> Option<Smile> {
+    let mut t0 = 0;
+    let mut tracked: Vec<(f64, &Track)> = vec![];
+    for (sym, e) in state {
+        let Some(c) = parse_occ(sym) else { continue };
+        if c.underlying == key.0 && c.expiry == key.1 {
+            tracked.push((c.strike, e));
+            t0 = t0.max(e.t);
+        }
+    }
+    if tracked.is_empty() {
+        return None;
+    }
+    let at = from_ms(t0);
+    let pts: Vec<(f64, f64, f64)> = tracked.iter().map(|(k, e)| {
+        let (iv, var) = now_est(e, &at);
+        ((k / spot).ln(), iv, var)
+    }).collect();
+    let mut ks: Vec<f64> = tracked.iter().map(|t| t.0).chain(more.iter().copied()).collect();
+    ks.sort_by(|a, b| a.total_cmp(b));
+    ks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    let xs: Vec<f64> = ks.iter().map(|k| (k / spot).ln()).collect();
+    let v = smooth_smile(&pts, &xs)?;
+    let ok = |x: f64| x.is_finite() && x > 0.0;
+    let fallback = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
+    let mean: Vec<f64> = v.iter().map(|p| if ok(p.0) { p.0 } else { fallback }).collect();
+    let sd: Vec<f64> = v.iter().map(|p| if ok(p.1) { p.1 } else { 0.05 }).collect();
+    let seed = u64::from_str_radix(&crate::util::sha1_hex(&format!("{} {}", key.0, key.1))[..12], 16).unwrap_or(SEED);
+    Smile::new(ks, &mean, &sd, spot, t0, seed)
+}
+
+/// Takes ``obs`` into the contracts' filters (``apply``) and each expiration's smile (``Smile``), and returns each
+/// of ``syms``' volatility now and its standard error, read off its expiration's smile. ``spots``: underlying ->
+/// stock price now. A contract whose expiration has no tracked contract gets nothing.
+pub fn update(state: &mut State, obs: Vec<Obs>, syms: &[String], spots: &HashMap<String, f64>, now: &Ts) -> HashMap<String, (f64, f64)> {
+    let spot_of = |u: &str| spots.get(u).copied().filter(|s| *s > 0.0);
+    // the strikes wanted or measured in each expiration
+    let mut strikes: HashMap<SmileKey, Vec<f64>> = HashMap::new();
+    for sym in syms.iter().chain(obs.iter().map(|o| &o.sym)) {
+        if let Some(c) = parse_occ(sym) {
+            if expiry_time(c.expiry) > *now {
+                strikes.entry((c.underlying, c.expiry)).or_default().push(c.strike);
+            }
+        }
+    }
+    SMILES.with(|sm| {
+        let mut sm = sm.borrow_mut();
+        // a smile not followed yet starts from the filters as they were before these measurements
+        for (key, ks) in &strikes {
+            let Some(s) = spot_of(&key.0) else { continue };
+            if !sm.contains_key(key) {
+                if let Some(x) = smile_from_tracks(state, key, ks, s) {
+                    sm.insert(key.clone(), x);
+                }
+            } else if let Some(x) = sm.get_mut(key) {
+                x.add_strikes(ks, s);
+            }
+        }
+        let had: std::collections::HashSet<SmileKey> = sm.keys().cloned().collect();
+        let taken = apply(state, obs);
+        for o in &taken {
+            let Some(c) = parse_occ(&o.sym) else { continue };
+            let (Some(s), Some(x)) = (spot_of(&c.underlying), sm.get_mut(&(c.underlying.clone(), c.expiry))) else { continue };
+            x.take(c.strike, o, s);
+        }
+        // an expiration seen for the first time starts from the filters these measurements started
+        for (key, ks) in &strikes {
+            let Some(s) = spot_of(&key.0) else { continue };
+            if !had.contains(key) {
+                if let Some(x) = smile_from_tracks(state, key, ks, s) {
+                    sm.insert(key.clone(), x);
+                }
+            }
+        }
+        sm.retain(|k, _| expiry_time(k.1) > *now);
+        let mut out = HashMap::new();
+        for sym in syms {
+            let Some(c) = parse_occ(sym) else { continue };
+            if let Some(v) = sm.get(&(c.underlying, c.expiry)).and_then(|x| x.at(c.strike, now)) {
+                out.insert(sym.clone(), v);
+            }
+        }
+        out
+    })
 }
 
 /// Fair value from a filtered volatility: the Black-Scholes value at stock price ``s`` and its error (vega times
@@ -556,11 +804,7 @@ pub fn run(m: &rp::Market, snapshots: &Value, bars: &Value, trades: &Value, want
         }
     }
     let spots: HashMap<String, f64> = m.underlyings.iter().filter_map(|(k, u)| Some((k.clone(), u.spot?))).collect();
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        apply(&mut s, obs);
-        estimates(&s, want, &spots, now)
-    })
+    STATE.with(|s| update(&mut s.borrow_mut(), obs, want, &spots, now))
 }
 
 /// The Strategy explorer's request: {now: ms, spots: {underlying: price}, quotes: [[contract, bid, ask, time, stock
@@ -587,11 +831,7 @@ pub fn chain(req: &Value) -> Value {
     }
     let spots: HashMap<String, f64> = jv::obj(req.get("spots")).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
     let want: Vec<String> = jv::arr(req.get("want")).iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    let est = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        apply(&mut s, obs);
-        estimates(&s, &want, &spots, &now)
-    });
+    let est = STATE.with(|s| update(&mut s.borrow_mut(), obs, &want, &spots, &now));
     let est: serde_json::Map<String, Value> = est.into_iter().map(|(k, (iv, sd))| (k, json!([iv, sd]))).collect();
     json!({"est": est, "kf": saved(&now)})
 }
@@ -663,6 +903,28 @@ mod tests {
         apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 0, 0)), iv: 0.30, r: 1e-4, kind: Kind::Quote }]);
         apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 1, 0)), iv: 0.33, r: 0.05f64.powi(2), kind: Kind::Quote }]);
         assert!((st2[&s].iv - 0.30).abs() < 0.005, "{}", st2[&s].iv);
+    }
+
+    #[test]
+    fn a_quote_moves_its_neighbors() {
+        let t0 = from_ny(date_ymd(2026, 12, 1), 10, 0, 0);
+        let ks = [90.0, 95.0, 100.0, 105.0, 110.0];
+        let syms: Vec<String> = ks.iter().map(|k| sym(*k, 'C')).collect();
+        let spots: HashMap<String, f64> = [("XYZ".to_string(), 100.0)].into();
+        let mut st = State::new();
+        let first: Vec<Obs> = syms.iter().map(|s| Obs { sym: s.clone(), t: ms(&t0), iv: 0.30, r: 0.01f64.powi(2), kind: Kind::Quote }).collect();
+        let before = update(&mut st, first, &syms, &spots, &t0);
+        assert!((before[&syms[1]].0 - 0.30).abs() < 0.02, "{:?}", before);
+        // one tight quote at the middle strike, higher: its neighbors follow it part of the way, the far ones less
+        let t1 = t0 + Duration::minutes(5);
+        let after = update(&mut st, vec![Obs { sym: syms[2].clone(), t: ms(&t1), iv: 0.36, r: 0.003f64.powi(2), kind: Kind::Quote }], &syms, &spots, &t1);
+        let up = |i: usize| after[&syms[i]].0 - before[&syms[i]].0;
+        assert!(up(2) > 0.03, "{:?}", after);
+        assert!(up(1) > 0.01 && up(3) > 0.01, "{:?}", after);
+        assert!(up(1) < up(2) && up(0) < up(1) + 0.01, "{:?}", after);
+        // and they stay moved: asking again with nothing new gives the same
+        let again = update(&mut st, vec![], &syms, &spots, &t1);
+        assert!((again[&syms[1]].0 - after[&syms[1]].0).abs() < 1e-12);
     }
 
     #[test]
