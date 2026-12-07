@@ -25,6 +25,8 @@ pub struct Bundle {
     pub option_bars: Value,
     /// recent 5-minute closes for underlyings whose option legs have no quotes yet
     pub intraday: Value,
+    /// daily closes of open option orders' underlyings that ``bars`` lacks, for their drift (``kalman::ma_drift``)
+    pub trend_bars: Value,
     pub prices: IndexMap<String, f64>,
     pub option_snapshots: Value,
     pub orders: Vec<Value>,

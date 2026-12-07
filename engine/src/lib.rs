@@ -59,6 +59,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         raw_bars: opt("raw_bars").unwrap_or(Value::Null),
         option_bars: obj_or_empty("option_bars"),
         intraday: obj_or_empty("intraday"),
+        trend_bars: obj_or_empty("trend_bars"),
         prices,
         option_snapshots: obj_or_empty("option_snapshots"),
         orders: arr("orders"),

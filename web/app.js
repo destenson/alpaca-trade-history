@@ -466,6 +466,11 @@ async function addIntraday(api, b) {
   const unquoted = unquotedUnderlyings(b.orders, b.option_snapshots);
   step(unquoted.length ? `No option quotes yet for ${unquoted.join(', ')}: loading recent 5-minute prices to estimate volatility…` : 'Loading recent 5-minute prices…');
   try { b.intraday = await api.intradayBars(want); } catch (_) { b.intraday = {}; }
+  // the daily closes behind each one's drift (the velocity of its 72-day moving average, at Model: Kalman filter)
+  // where the account's own daily prices don't cover it: the last 150 days
+  const short = want.filter((u) => !((b.bars?.[u]?.length || 0) > 72));
+  b.trend_bars = {};
+  if (short.length) try { b.trend_bars = await api.dailyBars(short, new Date(Date.now() - 150 * 864e5).toISOString()); } catch (_) { /* no drift */ }
 }
 
 function orderOptionSymbols(orders) {

@@ -854,6 +854,30 @@ thread_local! {
     static PACES: std::cell::RefCell<HashMap<String, ((usize, String), Option<std::rc::Rc<Pace>>)>> = std::cell::RefCell::new(HashMap::new());
 }
 
+/// How many daily closes the moving average behind the drift (``ma_drift``) takes.
+pub const MA_DAYS: usize = 72;
+
+/// The stock's drift from its daily closes (``bars``: [{t, c}], any order): the velocity of their 72-day moving
+/// average, its log change over the last trading day (the same as the closes' average daily log return over the
+/// 72 days before, at the moving average's level). A log move per trading day; None with fewer than 73 closes.
+pub fn ma_drift(bars: &Value) -> Option<f64> {
+    let mut c: Vec<(String, f64)> = jv::arr(Some(bars)).iter().filter_map(|b| Some((jv::s(b, "t"), jv::fpos(b, "c")?))).collect();
+    c.sort_by(|a, b| a.0.cmp(&b.0));
+    c.dedup_by(|a, b| a.0 == b.0);
+    let n = c.len();
+    if n < MA_DAYS + 1 {
+        return None;
+    }
+    let ma = |end: usize| c[end - MA_DAYS..end].iter().map(|x| x.1).sum::<f64>() / MA_DAYS as f64;
+    let d = (ma(n) / ma(n - 1)).ln();
+    d.is_finite().then_some(d)
+}
+
+thread_local! {
+    /// ``ma_drift``'s answers by symbol, from the daily closes the Strategy explorer sent last.
+    static DRIFTS: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
+}
+
 /// ``pace`` for ``symbol``'s bars, worked out once for the same bars.
 pub fn pace_of(symbol: &str, bars: &Value) -> Option<std::rc::Rc<Pace>> {
     let a = jv::arr(Some(bars));
@@ -1013,11 +1037,20 @@ pub fn chain(req: &Value) -> Value {
         Some(b) => pace_of(&und, b),
         None => PACES.with(|c| c.borrow().get(&und).and_then(|(_, v)| v.clone())),
     };
+    // and its drift (``ma_drift``, from ``daily`` when sent, else the last ones sent for it), which the moves carry
+    if let Some(d) = req.get("daily").filter(|b| !jv::arr(Some(b)).is_empty()).and_then(ma_drift) {
+        DRIFTS.with(|c| c.borrow_mut().insert(und.clone(), d));
+    }
+    let drift = DRIFTS.with(|c| c.borrow().get(&und).copied());
     let pace = pace.map(|p| {
         let moves: serde_json::Map<String, Value> = jv::obj(req.get("days"))
-            .map(|o| o.iter().filter_map(|(k, d)| Some((k.clone(), json!(quantiles(&p.moves(d.as_f64()?, MOVE_DRAWS, 1), MOVE_QS))))).collect())
+            .map(|o| o.iter().filter_map(|(k, d)| {
+                let d = d.as_f64()?;
+                let mv: Vec<f64> = p.moves(d, MOVE_DRAWS, 1).iter().map(|m| m + drift.unwrap_or(0.0) * d).collect();
+                Some((k.clone(), json!(quantiles(&mv, MOVE_QS))))
+            }).collect())
             .unwrap_or_default();
-        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "moves": moves})
+        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "drift": drift.map(|d| d * rp::TRADING_DAYS), "moves": moves})
     });
     json!({"est": est, "kf": saved(&now), "pace": pace})
 }

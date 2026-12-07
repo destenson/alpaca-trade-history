@@ -144,13 +144,15 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
     }).flatten();
     let scale = pace.as_ref().map(|p| p.scale(t_end.max(1.0), seed)).unwrap_or(1.0) * (1.0 + vol_shift);
     let mut hs: Vec<f64> = pace.as_ref().map(|p| (0..np).map(|_| p.draw(&mut rng)).collect()).unwrap_or_default();
+    // at Model: Kalman filter, the stock drifts as its 72-day moving average does (``Underlying::drift``)
+    let drift = market.underlyings.get(&po.underlying).and_then(|u| u.drift).filter(|_| market.kalman).unwrap_or(0.0);
     let mut z = vec![0.0; half];
     let mut step = |log_s: &mut Vec<f64>, dt: f64, open: bool, rng: &mut util::Rng| {
         if let Some(p) = &pace {
             for i in 0..np {
                 let zh = rng.normal();
                 let var = p.step(&mut hs[i], dt, open, zh, rng) * scale * scale;
-                log_s[i] += -0.5 * var + crate::kalman::Pace::lean(var.sqrt(), zh, rng);
+                log_s[i] += drift * dt - 0.5 * var + crate::kalman::Pace::lean(var.sqrt(), zh, rng);
             }
             return;
         }
@@ -160,8 +162,8 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
         let var = sigma * sigma * dt / rp::TRADING_DAYS;
         let sd = var.sqrt();
         for i in 0..half {
-            log_s[i] += -0.5 * var + sd * z[i];
-            log_s[i + half] += -0.5 * var - sd * z[i];
+            log_s[i] += drift * dt - 0.5 * var + sd * z[i];
+            log_s[i + half] += drift * dt - 0.5 * var - sd * z[i];
         }
     };
     let mut elapsed = 0.0;

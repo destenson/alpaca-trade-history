@@ -294,7 +294,7 @@ export const kf = (() => {
   });
   // pace: underlying -> the engine's answer about the stock's pace ({vol, volatile, moves: {expiration: quantiles}});
   // bars: underlying -> its 5-minute bars, sent with its next request
-  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {} };
+  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {}, daily: {} };
   o.ready = (async () => {
     try {
       const db = await open();
@@ -353,6 +353,7 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
   const m0 = OCC.exec(syms[0]), exp = `20${m0[2].slice(0, 2)}-${m0[2].slice(2, 4)}-${m0[2].slice(4, 6)}`;
   const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: Math.max(0, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7)) + 0.5 } };
   if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
+  if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its drift (see loadPaceBars)
   let est;
   try { est = await kf.call(mod, req); } catch (e) { console.warn('Kalman filters failed:', e); return; }
   const kalman = model.mode === 'kalman';
@@ -694,11 +695,13 @@ export function initStrategies(loadScript, acct) {
   // the stock's realized volatility over its last 20 trading days: daily closes, squared log returns averaged
   // (no drift), annualized with 252 sessions; null with fewer than 20 returns. Kept for an hour per underlying.
   // at Model: Kalman filter, the stock's 5-minute bars over two weeks for the engine's pace filter (its regime and
-  // fat-tailed moves, see kf.pace), sent with the next Kalman request; again after an hour
+  // fat-tailed moves, see kf.pace), sent with the next Kalman request; again after an hour. With them its daily
+  // closes over the last 150 days, for its drift: the velocity of their 72-day moving average, which the moves carry
   async function loadPaceBars(und) {
     if (model.mode !== 'kalman' || (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3)) return;
     st.pbars = { und, at: Date.now() };
     try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
+    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
   }
   // the regime the stock's bars show, for the status line at Model: Kalman filter
   function regimeTxt(und) {

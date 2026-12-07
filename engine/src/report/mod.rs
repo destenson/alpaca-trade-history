@@ -945,6 +945,10 @@ impl<'a> Report<'a> {
                 u.pace = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::pace_of(&u.symbol, b));
                 u.kf_vol = u.pace.as_ref().map(|p| (p.vol, p.rel));
                 if self.kalman {
+                    let daily = a.bundle.bars.get(&u.symbol).filter(|b| b.as_array().map(|x| x.len()).unwrap_or(0) > crate::kalman::MA_DAYS).or_else(|| a.bundle.trend_bars.get(&u.symbol));
+                    u.drift = daily.and_then(crate::kalman::ma_drift);
+                }
+                if self.kalman {
                     u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);
                 }
             }

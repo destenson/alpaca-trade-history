@@ -271,20 +271,22 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
 pub const POP_DRAWS: usize = 4000;
 /// The chance of profit at ``expiry``: lognormal at ``iv``, no drift; or with ``pace`` (Model: Kalman filter), the
 /// share of the stock's fat-tailed moves to then (``kalman::Pace::moves``) that end in profit.
-fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>) -> Option<f64> {
-    pop_at(legs, spot, today, expiry, iv, pace, 1.0)
+fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, drift: Option<f64>) -> Option<f64> {
+    pop_at(legs, spot, today, expiry, iv, pace, drift, 1.0)
 }
 
-/// ``pop`` with the volatility (the lognormal's, or the fat-tailed moves') scaled by ``k``.
+/// ``pop`` with the volatility (the lognormal's, or the fat-tailed moves') scaled by ``k``. ``drift``: at Model:
+/// Kalman filter, the stock's drift (``Underlying::drift``, per trading day), which moves where it finishes.
 #[allow(clippy::too_many_arguments)]
-fn pop_at(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, k: f64) -> Option<f64> {
+fn pop_at(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, drift: Option<f64>, k: f64) -> Option<f64> {
     let expiry = expiry?;
     if spot == 0.0 {
         return None;
     }
+    let days = crate::fillodds::sessions_until(&crate::util::from_ny(today, 12, 0, 0), expiry).saturating_sub(1) as f64 + 0.5;
+    let mu = drift.unwrap_or(0.0) * days;
     if let Some(p) = pace {
-        let days = crate::fillodds::sessions_until(&crate::util::from_ny(today, 12, 0, 0), expiry).saturating_sub(1) as f64 + 0.5;
-        let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * (k * m).exp()).collect();
+        let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * (k * m + mu).exp()).collect();
         let y = payoff_curves(legs, spot, today, 0.0, 0.0, &xs).expiry;
         return Some(y.iter().filter(|v| **v > 0.0).count() as f64 / xs.len() as f64);
     }
@@ -293,7 +295,7 @@ fn pop_at(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>
     let s = iv * t.sqrt();
     let xs: Vec<f64> = linspace(-6.0 * s, 6.0 * s, 2401).iter().map(|z| spot * z.exp()).collect();
     let y = payoff_curves(legs, spot, today, 0.0, 0.0, &xs).expiry;
-    let cdf: Vec<f64> = xs.iter().map(|x| ((x / spot).ln() + 0.5 * s * s) / s).map(|z| 0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))).collect();
+    let cdf: Vec<f64> = xs.iter().map(|x| ((x / spot).ln() - mu + 0.5 * s * s) / s).map(|z| 0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))).collect();
     let mut p = 0.0;
     for i in 0..xs.len() - 1 {
         if (y[i] + y[i + 1]) / 2.0 > 0.0 {
@@ -306,10 +308,10 @@ fn pop_at(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>
 /// ``pop``'s uncertainty at Model: Kalman filter (a standard deviation): half the change in it when the volatility
 /// is one standard error (``rel``, relative) higher and lower, together with the sampling error of the moves.
 #[allow(clippy::too_many_arguments)]
-fn pop_sd(p: f64, legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, rel: f64) -> Option<f64> {
+fn pop_sd(p: f64, legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, drift: Option<f64>, rel: f64) -> Option<f64> {
     let rel = rel.clamp(0.0, 0.9);
-    let hi = pop_at(legs, spot, today, expiry, iv, pace, 1.0 + rel)?;
-    let lo = pop_at(legs, spot, today, expiry, iv, pace, 1.0 - rel)?;
+    let hi = pop_at(legs, spot, today, expiry, iv, pace, drift, 1.0 + rel)?;
+    let lo = pop_at(legs, spot, today, expiry, iv, pace, drift, 1.0 - rel)?;
     let draws = if pace.is_some() { p * (1.0 - p) / POP_DRAWS as f64 } else { 0.0 };
     Some(((hi - lo) / 2.0).hypot(draws.sqrt()))
 }
@@ -565,7 +567,8 @@ pub fn evaluate(
         }
         let iv = if ivs.is_empty() { mu.and_then(|u| u.realized_vol) } else { Some(util::mean(&ivs)) };
         let pace = market.filter(|m| m.kalman).and(mu).and_then(|u| u.pace.clone());
-        po.pop = pop(&legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref());
+        let drift = market.filter(|m| m.kalman).and(mu).and_then(|u| u.drift);
+        po.pop = pop(&legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref(), drift);
         // at Model: Kalman filter, how uncertain it is: from the stock's filtered pace's error, or (without its bars)
         // the legs' filtered volatilities' errors
         if let (Some(p), Some(m)) = (po.pop, market.filter(|m| m.kalman)) {
@@ -574,7 +577,7 @@ pub fn evaluate(
                 (!r.is_empty()).then(|| util::mean(&r))
             };
             if let Some(rel) = pace.as_ref().map(|p| p.rel).or_else(leg_rel) {
-                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref(), rel);
+                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref(), drift, rel);
             }
         }
         let mut curves = OrderCurves { x: g.curve_x.clone(), expiry: g.curve_expiry.clone(), today: g.curve_today.clone(), ..Default::default() };

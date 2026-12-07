@@ -167,6 +167,9 @@ pub struct Underlying {
     pub kf_vol: Option<(f64, f64)>,
     /// the same filter's whole answer: its particles, for the fat-tailed moves (see ``kalman::Pace``)
     pub pace: Option<std::rc::Rc<crate::kalman::Pace>>,
+    /// at Model: Kalman filter, the stock's drift: the velocity of its daily 72-day moving average (see
+    /// ``kalman::ma_drift``), a log move per trading day
+    pub drift: Option<f64>,
 }
 
 impl Underlying {

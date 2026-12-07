@@ -227,8 +227,8 @@ impl<'a> Report<'a> {
         let priced: Vec<usize> = (0..opening.len()).filter(|&i| opening[i].curves.is_some()).collect();
         let w = when(&market);
         // at Model: Kalman filter, how the chance of profit and of filling are worked out (see ``rp::Market::kalman``)
-        let kf_pop = if market.kalman { " At Model: Kalman filter, for an underlying with recent 5-minute prices, the chance of profit is instead the share of its simulated moves that end in profit: fat-tailed, from its filtered pace, which can drift and jump, with moves that lean against rises in volatility." } else { "" };
-        let kf_fill = if market.kalman { " At Model: Kalman filter the stock follows its filtered pace instead (each path its own, drifting and jumping, so moves are fat-tailed), and an order counts as filled when its natural price reaches your limit: the estimated value plus the legs' half spreads, with each check's quote surprise drawn from how far the legs' quotes have strayed from their filters." } else { "" };
+        let kf_pop = if market.kalman { " At Model: Kalman filter, for an underlying with recent 5-minute prices, the chance of profit is instead the share of its simulated moves that end in profit: fat-tailed, from its filtered pace, which can drift and jump, with moves that lean against rises in volatility, and drifting as its daily 72-day moving average is moving." } else { "" };
+        let kf_fill = if market.kalman { " At Model: Kalman filter the stock follows its filtered pace instead (each path its own, drifting and jumping, so moves are fat-tailed), and an order counts as filled when its natural price reaches your limit: the estimated value plus the legs' half spreads, with each check's quote surprise drawn from how far the legs' quotes have strayed from their filters. The stock drifts as its daily 72-day moving average is moving." } else { "" };
 
         // ---- tiles
         let net: f64 = opening.iter().filter_map(|o| o.net.map(|n| n * o.units * o.mult())).sum();
@@ -894,14 +894,17 @@ impl<'a> Report<'a> {
         // closed, where it may open at the next open (the estimate's curve), from its moves over the first half hour
         // of a session, which carries the gap since the last close in its filter (see ``kalman::half_hours``)
         let mut t_xc = Value::Null;
+        // (both centered where the stock's drift takes it, ``Underlying::drift``)
         if let Some(p) = market.underlyings.get(und).and_then(|u| u.pace.clone()).filter(|_| market.kalman) {
+            let drift = market.underlyings.get(und).and_then(|u| u.drift).unwrap_or(0.0);
+            let moves = |days: f64, seed: u64| p.moves(days, O::POP_DRAWS, seed).iter().map(|m| m + drift * days).collect::<Vec<f64>>();
             let mut xc = vec![];
             if let Some(e) = exp_lbl {
                 let days = crate::fillodds::sessions_until(&util::from_ny(today, 12, 0, 0), e).saturating_sub(1) as f64 + 0.5;
-                xc.extend(super::xcloud_shapes(und, "at expiration", sp, &p.moves(days, O::POP_DRAWS, 1), "var:series-3", "xcloud"));
+                xc.extend(super::xcloud_shapes(und, "at expiration", sp, &moves(days, 1), "var:series-3", "xcloud"));
             }
             if !market.is_open && !no_market {
-                xc.extend(super::xcloud_shapes(und, "at next open", sp, &p.moves(1.0 / 13.0, O::POP_DRAWS, 2), S[0], "xcloud-open"));
+                xc.extend(super::xcloud_shapes(und, "at next open", sp, &moves(1.0 / 13.0, 2), S[0], "xcloud-open"));
             }
             if !xc.is_empty() {
                 t_xc = json!(shapes.as_array().unwrap().len());
