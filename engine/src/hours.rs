@@ -6,8 +6,17 @@
 //! |-------------|---------------------|-----------------------------------------------------------------------------|
 //! | Overnight   | 20:00 to 4:00       | Sunday to Thursday evenings (before a trading day); counts as the next day   |
 //! | Pre-market  | 4:00 to 9:30        |                                                                             |
-//! | Regular     | 9:30 to 16:00       | 13:00 on early-close days; the only session options trade in                |
+//! | Regular     | 9:30 to 16:00       | 13:00 on early-close days                                                   |
 //! | After hours | 16:00 to 20:00      |                                                                             |
+//!
+//! Options trade in the regular session (to 16:15 for the late-close ETFs) and, for Alpaca's designated underliers
+//! (since December 2026: see AGENTS.md), in two extended sessions; the web app's `hours.js` keeps the lists of
+//! which underliers these are.
+//!
+//! | Options session | Hours (ET)     | Notes                                                                    |
+//! |-----------------|----------------|--------------------------------------------------------------------------|
+//! | Early Morning   | 7:30 to 9:25   | nothing trades 9:25 to 9:30                                              |
+//! | After Hours     | 16:00 to 16:15 | 13:00 to 13:15 on early-close days; the designated ETFs' regular session |
 
 use std::collections::HashMap;
 
@@ -109,6 +118,40 @@ pub fn stock_live(t: &Ts) -> bool {
 /// Whether options trade at `t`: the regular session of a trading day.
 pub fn options_open(t: &Ts) -> bool {
     stock_session(t) == Some(Session::Regular)
+}
+/// The options Early Morning session (designated underliers): 7:30 to 9:25 New York.
+pub const OPTIONS_EARLY_OPEN: (u32, u32) = (7, 30);
+pub const OPTIONS_EARLY_CLOSE: (u32, u32) = (9, 25);
+/// Minutes past the close that the options After Hours session (and the late-close ETFs' regular session) runs.
+pub const OPTIONS_LATE: u32 = 15;
+/// Which options session is trading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionsSession {
+    Early,
+    Regular,
+    After,
+}
+/// The session an underlying's options trade in at `t`: `extended` when they trade in the Early Morning and After
+/// Hours sessions (Alpaca's has_options_extended_hours), `late_close` when their regular session runs 15 minutes
+/// past the close (options_late_close).
+pub fn options_session(t: &Ts, extended: bool, late_close: bool) -> Option<OptionsSession> {
+    let l = to_ny(t);
+    let (d, m) = (l.date(), l.hour() * 60 + l.minute());
+    if !is_trading_day(d) {
+        return None;
+    }
+    let hm = |x: (u32, u32)| x.0 * 60 + x.1;
+    let close = if is_early_close(d) { hm(EARLY_CLOSE) } else { hm(REGULAR_CLOSE) };
+    if m >= hm(REGULAR_OPEN) && m < close + if late_close { OPTIONS_LATE } else { 0 } {
+        return Some(OptionsSession::Regular);
+    }
+    if !extended {
+        return None;
+    }
+    if m >= hm(OPTIONS_EARLY_OPEN) && m < hm(OPTIONS_EARLY_CLOSE) {
+        return Some(OptionsSession::Early);
+    }
+    if m >= close && m < close + OPTIONS_LATE { Some(OptionsSession::After) } else { None }
 }
 /// The New York date `t` falls on.
 pub fn day_of(t: &Ts) -> NaiveDate {
@@ -235,5 +278,23 @@ mod tests {
         assert!(!options_open(&at(2026, 12, 7, 16, 0)));
         assert!(!options_open(&at(2026, 12, 7, 20, 30)));
         assert_eq!(next_trading_day(date_ymd(2026, 12, 24)), date_ymd(2026, 12, 28));
+    }
+
+    #[test]
+    fn options_extended_sessions() {
+        use OptionsSession::*;
+        // a designated stock, a designated ETF (late close) and an ordinary underlying, Monday Dec 7, 2026
+        assert_eq!(options_session(&at(2026, 12, 7, 7, 29), true, false), None);
+        assert_eq!(options_session(&at(2026, 12, 7, 7, 30), true, false), Some(Early));
+        assert_eq!(options_session(&at(2026, 12, 7, 9, 25), true, false), None);
+        assert_eq!(options_session(&at(2026, 12, 7, 9, 30), true, false), Some(Regular));
+        assert_eq!(options_session(&at(2026, 12, 7, 16, 10), true, false), Some(After));
+        assert_eq!(options_session(&at(2026, 12, 7, 16, 15), true, false), None);
+        assert_eq!(options_session(&at(2026, 12, 7, 16, 10), true, true), Some(Regular));
+        assert_eq!(options_session(&at(2026, 12, 7, 8, 0), false, false), None);
+        assert_eq!(options_session(&at(2026, 12, 7, 16, 0), false, false), None);
+        // early close: After Hours runs 13:00 to 13:15; holidays have no sessions
+        assert_eq!(options_session(&at(2026, 12, 24, 13, 10), true, false), Some(After));
+        assert_eq!(options_session(&at(2026, 12, 25, 8, 0), true, false), None);
     }
 }

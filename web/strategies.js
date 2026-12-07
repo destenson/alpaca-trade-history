@@ -7,7 +7,7 @@
 import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
-import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE } from './hours.js';
+import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours } from './hours.js';
 export { expClose };
 
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
@@ -945,7 +945,7 @@ export function initStrategies(loadScript, acct) {
     const api = acct.api();
     if (!api) return Promise.resolve(null);
     optionAssets ||= api.get(`${api.base}/v2/assets`, { status: 'active', attributes: 'has_options' })
-      .then((list) => new Map((Array.isArray(list) ? list : []).map((a) => [a.symbol, a])))
+      .then((list) => { if (Array.isArray(list)) setOptionsHours(list); return new Map((Array.isArray(list) ? list : []).map((a) => [a.symbol, a])); })
       .catch(() => { optionAssets = null; return null; });
     return optionAssets;
   }

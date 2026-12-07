@@ -20,7 +20,7 @@
 //  - streamed symbols (stream.js): their prints and quotes are written into the kept snapshots as they arrive
 //    (streamPatch), and the snapshots are kept for STREAM_SNAP_MS while they stream (for the Greeks, IV and daily bar
 //    the stream doesn't carry). A download never puts back an older print or quote than a streamed one.
-import { stockLive, nextStockOpen, nextOvernightOpen, stockSession, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
+import { stockLive, nextStockOpen, nextOvernightOpen, nextOptionsOpen, stockSession, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
 
 export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 10 * 60e3, STREAM_SNAP_MS = 5 * 60e3;
 const TF_MS = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5, '1Day': 864e5 };
@@ -38,8 +38,11 @@ export const stocksSettled = (at, now = Date.now()) => !stockLive(at - SIP_DELAY
  *  downloaded outside it (a minute past its end, for the last prints to arrive), and it hasn't started again since. */
 export const overnightSettled = (at, now = Date.now()) => stockSession(at) !== 'overnight' && stockSession(at - 60e3) !== 'overnight' && nextOvernightOpen(at) > now;
 /** The same for option quotes: downloaded while the options market was closed (and not in the 15 minutes after a
- *  close), and it hasn't opened since. */
-export function optionsSettled(at, now = Date.now()) {
+ *  close), and it hasn't opened since. With `sym` (a contract or an underlying), by the sessions that underlying's
+ *  options trade in, the Early Morning and After Hours sessions included. */
+export function optionsSettled(at, now = Date.now(), sym = null) {
+  const und = sym ? (/^([A-Z.]+)\d{6}[CP]\d{8}$/.exec(sym)?.[1] || sym) : null;
+  if (und) return !optionsOpen(at, und) && !justClosed(at, undefined, und) && now < nextOptionsOpen(at, und);
   if (optionsOpen(at) || justClosed(at)) return false;
   // the next regular open after `at`
   let day = nyDay(at);
@@ -228,7 +231,7 @@ export async function snapshots(api, kind, symbols, net, settled) {
   return serial(s, syms.map(key), async () => {
     // a miss isn't kept long; a streamed symbol's snapshot is kept while it streams
     // (the overnight feed has nothing for a symbol that hasn't traded in it: that holds as long as a snapshot would)
-    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || ((e.v || kind === 'stock overnight') && settled(e.at, now)));
+    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || ((e.v || kind === 'stock overnight') && settled(e.at, now, sym)));
     const need = syms.filter((sym) => !ok(sym, map.get(key(sym))));
     if (need.length) {
       count(`snapshots ${kind}`, false);
@@ -250,10 +253,10 @@ export async function optionChain(api, und, exp, range, net) {
   const s = store(api), k = `${und}|${exp}|${range?.gte ?? ''}|${range?.lte ?? ''}`;
   return serial(s, [`chain|${k}`], async () => {
     const now = Date.now(), e = s.chains.get(k);
-    if (e && (now - e.at < SNAP_MS || optionsSettled(e.at, now))) { count('option chain', true); return e.v; }
+    if (e && (now - e.at < SNAP_MS || optionsSettled(e.at, now, und))) { count('option chain', true); return e.v; }
     // the whole expiration kept covers a strike range of it
     const whole = range && s.chains.get(`${und}|${exp}||`);
-    if (whole && (now - whole.at < SNAP_MS || optionsSettled(whole.at, now))) {
+    if (whole && (now - whole.at < SNAP_MS || optionsSettled(whole.at, now, und))) {
       count('option chain', true);
       const rows = Object.fromEntries(Object.entries(whole.v.rows).filter(([sym]) => {
         const k1 = +sym.slice(-8) / 1000;
@@ -276,7 +279,7 @@ export async function optionChains(api, und, exps, net) {
   const k = (exp) => `${und}|${exp}||`;
   return serial(s, list.map((exp) => `chain|${k(exp)}`), async () => {
     const now = Date.now(), out = {};
-    const kept = (exp) => { const e = s.chains.get(k(exp)); return e && (now - e.at < SNAP_MS || optionsSettled(e.at, now)) ? e : null; };
+    const kept = (exp) => { const e = s.chains.get(k(exp)); return e && (now - e.at < SNAP_MS || optionsSettled(e.at, now, und)) ? e : null; };
     const need = list.filter((exp) => !kept(exp));
     count('option chain', !need.length);
     if (need.length) {
