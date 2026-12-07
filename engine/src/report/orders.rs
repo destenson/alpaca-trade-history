@@ -204,7 +204,7 @@ impl<'a> Report<'a> {
         let today = self.today();
         let snaps = &a.bundle.option_snapshots;
         let market = self.market().cloned().unwrap();
-        O::evaluate(&mut allo, &a.ledger, &a.open_positions, snaps, &|u| spot_from(a, u), today, Some(&market));
+        O::evaluate(&mut allo, &a.ledger, &a.open_positions, snaps, &|u| spot_from(a, u), &self.now, Some(&market));
         let skipped_close = allo.iter().filter(|o| o.is_option && o.effect == "close").count();
         let skip_note = if skipped_close > 0 {
             format!("<p class=\"note\">Not projected here: {} closing option order{} (take-profits and exits on positions you already hold).</p>", skipped_close, if skipped_close != 1 { "s" } else { "" })
@@ -327,7 +327,7 @@ impl<'a> Report<'a> {
                 "xaxis2": {"overlaying": "x", "side": "top", "range": [0, 1], "tickformat": ".0%", "showgrid": false, "title": {"text": "chance"}},
                 "legend": {"orientation": "h", "y": -0.12, "yanchor": "top"}, "showlegend": true}),
                 (34 * priced.len() as i64 + 120).max(280), "", "Risk and reward if each order fills",
-                &format!("At your limit price, held to expiration, fees excluded. Undefined-risk sides are left off the bars (see the table). Top axis, market-implied estimates rather than forecasts: ◆ chance of profit at expiration (from the legs' implied vol, lognormal, no drift; at the model, their last trades' IV); ○ chance the order fills (before it expires; this session for DAY orders). ★ on the dollar axis: expected profit, a rough guide = chance of filling × chance of profit × max profit.{}", kf_pop), true));
+                &format!("At your limit price, held to expiration, fees excluded. Undefined-risk sides are left off the bars (see the table). Top axis, market-implied estimates rather than forecasts: ◆ chance of profit at expiration (from the expiration's volatility smile, centered where the stock drifts as its daily 72-day moving average is moving; at the model, from the IVs of the contracts' last trades); ○ chance the order fills (before it expires; this session for DAY orders). ★ on the dollar axis: expected profit, a rough guide = chance of filling × chance of profit × max profit.{}", kf_pop), true));
         }
 
         // ---- tables: what you pay (entry) and what you can make (if filled); a few columns in both
@@ -425,7 +425,7 @@ impl<'a> Report<'a> {
             table(&entry, "t_orders", &[edge_col.as_str(), "Edge vs est."])
         ));
         parts.push(format!(
-            "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (lognormal at the legs' IV, no drift; at the model, the IV of each leg's last trade, as the header's Pricing says). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide.{} {}{}</p>{}</figure>",
+            "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (from the expiration's volatility smile, centered where the stock drifts as its daily 72-day moving average is moving; at the model, from the IVs of the contracts' last trades, as the header's Pricing says). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide.{} {}{}</p>{}</figure>",
             kf_pop,
             if opening.iter().any(|o| o.no_market) { "A dotted underline on a strategy means a note: hover it. " } else { "" },
             legs_note,
@@ -547,7 +547,7 @@ impl<'a> Report<'a> {
         let mut group_open: Option<String> = None;
         for (j, (all, und, os)) in items.iter().enumerate() {
             let vid = format!("ov_{}", j);
-            let Some((label, view)) = self.order_view("f_ord", &vid, *all, und, os, &opening, today, &market) else { continue };
+            let Some((label, view)) = self.order_view("f_ord", &vid, *all, und, os, &opening, &market) else { continue };
             if group_open.as_deref() != Some(und.as_str()) {
                 opts.push(format!("{}<optgroup label=\"{}\">", if group_open.is_some() { "</optgroup>" } else { "" }, esc(und)));
                 group_open = Some(und.clone());
@@ -579,7 +579,7 @@ impl<'a> Report<'a> {
         let mut by_sym: Vec<&(String, Vec<usize>)> = groups.iter().collect();
         crate::util::sort_by(&mut by_sym, |x, y| x.0.cmp(&y.0));
         for (gi, (und, os)) in by_sym.into_iter().enumerate() {
-            parts.push(self.underlying_card(gi, und, os, &opening, today, &market));
+            parts.push(self.underlying_card(gi, und, os, &opening, &market));
         }
         parts.push(skip_note);
         self.section("orders", "Orders", parts.concat());
@@ -592,14 +592,13 @@ impl<'a> Report<'a> {
     fn combined_view(&mut self, groups: &[(String, Vec<usize>)], opening: &[PendingOrder], market: &rp::Market) -> Option<String> {
         let a = self.a;
         let snaps = &a.bundle.option_snapshots;
-        let today = self.today();
         let zs = linspace(-3.0, 3.0, 241);
         // per underlying: its name, the price at each z, and its P&L at expiration and at the next open
         let mut parts: Vec<(String, Vec<f64>, Vec<f64>, Option<Vec<f64>>)> = Vec::new();
         for (und, os) in groups {
             let cur = if os.len() > 1 {
                 let refs: Vec<&PendingOrder> = os.iter().map(|&i| &opening[i]).collect();
-                O::combine(&refs, &a.open_positions, snaps, today, Some(market)).map(|d| (d.curves, d.spot))
+                O::combine(&refs, &a.open_positions, snaps, &self.now, Some(market)).map(|d| (d.curves, d.spot))
             } else {
                 let o = &opening[os[0]];
                 o.curves.clone().zip(o.spot)
@@ -700,7 +699,7 @@ impl<'a> Report<'a> {
 
     /// One card per underlying, like the Options tab's position cards: a picker of all its orders
     /// together and each order on its own.
-    fn underlying_card(&mut self, gi: usize, und: &String, os: &Vec<usize>, opening: &[PendingOrder], today: NaiveDate, market: &rp::Market) -> String {
+    fn underlying_card(&mut self, gi: usize, und: &String, os: &Vec<usize>, opening: &[PendingOrder], market: &rp::Market) -> String {
         let mut items: Vec<(bool, Vec<usize>)> = Vec::new();
         if os.len() > 1 {
             items.push((true, os.clone()));
@@ -712,7 +711,7 @@ impl<'a> Report<'a> {
         let mut views = Vec::new();
         for (j, (all, ids)) in items.iter().enumerate() {
             let vid = format!("ouv_{}_{}", gi, j);
-            let Some((label, view)) = self.order_view("f_ordu", &vid, *all, und, ids, opening, today, market) else { continue };
+            let Some((label, view)) = self.order_view("f_ordu", &vid, *all, und, ids, opening, market) else { continue };
             // an order's own entry carries its # (the tables' first column), so a table row can pick it
             let num = if *all { String::new() } else { format!(" data-o=\"{}\"", ids[0] + 1) };
             opts.push(format!("<option value=\"{}\"{}>{}</option>", vid, num, esc(&label)));
@@ -738,7 +737,7 @@ impl<'a> Report<'a> {
     /// One order (or all orders on an underlying together): the stats line and payoff chart that the order
     /// pickers show. `prefix` keeps chart ids unique between cards.
     #[allow(clippy::too_many_arguments)]
-    fn order_view(&mut self, prefix: &str, vid: &str, all: bool, und: &String, os: &Vec<usize>, opening: &[PendingOrder], today: NaiveDate, market: &rp::Market) -> Option<(String, String)> {
+    fn order_view(&mut self, prefix: &str, vid: &str, all: bool, und: &String, os: &Vec<usize>, opening: &[PendingOrder], market: &rp::Market) -> Option<(String, String)> {
         let a = self.a;
         let snaps = &a.bundle.option_snapshots;
         let w = when(market);
@@ -748,7 +747,7 @@ impl<'a> Report<'a> {
         let no_market = os.iter().all(|&i| opening[i].unpriced());
         if *all {
             let refs: Vec<&PendingOrder> = os.iter().map(|&i| &opening[i]).collect();
-            let Some(d) = O::combine(&refs, &a.open_positions, snaps, today, Some(&market)) else { return None };
+            let Some(d) = O::combine(&refs, &a.open_positions, snaps, &self.now, Some(&market)) else { return None };
             label = format!("{}: all {} orders together", und, os.len());
             stats = format!("{} orders · net {} · max profit {} · max loss {} · profit zone {}", os.len(), px(Some(d.net), false), lim(d.max_gain), super::lim_loss(d.max_loss), super::zones_text(&d.zones));
             comb_ml = d.curves.comb_max_loss;
@@ -893,7 +892,7 @@ impl<'a> Report<'a> {
             None => "Profit / loss ($)".to_string(),
         };
         let spec = json!({"x": jraw(&cur.x), "lines": lines, "mark": mark, "spot": jf(sp), "spotText": format!("{} ${}", spot_lbl, commas(sp, 2)),
-            "dayRange": super::day_range(a, und), "xc": super::price_shading(market, und, exp_lbl, today, !market.is_open && !no_market),
+            "dayRange": super::day_range(a, und), "xc": super::price_shading(market, und, exp_lbl, !market.is_open && !no_market),
             "strikes": super::strikes_of(&legs), "xTitle": xt, "yTitle": yt});
         let fig = self.payoff(&fid, spec);
         if let Some(m) = &model {
@@ -1256,9 +1255,8 @@ impl<'a> Report<'a> {
         if allo.is_empty() {
             return None;
         }
-        let today = self.today();
         let market = self.market().cloned();
-        O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), today, market.as_ref());
+        O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), &self.now, market.as_ref());
         let pos_of = |sym: &str| a.open_positions.iter().find(|p| p.symbol == sym && p.qty != 0.0);
         let bands = self.position_bands();
         let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", "Mid (quoted)", "Natural", "Cost basis", "Unrealized", "P&L at natural", "P&L if filled"])

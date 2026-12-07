@@ -163,11 +163,10 @@ impl<'a> Report<'a> {
     #[allow(clippy::type_complexity)]
     fn regt_orders(&mut self) -> (Vec<O::PendingOrder>, Vec<(f64, usize, usize, Vec<(String, f64, Option<f64>, f64)>)>) {
         let a = self.a;
-        let today = self.today();
         let mut allo = O::parse_orders(&a.bundle.orders);
         if !allo.is_empty() {
             let market = self.market().cloned();
-            O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), today, market.as_ref());
+            O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), &self.now, market.as_ref());
         }
         allo.sort_by_key(|o| o.submitted.map(|s| s.timestamp_micros()).unwrap_or(0));
         let held: HashMap<&str, f64> = a.open_positions.iter().map(|p| (p.symbol.as_str(), p.qty)).collect();

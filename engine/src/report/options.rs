@@ -637,7 +637,7 @@ impl<'a> Report<'a> {
                 greek_rows.push(GRow { sym: String::new(), und: und.to_string(), contract: "shares".into(), qty: shares, iv: None, d: shares, g: 0.0, t: 0.0, v: 0.0 });
             }
             let Some(spot) = spot else { continue };
-            out.push(self.readings_card(i, und, g, spot, today, shares, share_cost, share_value));
+            out.push(self.readings_card(i, und, g, spot, shares, share_cost, share_value));
         }
         let mut html_g = String::new();
         if !greek_rows.is_empty() {
@@ -690,7 +690,7 @@ impl<'a> Report<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn readings_card(&mut self, i: usize, und: &str, g: &[&OpenPos], spot: f64, today: NaiveDate, shares: f64, share_cost: f64, share_value: f64) -> String {
+    fn readings_card(&mut self, i: usize, und: &str, g: &[&OpenPos], spot: f64, shares: f64, share_cost: f64, share_value: f64) -> String {
         let a = self.a;
         let bands = if self.share { HashMap::new() } else { self.position_bands() };
         let rows: Vec<OptRow> = g
@@ -707,7 +707,7 @@ impl<'a> Report<'a> {
             }
         }
         let opened: Vec<Vec<String>> = by_combo.into_values().collect();
-        let (rs, mut whole) = readings(&units, spot, today, Some(&opened));
+        let (rs, mut whole) = readings(&units, spot, &self.now, Some(&opened));
         if rs.is_empty() {
             return String::new();
         }
@@ -733,7 +733,7 @@ impl<'a> Report<'a> {
         let whole_band = leg_models.as_ref().and_then(|lm| O::band_open(&units.iter().collect::<Vec<_>>(), lm, &whole.x, 0.0));
         let first_exp = units.iter().filter_map(|u| crate::occ::parse_occ(&u.symbol)).map(|c| c.expiry).min();
         let xc = match self.market().cloned() {
-            Some(m) => super::price_shading(&m, und, first_exp, today, !m.is_open && model.is_some()),
+            Some(m) => super::price_shading(&m, und, first_exp, !m.is_open && model.is_some()),
             None => json!([]),
         };
         let lot_shares = shares - odd.as_ref().map(|o| o.qty).unwrap_or(0.0);

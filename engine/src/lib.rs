@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod occ;
 pub mod optmath;
 pub mod orders;
+pub mod pricing;
 pub mod reinvest;
 pub mod reprice;
 pub mod report;
@@ -269,6 +270,89 @@ pub unsafe extern "C" fn aa_kf(p: *const u8, n: usize) -> i32 {
     };
     *OUT.lock().unwrap() = out.into_bytes();
     code
+}
+
+// ------------------------------------------------------------------------------------- pricing
+// The pricing core (``pricing``) for the web app's own JavaScript (the Strategy explorer and the payoff charts), so
+// they price with exactly the engine's math. Plain numbers in and out: ``right`` is 1 for a call and 0 for a put; a
+// smile is ``n`` (strike, iv) pairs of f64 at ``p`` (written with ``aa_alloc``); NaN means none.
+
+fn right_of(call: i32) -> char {
+    if call != 0 { 'C' } else { 'P' }
+}
+
+/// ``pricing::R``, the interest rate every price is computed at.
+#[no_mangle]
+pub extern "C" fn aa_rate() -> f64 {
+    pricing::R
+}
+
+/// ``pricing::ncdf``, the standard normal distribution function.
+#[no_mangle]
+pub extern "C" fn aa_ncdf(x: f64) -> f64 {
+    pricing::ncdf(x)
+}
+
+/// ``pricing::bs``.
+#[no_mangle]
+pub extern "C" fn aa_bs(s: f64, k: f64, t: f64, iv: f64, call: i32) -> f64 {
+    pricing::bs(s, k, t, iv, right_of(call))
+}
+
+/// ``pricing::vega``.
+#[no_mangle]
+pub extern "C" fn aa_vega(s: f64, k: f64, t: f64, iv: f64) -> f64 {
+    pricing::vega(s, k, t, iv)
+}
+
+/// ``pricing::implied_vol``; NaN for none.
+#[no_mangle]
+pub extern "C" fn aa_iv(price: f64, s: f64, k: f64, t: f64, call: i32) -> f64 {
+    pricing::implied_vol(price, s, k, t, right_of(call)).unwrap_or(f64::NAN)
+}
+
+/// ``pricing::years`` from ``now_ms`` (milliseconds since 1970) to the close of the expiration ``ymd`` (20261218).
+#[no_mangle]
+pub extern "C" fn aa_years(now_ms: f64, ymd: i32) -> f64 {
+    let Some(d) = chrono::NaiveDate::from_ymd_opt(ymd / 10000, (ymd / 100 % 100) as u32, (ymd % 100) as u32) else { return f64::NAN };
+    let Some(now) = chrono::DateTime::from_timestamp_millis(now_ms as i64) else { return f64::NAN };
+    pricing::years(&now, d)
+}
+
+/// # Safety
+/// ``p`` points to ``n`` pairs of f64 (or ``n`` is 0).
+unsafe fn smile_at<'a>(p: *const f64, n: usize) -> Vec<(f64, f64)> {
+    if n == 0 || p.is_null() {
+        return vec![];
+    }
+    std::slice::from_raw_parts(p, 2 * n).chunks(2).map(|c| (c[0], c[1])).collect()
+}
+
+/// ``pricing::smile_cdf``.
+///
+/// # Safety
+/// ``p`` points to ``n`` (strike, iv) pairs of f64.
+#[no_mangle]
+pub unsafe extern "C" fn aa_smile_cdf(p: *const f64, n: usize, spot: f64, t: f64, x: f64, mu: f64) -> f64 {
+    pricing::smile_cdf(&smile_at(p, n), spot, t, x, mu)
+}
+
+/// ``pricing::vol_at``; NaN for an empty smile.
+///
+/// # Safety
+/// As for ``aa_smile_cdf``.
+#[no_mangle]
+pub unsafe extern "C" fn aa_vol_at(p: *const f64, n: usize, x: f64) -> f64 {
+    pricing::vol_at(&smile_at(p, n), x).unwrap_or(f64::NAN)
+}
+
+/// ``pricing::fit_iv``; NaN for none.
+///
+/// # Safety
+/// As for ``aa_smile_cdf``.
+#[no_mangle]
+pub unsafe extern "C" fn aa_fit_iv(p: *const f64, n: usize, spot: f64, k: f64) -> f64 {
+    pricing::fit_iv(&smile_at(p, n), spot, k).unwrap_or(f64::NAN)
 }
 
 #[no_mangle]

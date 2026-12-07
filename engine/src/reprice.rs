@@ -10,12 +10,10 @@ use serde_json::Value;
 use crate::hours;
 use crate::jv;
 use crate::occ::parse_occ;
-use crate::optmath::bs_price;
 pub use crate::hours::{expiry_time, is_trading_day, next_open, nyse_holidays};
 use crate::util::{self, ny_date, to_ny, Ts};
 
-pub const R: f64 = 0.04;
-pub const TRADING_DAYS: f64 = 252.0;
+pub use crate::pricing::{bs, fit_iv, implied_vol, vega, years, R, TRADING_DAYS};
 pub const STALE_MOVE: f64 = 0.02;
 pub const WIDE: f64 = 1.0;
 
@@ -41,38 +39,6 @@ pub fn trading_days(t0: &Ts, t1: &Ts) -> f64 {
         d += Duration::days(1);
     }
     total
-}
-
-pub fn years(t0: &Ts, expiry: NaiveDate) -> f64 {
-    trading_days(t0, &expiry_time(expiry)).max(60.0 / 86400.0) / TRADING_DAYS
-}
-
-pub fn bs(s: f64, k: f64, t: f64, iv: f64, right: char) -> f64 {
-    bs_price(s, k, t, iv, right, R)
-}
-
-pub fn implied_vol(price: f64, s: f64, k: f64, t: f64, right: char) -> Option<f64> {
-    let disc = k * (-R * t).exp();
-    let lo_b = if right == 'C' { (s - disc).max(0.0) } else { (disc - s).max(0.0) };
-    let hi_b = if right == 'C' { s } else { disc };
-    if !(lo_b + 1e-4 < price && price < hi_b) {
-        return None;
-    }
-    let (mut lo, mut hi) = (1e-3, 10.0);
-    for _ in 0..100 {
-        let m = (lo + hi) / 2.0;
-        if bs(s, k, t, m, right) > price {
-            hi = m;
-        } else {
-            lo = m;
-        }
-    }
-    let v = (lo + hi) / 2.0;
-    if 1e-3 < v && v < 9.9 {
-        Some(v)
-    } else {
-        None
-    }
 }
 
 // ------------------------------------------------------------------------------ market state
@@ -154,6 +120,9 @@ pub struct Market {
     /// how each contract's quotes move (see ``kalman::Track``): its half spread (dollars) and how far a quote's mid
     /// strays from the filter (standard deviation, in volatility)
     pub kf_quote: HashMap<String, (f64, f64)>,
+    /// each expiration's volatility smile from every strike's last trade in the latest session (see ``trade_smiles``),
+    /// by (underlying, expiration): the chance of profit's distribution
+    pub trade_smile: HashMap<(String, NaiveDate), Vec<(f64, f64)>>,
 }
 
 impl Market {
@@ -239,7 +208,7 @@ pub fn market_state(
         }
         out.insert(sym, u);
     }
-    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new(), kalman: false, kf: HashMap::new(), kf_quote: HashMap::new() }
+    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new(), kalman: false, kf: HashMap::new(), kf_quote: HashMap::new(), trade_smile: HashMap::new() }
 }
 
 // --------------------------------------------------------------------------------------- legs
@@ -262,14 +231,8 @@ impl LegModel {
     }
     /// The value's error band at stock price ``s``: vega times the volatility's standard error (0 without one).
     pub fn band(&self, s: f64, iv_shift: f64) -> f64 {
-        if self.sd > 0.0 { vega(s, self.strike, self.t, (self.iv * (1.0 + iv_shift)).max(1e-3), self.right) * self.sd } else { 0.0 }
+        if self.sd > 0.0 { vega(s, self.strike, self.t, (self.iv * (1.0 + iv_shift)).max(1e-3)) * self.sd } else { 0.0 }
     }
-}
-
-/// Black-Scholes vega (per 1.00 of volatility), by central difference.
-pub fn vega(s: f64, k: f64, t: f64, iv: f64, right: char) -> f64 {
-    let h = 1e-3;
-    (bs(s, k, t, iv + h, right) - bs(s, k, t, (iv - h).max(1e-4), right)) / (iv + h - (iv - h).max(1e-4))
 }
 
 /// The error band of a contract's model value (``model_value``) at Model: Kalman filter: vega times its filtered
@@ -282,7 +245,7 @@ pub fn model_band(market: &Market, sym: &str) -> Option<f64> {
         return None;
     }
     let (_, sd) = market.kf.get(sym)?;
-    Some(vega(s, c.strike, years(&market.asof, c.expiry), *iv, c.right) * sd).filter(|v| v.is_finite())
+    Some(vega(s, c.strike, years(&market.asof, c.expiry), *iv) * sd).filter(|v| v.is_finite())
 }
 
 /// The error band of several contracts together: ``items`` are each contract's symbol and its band times its
@@ -395,6 +358,25 @@ pub fn trade_prices(market: &Market, bars: &Value, trades: &Value) -> Vec<(Strin
 /// session, [{t, c}]; ``trades``: contract -> {p, t}, every strike of the held and ordered expirations).
 /// A contract that didn't trade then takes an IV fitted through up to 3 strikes that did on either side (out-of-
 /// the-money side, ``fit_iv``); with no traded strike in its expiration it gets nothing and keeps the usual rule.
+/// Each expiration's volatility smile (``pricing::smile``) from the IVs of its strikes' last trades in the latest session
+/// (``trade_prices``; ``bars`` and ``trades`` as for ``trade_ivs``), by (underlying, expiration).
+pub fn trade_smiles(market: &Market, bars: &Value, trades: &Value) -> HashMap<(String, NaiveDate), Vec<(f64, f64)>> {
+    let mut chains: HashMap<(String, NaiveDate), BTreeMap<i64, (f64, Option<f64>, Option<f64>)>> = HashMap::new();
+    for (_, c, tp) in trade_prices(market, bars, trades) {
+        let Some((tt, p, s0)) = tp else { continue };
+        let Some(v) = implied_vol(p, s0, c.strike, years(&tt, c.expiry), c.right) else { continue };
+        let e = chains.entry((c.underlying.clone(), c.expiry)).or_default().entry((c.strike * 1000.0).round() as i64).or_insert((c.strike, None, None));
+        if c.right == 'C' { e.1 = Some(v) } else { e.2 = Some(v) }
+    }
+    chains
+        .into_iter()
+        .filter_map(|(key, ch)| {
+            let spot = market.underlyings.get(&key.0).and_then(|u| u.spot)?;
+            Some((key, crate::pricing::smile(&ch.into_values().collect::<Vec<_>>(), spot)))
+        })
+        .collect()
+}
+
 pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String]) -> HashMap<String, (f64, &'static str)> {
     let mut out = HashMap::new();
     // (underlying, expiry) -> strike -> (call IV, put IV) from trades
@@ -415,81 +397,12 @@ pub fn trade_ivs(market: &Market, bars: &Value, trades: &Value, want: &[String])
             continue;
         }
         let (Some(ch), Some(spot)) = (chains.get(&(c.underlying.clone(), c.expiry)), market.underlyings.get(&c.underlying).and_then(|u| u.spot)) else { continue };
-        let sm: Vec<(f64, f64)> = ch
-            .values()
-            .filter_map(|&(k, cv, pv)| {
-                let v = if k < spot { pv.or(cv) } else if k > spot { cv.or(pv) } else { match (cv, pv) { (Some(a), Some(b)) => Some((a + b) / 2.0), (a, b) => a.or(b) } };
-                v.map(|v| (k, v))
-            })
-            .collect();
+        let sm = crate::pricing::smile(&ch.values().copied().collect::<Vec<_>>(), spot);
         if let Some(v) = fit_iv(&sm, spot, c.strike) {
             out.insert(sym.clone(), (v, "neighbor strikes' last trades"));
         }
     }
     out
-}
-
-/// IV at strike ``k`` for a contract with none of its own, from a smile ``sm`` ((strike, iv) in strike order):
-/// the smile's own value at ``k`` when it has one, else a least-squares parabola in ln(strike / spot) through
-/// up to 3 strikes below and 3 above (a line through 2, the one IV of 1). With neighbors on one side only, the
-/// value is held within their lowest and highest IVs. Same rule as the web app's ``fitIv``.
-pub fn fit_iv(sm: &[(f64, f64)], spot: f64, k: f64) -> Option<f64> {
-    if let Some(p) = sm.iter().find(|p| (p.0 - k).abs() < 1e-6) {
-        return Some(p.1);
-    }
-    let below: Vec<(f64, f64)> = sm.iter().filter(|p| p.0 < k).copied().collect();
-    let above: Vec<(f64, f64)> = sm.iter().filter(|p| p.0 > k).take(3).copied().collect();
-    let below = &below[below.len().saturating_sub(3)..];
-    let pts: Vec<(f64, f64)> = below.iter().chain(above.iter()).copied().collect();
-    if pts.is_empty() || !(spot > 0.0) {
-        return None;
-    }
-    let xs: Vec<f64> = pts.iter().map(|p| (p.0 / spot).ln()).collect();
-    let ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
-    let x0 = (k / spot).ln();
-    let mut iv = if pts.len() == 1 {
-        ys[0]
-    } else {
-        let n = if pts.len() >= 3 { 3 } else { 2 };
-        let mut a = vec![vec![0.0; n + 1]; n];
-        for (x, y) in xs.iter().zip(&ys) {
-            let pw = [1.0, *x, x * x];
-            for r in 0..n {
-                for c in 0..n {
-                    a[r][c] += pw[r] * pw[c];
-                }
-                a[r][n] += pw[r] * y;
-            }
-        }
-        let mut singular = false;
-        for c in 0..n {
-            let p = (c..n).max_by(|&i, &j| crate::util::fcmp(a[i][c].abs(), a[j][c].abs())).unwrap_or(c);
-            a.swap(c, p);
-            if a[c][c].abs() < 1e-14 {
-                singular = true;
-                break;
-            }
-            for r in 0..n {
-                if r != c {
-                    let f = a[r][c] / a[c][c];
-                    for j in c..=n {
-                        a[r][j] -= f * a[c][j];
-                    }
-                }
-            }
-        }
-        if singular {
-            ys.iter().sum::<f64>() / ys.len() as f64
-        } else {
-            let co: Vec<f64> = (0..n).map(|i| a[i][n] / a[i][i]).collect();
-            co[0] + co[1] * x0 + if n == 3 { co[2] * x0 * x0 } else { 0.0 }
-        }
-    };
-    if below.is_empty() || above.is_empty() {
-        let (lo, hi) = ys.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
-        iv = iv.clamp(lo, hi);
-    }
-    (iv > 0.0 && iv.is_finite()).then_some(iv)
 }
 
 /// A contract's model price: Black-Scholes at the stock's latest price, now, with the IV of its last trade in

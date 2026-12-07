@@ -40,19 +40,48 @@ export const STRATEGIES = [
 ];
 
 // ------------------------------------------------------------------------------- pricing
-function erf(x) {      // Abramowitz-Stegun 7.1.26, |error| < 1.5e-7
-  const s = Math.sign(x); x = Math.abs(x);
-  const t = 1 / (1 + 0.3275911 * x);
-  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
-  return s * y;
+// Every price, implied volatility, time to expiration and chance of finishing below a price comes from the engine's one
+// pricing core (engine/src/pricing.rs) through its exports, so the explorer's numbers are the other tabs' numbers: time
+// in trading days to the expiration's 4:00 PM ET close (252 a year), at the engine's interest rate (4%). The page's own
+// engine instance for it (stateless), set up by pricingReady before anything is priced; it also becomes
+// globalThis.aaPricing, which the payoff charts (payoff.js) price with.
+let PX = null;
+export async function pricingReady(mod) {
+  if (PX) return true;
+  if (!mod) return false;
+  try {
+    const x = (await WebAssembly.instantiate(mod, {})).exports;
+    if (typeof x.aa_bs !== 'function') return false;
+    PX = x;
+    globalThis.aaPricing = { bs, vega, ncdf };
+    return true;
+  } catch (e) { console.warn('Pricing core failed to load:', e); return false; }
 }
-const ncdf = (x) => 0.5 * (1 + erf(x / Math.SQRT2));
-export function bs(s, k, t, sigma, right, r) {
-  if (t <= 0 || !(sigma > 0)) return right === 'C' ? Math.max(s - k, 0) : Math.max(k - s, 0);
-  const v = sigma * Math.sqrt(t);
-  const d1 = (Math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / v, d2 = d1 - v;
-  return right === 'C' ? s * ncdf(d1) - k * Math.exp(-r * t) * ncdf(d2) : k * Math.exp(-r * t) * ncdf(-d2) - s * ncdf(-d1);
+const ncdf = (x) => (PX ? PX.aa_ncdf(x) : NaN);
+/** Black-Scholes value (at the engine's rate) of a call ('C') or put at stock price s, strike k, t years and volatility sigma. */
+export function bs(s, k, t, sigma, right) {
+  return PX ? PX.aa_bs(s, k, t, sigma, right === 'C' ? 1 : 0) : NaN;
 }
+/** Black-Scholes vega (per 1.00 of volatility). */
+export const vega = (s, k, t, sigma) => (PX ? PX.aa_vega(s, k, t, sigma) : NaN);
+/** Years from `now` (ms) to the close of expiration `exp` ('YYYY-MM-DD'), in trading time (the engine's pricing::years). */
+export function yearsTo(exp, now = Date.now()) {
+  return PX ? PX.aa_years(now, +exp.replaceAll('-', '')) : NaN;
+}
+// a smile ([strike, iv] pairs) copied into the engine's memory for its smile functions: the latest few are kept
+const smiles = new Map();
+function smileIn(sm) {
+  let h = smiles.get(sm);
+  if (h && PX.memory.buffer.byteLength >= h.p + 16 * sm.length) return h;
+  const raw = PX.aa_alloc(16 * Math.max(sm.length, 1) + 8), p = (raw + 7) & ~7;
+  const a = new Float64Array(PX.memory.buffer, p, 2 * sm.length);
+  sm.forEach(([k, v], i) => { a[2 * i] = k; a[2 * i + 1] = v; });
+  h = { raw, p, size: 16 * Math.max(sm.length, 1) + 8 };
+  smiles.set(sm, h);
+  if (smiles.size > 16) { const [k0, h0] = smiles.entries().next().value; smiles.delete(k0); PX.aa_free(h0.raw, h0.size); }
+  return h;
+}
+const nan2null = (v) => (Number.isFinite(v) ? v : null);
 // The volatility smile of one expiration: each strike's IV, from the out-of-the-money side (puts below the
 // price, calls above it; the other side when that one has none), as [strike, iv] in strike order.
 export function smile(ivs, spot) {
@@ -63,52 +92,22 @@ export function smile(ivs, spot) {
   }
   return out.sort((a, b) => a[0] - b[0]);
 }
-/** IV at strike x: straight lines between the smile's strikes, flat beyond them. */
+/** IV at strike x: straight lines between the smile's strikes, flat beyond them (the engine's pricing::vol_at). */
 export function volAt(sm, x) {
-  if (!sm.length) return null;
-  if (x <= sm[0][0]) return sm[0][1];
-  for (let i = 1; i < sm.length; i++) {
-    if (x <= sm[i][0]) { const [a, va] = sm[i - 1], [b, vb] = sm[i]; return va + (vb - va) * (x - a) / (b - a); }
-  }
-  return sm[sm.length - 1][1];
+  if (!sm.length || !PX) return null;
+  return nan2null(PX.aa_vol_at(smileIn(sm).p, sm.length, x));
 }
-/** IV at strike k for a contract with none of its own, from a smile `sm` ([strike, iv] in strike order): the
- *  smile's own value at k when it has one, else a least-squares parabola in log(strike / spot) through up to 3
- *  strikes below and 3 above (a line through 2, the one IV of 1). With neighbors on one side only, the value
- *  is held within their lowest and highest IVs. { iv, lo, hi } (the strikes used), or null with none. */
+/** IV at strike k for a contract with none of its own, from a smile `sm` ([strike, iv] in strike order): the engine's
+ *  pricing::fit_iv (the smile's own value at k, else a least-squares parabola in log(strike / spot) through up to 3
+ *  strikes below and 3 above). { iv, lo, hi } (the strikes used), or null with none. */
 export function fitIv(sm, spot, k) {
-  const at = sm.find((p) => Math.abs(p[0] - k) < 1e-6);
-  if (at) return { iv: at[1], lo: k, hi: k };
-  const below = sm.filter((p) => p[0] < k).slice(-3), above = sm.filter((p) => p[0] > k).slice(0, 3);
-  const pts = [...below, ...above];
-  if (!pts.length || !(spot > 0)) return null;
-  const xs = pts.map((p) => Math.log(p[0] / spot)), ys = pts.map((p) => p[1]), x0 = Math.log(k / spot);
-  let iv;
-  if (pts.length === 1) iv = ys[0];
-  else {
-    // normal equations of y = a + b x (+ c x^2 with 3 or more points)
-    const deg = pts.length >= 3 ? 2 : 1, n = deg + 1;
-    const A = Array.from({ length: n }, () => Array(n + 1).fill(0));
-    for (let i = 0; i < xs.length; i++) {
-      const pw = [1, xs[i], xs[i] * xs[i]];
-      for (let r = 0; r < n; r++) { for (let c = 0; c < n; c++) A[r][c] += pw[r] * pw[c]; A[r][n] += pw[r] * ys[i]; }
-    }
-    for (let c = 0; c < n; c++) {      // Gauss-Jordan with partial pivoting
-      let p = c;
-      for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
-      [A[c], A[p]] = [A[p], A[c]];
-      if (Math.abs(A[c][c]) < 1e-14) return { iv: ys.reduce((a, b) => a + b, 0) / ys.length, lo: pts[0][0], hi: pts[pts.length - 1][0] };
-      for (let r = 0; r < n; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let j = c; j <= n; j++) A[r][j] -= f * A[c][j]; }
-    }
-    const co = A.map((row, i) => row[n] / row[i]);
-    iv = co[0] + co[1] * x0 + (deg === 2 ? co[2] * x0 * x0 : 0);
-  }
-  if (!below.length || !above.length) iv = Math.min(Math.max(iv, Math.min(...ys)), Math.max(...ys));
-  return iv > 0 ? { iv, lo: pts[0][0], hi: pts[pts.length - 1][0] } : null;
+  if (!PX || !sm.length) return null;
+  const iv = nan2null(PX.aa_fit_iv(smileIn(sm).p, sm.length, spot, k));
+  if (!(iv > 0)) return null;
+  if (sm.some((p) => Math.abs(p[0] - k) < 1e-6)) return { iv, lo: k, hi: k };
+  const pts = [...sm.filter((p) => p[0] < k).slice(-3), ...sm.filter((p) => p[0] > k).slice(0, 3)];
+  return { iv, lo: pts[0][0], hi: pts[pts.length - 1][0] };
 }
-/** P(S_T < x) under the distribution the smile prices in (no drift): the slope of the put price in the strike,
- *  N(−d2) plus vega times the smile's slope there. The slope is taken over a quarter of a standard move either
- *  side, so noise between neighboring strikes doesn't swing it. */
 /** The chance the stock finishes at or below x, from `qs`: evenly spaced quantiles of its log move (the engine's
  *  fat-tailed moves at Model: Kalman filter, see kf.pace), straight between them. */
 export function moveCdf(qs, spot, x) {
@@ -126,31 +125,18 @@ export const moveAt = (qs, spot, p) => {
   const u = Math.min(Math.max(p * qs.length - 0.5, 0), qs.length - 1), i = Math.floor(u), j = Math.min(i + 1, qs.length - 1);
   return spot * Math.exp(qs[i] + (qs[j] - qs[i]) * (u - i));
 };
-export function smileCdf(sm, spot, t, x) {
+/** The chance the stock finishes at or below x in t years under the distribution the smile prices in, its whole
+ *  distribution moved by `mu` (the stock's expected log move by then: its 72-day moving average's trend): the engine's
+ *  pricing::smile_cdf. */
+export function smileCdf(sm, spot, t, x, mu = 0) {
   if (!(x > 0)) return 0;
   if (!Number.isFinite(x)) return 1;
-  const v = volAt(sm, x);
-  if (!(v > 0) || !(t > 0)) return x > spot ? 1 : 0;
-  const sd = v * Math.sqrt(t), h = Math.max(0.25 * spot * sd, 1e-6);
-  const slope = (volAt(sm, x + h) - volAt(sm, Math.max(x - h, 1e-9))) / (x + h - Math.max(x - h, 1e-9));
-  const d1 = Math.log(spot / x) / sd + sd / 2, d2 = d1 - sd;
-  const vega = spot * Math.exp(-d1 * d1 / 2) / Math.sqrt(2 * Math.PI) * Math.sqrt(t);
-  return Math.min(1, Math.max(0, ncdf(-d2) + vega * slope));
+  if (!PX) return NaN;
+  return PX.aa_smile_cdf(smileIn(sm).p, sm.length, spot, t, x, mu);
 }
-/** The volatility at which Black-Scholes (no rate) gives `price`, by bisection; null when the price is outside
- *  what any volatility gives (below intrinsic value, or above the stock or strike). */
+/** The volatility at which Black-Scholes gives `price` (the engine's pricing::implied_vol); null when no volatility does. */
 export function impliedVol(price, s, k, t, right) {
-  if (!(price > 0) || !(s > 0) || !(t > 0)) return null;
-  const lo0 = right === 'C' ? Math.max(s - k, 0) : Math.max(k - s, 0), hi0 = right === 'C' ? s : k;
-  if (price <= lo0 + 1e-9 || price >= hi0) return null;
-  let lo = 1e-4, hi = 5;
-  if (bs(s, k, t, hi, right, 0) < price) return null;
-  for (let i = 0; i < 100; i++) {
-    const m = (lo + hi) / 2;
-    if (bs(s, k, t, m, right, 0) < price) lo = m; else hi = m;
-    if (hi - lo < 1e-6) break;
-  }
-  return (lo + hi) / 2;
+  return PX ? nan2null(PX.aa_iv(price, s, k, t, right === 'C' ? 1 : 0)) : null;
 }
 // A trading day's stock sessions (hours.js): the overnight session from 20:00 the evening before, pre-market,
 // regular hours and after hours to 20:00; `sessionDay` is the trading day a print counts toward (null when nothing
@@ -350,7 +336,6 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
   const ks = [...new Set([...chain.C.keys(), ...chain.P.keys()])].sort((a, b) => a - b);
   const exp = (() => { for (const t of ['C', 'P']) for (const sym of chain[t].values()) { const m = OCC.exec(sym); if (m) return `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`; } return null; })();
   if (!exp) return;
-  const close = expClose(exp);
   const stockAt = (t) => {
     const b = mb?.bars || [];
     let lo = 0, hi = b.length - 1, best = null;
@@ -367,11 +352,11 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
     const s0 = lastBar !== null && tt > lastBar + 6e4 && now - tt < tt - lastBar ? spot : stockAt(tt);
     if (!s0) return null;
     x.s0t = s0;     // for the Kalman filters (kfExp)
-    x.tiv = impliedVol(x.last.p, s0, k, Math.max(close - tt, 6e4) / (365 * 864e5), t);
+    x.tiv = impliedVol(x.last.p, s0, k, yearsTo(exp, tt), t);
     return x.tiv;
   };
   const sm = smile(ks.map((k) => [k, chain.C.has(k) ? tiv('C', k) : null, chain.P.has(k) ? tiv('P', k) : null]), spot);
-  const T = Math.max(close - now, 6e4) / (365 * 864e5);
+  const T = yearsTo(exp, now);
   // the IVs shown: Alpaca's, else the one the last trade implies; a contract with neither gets an estimate
   // from its neighbors (fitIv), in eiv (eivLo, eivHi: the strikes used)
   const q = (t, k) => quotes[chain[t].get(k)];
@@ -385,7 +370,7 @@ export function modelExp(chain, quotes, spot, mb, now = Date.now()) {
     const f = x.tiv ? null : fitIv(sm, spot, k);
     x.miv = x.tiv || f?.iv || null;
     x.msrc = x.tiv ? 'trade' : x.miv ? 'neighbors' : null;
-    x.model = x.miv ? bs(spot, k, T, x.miv, t, 0) : null;
+    x.model = x.miv ? bs(spot, k, T, x.miv, t) : null;
     const e = x.iv || x.tiv ? null : fitIv(shown, spot, k);
     x.eiv = e?.iv || null; x.eivLo = e?.lo ?? null; x.eivHi = e?.hi ?? null;
   }
@@ -415,8 +400,9 @@ export const kf = (() => {
     r.onerror = () => reject(r.error);
   });
   // pace: underlying -> the engine's answer about the stock's pace ({vol, volatile, moves: {expiration: quantiles}});
-  // bars: underlying -> its 5-minute bars, sent with its next request
-  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {}, daily: {} };
+  // bars: underlying -> its 5-minute bars, sent with its next request; drift, rv: underlying -> its drift (per year) and
+  // realized volatility, from the engine
+  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {}, daily: {}, drift: {}, rv: {} };
   o.ready = (async () => {
     try {
       const db = await open();
@@ -452,6 +438,8 @@ export const kf = (() => {
     const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.aa_out_ptr(), x.aa_out_len())));
     if (out.error) throw new Error(out.error);
     o.merge(out.kf);
+    // the stock's drift (per year) and realized volatility, at either Model
+    if (req.und) { o.drift[req.und] = out.drift ?? o.drift[req.und] ?? null; o.rv[req.und] = out.rv ?? o.rv[req.und] ?? null; }
     if (req.und && out.pace) o.pace[req.und] = { ...out.pace, moves: { ...o.pace[req.und]?.moves, ...out.pace.moves } };
     return out.est || {};
   };
@@ -473,7 +461,7 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
   }
   // the stock's pace too: its regime, and its fat-tailed moves to this expiration (its bars once, when loaded)
   const m0 = OCC.exec(syms[0]), exp = `20${m0[2].slice(0, 2)}-${m0[2].slice(2, 4)}-${m0[2].slice(4, 6)}`;
-  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: Math.max(0, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7)) + 0.5, open: 1 / 13 } };
+  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: yearsTo(exp, now) * 252, open: 1 / 13 } };
   if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
   if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its drift (see loadPaceBars)
   let est;
@@ -485,12 +473,11 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
     if (!kalman || !e) { x.band = null; continue; }
     const m = OCC.exec(sym);
     const t = m[3], k = +m[4] / 1000;
-    const T = Math.max(expClose(`20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`) - now, 6e4) / (365 * 864e5);
+    const T = yearsTo(`20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, now);
     x.miv = e[0];
     x.msrc = 'kalman';
-    x.model = bs(spot, k, T, e[0], t, 0);
-    const h = 1e-3;
-    x.band = Math.abs(bs(spot, k, T, e[0] + h, t, 0) - bs(spot, k, T, Math.max(e[0] - h, 1e-4), t, 0)) / (e[0] + h - Math.max(e[0] - h, 1e-4)) * e[1];
+    x.model = bs(spot, k, T, e[0], t);
+    x.band = Math.abs(vega(spot, k, T, e[0])) * e[1];
   }
 }
 /** One contract's model price (`q`: bid, ask, model): its model value kept within its bid/ask (no fill
@@ -790,13 +777,12 @@ export function initStrategies(loadScript, acct) {
     return st.mbars;
   }
 
-  // the stock's realized volatility over its last 20 trading days: daily closes, squared log returns averaged
-  // (no drift), annualized with 252 sessions; null with fewer than 20 returns. Kept for an hour per underlying.
-  // at Model: Kalman filter, the stock's 5-minute bars over two weeks for the engine's pace filter (its regime and
-  // fat-tailed moves, see kf.pace), sent with the next Kalman request; again after an hour. With them its daily
-  // closes over the last 150 days, for its drift: the velocity of their 72-day moving average, which the moves carry
+  // the stock's 5-minute bars over two weeks for the engine (at either Model): its realized volatility (kf.rv) and
+  // its pace filter (its regime and fat-tailed moves at Model: Kalman filter, see kf.pace), sent with the next Kalman
+  // request; again after an hour. With them its daily closes over the last 150 days, for its drift (kf.drift): the
+  // velocity of their 72-day moving average, which the chance of profit carries
   async function loadPaceBars(und) {
-    if (model.mode !== 'kalman' || (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3)) return;
+    if (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3) return;
     st.pbars = { und, at: Date.now() };
     try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
     try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
@@ -903,21 +889,6 @@ export function initStrategies(loadScript, acct) {
     const p = model.mode === 'kalman' ? kf.pace[und]?.volatile : null;
     if (p == null) return '';
     return ` · ${p >= 0.5 ? 'volatile' : 'calm'} regime (${Math.round(100 * Math.max(p, 1 - p))}% likely)`;
-  }
-  async function loadRealizedVol(und) {
-    if (st.rvol?.und === und && Date.now() - st.rvol.at < 3600e3) return st.rvol.v;
-    const api = acct.api();
-    const start = new Date(Date.now() - 45 * 864e5).toISOString();
-    const r = await api.stockBars([und], '1Day', start);
-    const c = (r?.bars?.[und] || []).map((b) => +b.c).filter((v) => v > 0).slice(-21);
-    let v = null;
-    if (c.length === 21) {
-      let ss = 0;
-      for (let i = 1; i < c.length; i++) ss += Math.log(c[i] / c[i - 1]) ** 2;
-      v = Math.sqrt(ss / 20 * 252);
-    }
-    st.rvol = { und, at: Date.now(), v };
-    return v;
   }
 
   // ------------------------------------------------------------------ chooser
@@ -1429,6 +1400,7 @@ export function initStrategies(loadScript, acct) {
     try { st.closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: keep what we had */ }
     try { mb = await loadMinuteBars(st.und); } catch (_) { /* no model values */ }
     if (st.chain?.[exp] && st.spot) {
+      await pricingReady(await engineMod());
       modelExp(st.chain[exp], q, st.spot, mb);
       await loadPaceBars(st.und);
       await kfExp(await engineMod(), st.chain[exp], q, st.spot, st.und);
@@ -1488,7 +1460,7 @@ export function initStrategies(loadScript, acct) {
     if (!all.length) return null;
     const i0 = all.indexOf(nearest(all, spot));
     const step = all.length > 1 ? Math.abs(all[Math.min(i0 + 1, all.length - 1)] - all[Math.max(i0 - 1, 0)]) / (Math.min(i0 + 1, all.length - 1) - Math.max(i0 - 1, 0)) : 1;
-    const w0 = Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(dteOf(st.exp), 1) / 365) : 0.03 * spot, step);
+    const w0 = Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(yearsTo(st.exp), 1 / 252)) : 0.03 * spot, step);
     // candidates per offset: the listed strikes nearest its target (listed for every type at that offset)
     const cands = offs.map((k) => {
       const ok = all.filter((x) => typesAt.get(k).every((t) => symOf(t, x)));
@@ -1763,7 +1735,6 @@ export function initStrategies(loadScript, acct) {
   // the payoff chart (and the clouds of the live price chart) are the shared one's (payoff.js)
   const colors = () => Payoff.colors();
   const rgba = (col, a) => Payoff.rgba(col, a);
-  const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
   // a line with its uncertainty: the cloud (see payoff.js) under it, then the line, dash-dotted in the model's color;
   // `trace`: the line's own name, hover and data
   const cloudLine = (xs, ys, sd, col, trace) => [...Payoff.cloud(xs, ys, sd, col, trace.name), { x: xs, y: ys, mode: 'lines', line: { color: col, width: 1.5, dash: 'dashdot' }, legendgroup: trace.name, ...trace }];
@@ -1772,7 +1743,7 @@ export function initStrategies(loadScript, acct) {
   // at their cost; null when a leg has no volatility to value it at
   function beforeExp(prem) {
     const kalman = model.mode === 'kalman', now = Date.now();
-    const T = Math.max(expClose(st.exp) - now, 6e4) / (365 * 864e5);
+    const T = yearsTo(st.exp, now);
     const m = { legs: [], shares: 0, cost: prem * st.qty * 100 };
     for (const l of st.legs) {
       if (l.t === 'S') { const sh = l.r * st.qty * 100; m.shares += sh; m.cost += sh * (st.stockCost ?? st.spot ?? 0); continue; }
@@ -1788,13 +1759,13 @@ export function initStrategies(loadScript, acct) {
   function laterDays() {
     const d = expDays();
     if (!d || !st.exp) return [];
-    const hol = new Set(d.holidays || []), now = Date.now(), out = [];
+    const hol = new Set(d.holidays || []), now = Date.now(), out = [], T = yearsTo(st.exp, now);
     for (let t = Date.parse(d.today + 'T12:00:00Z') + 864e5; t < Date.parse(st.exp + 'T12:00:00Z'); t += 864e5) {
       const day = new Date(t), wd = day.getUTCDay(), iso = day.toISOString().slice(0, 10);
       if (wd === 0 || wd === 6 || hol.has(iso)) continue;
       const close = expClose(iso);
       if (close <= now) continue;
-      out.push({ dt: (close - now) / (365 * 864e5), label: day.toLocaleDateString('en-US', { weekday: 'short', month: '2-digit', day: '2-digit', timeZone: 'UTC' }) });
+      out.push({ dt: T - yearsTo(iso, now), label: day.toLocaleDateString('en-US', { weekday: 'short', month: '2-digit', day: '2-digit', timeZone: 'UTC' }) });
     }
     return Payoff.thin(out, 12);
   }
@@ -1828,7 +1799,7 @@ export function initStrategies(loadScript, acct) {
     // shaded below: the view widens to take in all of it, out to the same reach as ±2σ
     const mq = model.mode === 'kalman' && st.spot ? kf.pace[st.und]?.moves?.[st.exp] : null;
     if (mq?.length > 1) {
-      const [a, b] = [moveAt(mq, st.spot, phi(-2)), moveAt(mq, st.spot, phi(2))], m = (b - a) * 0.03;
+      const [a, b] = [moveAt(mq, st.spot, ncdf(-2)), moveAt(mq, st.spot, ncdf(2))], m = (b - a) * 0.03;
       lo = Math.max(0, Math.min(lo, a - m)); hi = Math.max(hi, b + m);
     }
     const xs = [];
@@ -2155,8 +2126,8 @@ export function initStrategies(loadScript, acct) {
   function scanExp(exp, quotes, spot, closed, rv) {
     const atModel = useModel(closed);
     const chain = st.chain[exp];
-    // time to the expiration's close, to the minute (whole days are off by up to half a day: a lot for a short expiration)
-    const T = Math.max((Date.parse(exp + 'T21:00:00Z') - Date.now()) / 864e5, 0.5) / 365;
+    // time to the expiration's close, in trading time (as every price is)
+    const T = yearsTo(exp);
     const q = (t, k) => quotes[chain[t].get(k)];
     const ok = (x) => x && x.bid > 0 && x.ask > 0;
     // at-the-money IV of this expiration
@@ -2179,10 +2150,12 @@ export function initStrategies(loadScript, acct) {
     // the market's smile: every strike's own IV (chance of profit and expected P/L price each strike at its
     // own IV, not the at-the-money one for all)
     const sm = smile(all.map((k) => [k, ivOf(q('C', k)), chain.P.has(k) ? ivOf(q('P', k)) : null]), spot);
-    const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t, 0);   // expected payoff per share
+    const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t);   // expected payoff per share
     // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
     const mq = model.mode === 'kalman' ? kf.pace[st.und]?.moves?.[exp] : null;
-    const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x);
+    // otherwise from the smile, centered where the stock's drift (its 72-day moving average's trend, per year) takes it
+    const mu = (kf.drift[st.und] ?? 0) * T;
+    const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x, mu);
     // and how uncertain the chance of profit is there: the moves one standard error of the filtered pace (rel)
     // larger and smaller (moves k times as large: the price at x is as likely as at spot·(x/spot)^(1/k) was)
     const rel = mq?.length > 1 ? Math.min(Math.max(kf.pace[st.und]?.rel ?? 0, 0), 0.9) : 0;
@@ -2206,7 +2179,7 @@ export function initStrategies(loadScript, acct) {
             // at Model: Kalman filter, priced at the model: its error band (the legs' with their signs: one
             // expiration's contracts move together, like Premium's)
             if (band !== null && modelPx(x) !== null && x.band != null) band += r * x.band; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
-            if (rv) expRv += r * bs(spot, ksets[i], T, rv, l.t, 0);
+            if (rv) expRv += r * bs(spot, ksets[i], T, rv, l.t);
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
           });
@@ -2310,8 +2283,9 @@ export function initStrategies(loadScript, acct) {
     try { closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: open */ }
     try { mb = await loadMinuteBars(und); } catch (_) { mb = null; }
     if (closed) { try { spot = (await loadSpot(und)) || spot; } catch (_) { /* keep the price we have */ } }
+    await pricingReady(await engineMod());
+    // the stock's realized volatility, from its 5-minute bars (the engine's, with the first expiration's filters)
     let rv = null;
-    try { rv = await loadRealizedVol(und); } catch (_) { rv = null; }
     const keepTop = () => { if (rows.length > SCAN_POOL * 3) rows = topOf(rows, rv); };
     try {
       for (const exp of exps) {
@@ -2323,6 +2297,7 @@ export function initStrategies(loadScript, acct) {
         modelExp(st.chain[exp], quotes, spot, mb);
         await loadPaceBars(und);
         await kfExp(await engineMod(), st.chain[exp], quotes, spot, und);
+        if (rv === null) rv = kf.rv[und] ?? null;
         rows.push(...scanExp(exp, quotes, spot, closed, rv));
         keepTop();
         await new Promise((r) => setTimeout(r, 0));
@@ -2563,6 +2538,7 @@ export function initStrategies(loadScript, acct) {
      *  builder's expiration and the last scan), then the scan and the builder. */
     async remodeled() {
       const mod = await engineMod();
+      await pricingReady(mod);
       if (st.chain?.[st.exp] && st.spot && st.quotes) {
         modelExp(st.chain[st.exp], st.quotes, st.spot, st.mb);
         await loadPaceBars(st.und);

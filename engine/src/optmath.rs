@@ -1,27 +1,8 @@
-//! Black-Scholes pricing and payoff curves.
-
-use chrono::NaiveDate;
+//! Payoff curves (priced with the one Black-Scholes in ``pricing``).
 
 use crate::occ::parse_occ;
-use crate::util::{erf, round_dp};
-
-fn ncdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-pub fn bs_price(s: f64, k: f64, t: f64, sigma: f64, right: char, r: f64) -> f64 {
-    if t <= 0.0 || sigma <= 0.0 {
-        return if right == 'C' { (s - k).max(0.0) } else { (k - s).max(0.0) };
-    }
-    let v = sigma * t.sqrt();
-    let d1 = ((s / k).ln() + (r + 0.5 * sigma * sigma) * t) / v;
-    let d2 = d1 - v;
-    if right == 'C' {
-        s * ncdf(d1) - k * (-r * t).exp() * ncdf(d2)
-    } else {
-        k * (-r * t).exp() * ncdf(-d2) - s * ncdf(-d1)
-    }
-}
+use crate::pricing::{bs, years};
+use crate::util::{round_dp, Ts};
 
 #[derive(Clone, Debug)]
 pub struct LegIn {
@@ -44,29 +25,29 @@ pub struct Curves {
 }
 
 /// P&L vs underlying price: ``expiry`` = every leg at intrinsic; ``today`` = Black-Scholes at each
-/// leg's IV (calendar days, as in the original).
-pub fn payoff_curves(legs: &[LegIn], spot: f64, today: NaiveDate, shares: f64, share_cost: f64, xs: &[f64]) -> Curves {
+/// leg's IV, ``now`` (see ``pricing``).
+pub fn payoff_curves(legs: &[LegIn], spot: f64, now: &Ts, shares: f64, share_cost: f64, xs: &[f64]) -> Curves {
     let _ = spot;
     let n = xs.len();
     let base = -legs.iter().map(|l| l.cost).sum::<f64>();
     let mut at_exp: Vec<f64> = xs.iter().map(|x| base + shares * x - share_cost).collect();
-    let mut now = at_exp.clone();
+    let mut cur = at_exp.clone();
     for l in legs {
         let c = parse_occ(&l.symbol).unwrap();
         let mult = 100.0 * l.qty;
-        let t = ((c.expiry - today).num_days().max(0)) as f64 / 365.0 + 0.5 / 365.0;
+        let t = years(now, c.expiry);
         let iv = l.iv.filter(|v| *v != 0.0 && !v.is_nan()).unwrap_or(0.5);
         for i in 0..n {
             let x = xs[i];
             at_exp[i] += mult * if c.is_call() { (x - c.strike).max(0.0) } else { (c.strike - x).max(0.0) };
-            now[i] += mult * bs_price(x, c.strike, t, iv, c.right, 0.04);
+            cur[i] += mult * bs(x, c.strike, t, iv, c.right);
         }
     }
     let (be, zones, max_profit, max_loss) = exact_expiry(legs, shares, share_cost);
     Curves {
         x: xs.iter().map(|x| round_dp(*x, 4)).collect(),
         expiry: at_exp.iter().map(|x| round_dp(*x, 2)).collect(),
-        today: now.iter().map(|x| round_dp(*x, 2)).collect(),
+        today: cur.iter().map(|x| round_dp(*x, 2)).collect(),
         breakevens: be,
         zones,
         max_profit,

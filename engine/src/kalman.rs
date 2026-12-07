@@ -107,7 +107,7 @@ pub fn quote_obs(sym: &str, bid: f64, ask: f64, s: f64, t: &Ts) -> Option<Obs> {
     let mid = (bid + ask) / 2.0;
     let yrs = years(t, c.expiry);
     let iv = implied_vol(mid, s, c.strike, yrs, c.right)?;
-    let r = spread_var((ask - bid) / 2.0, vega(s, c.strike, yrs, iv, c.right));
+    let r = spread_var((ask - bid) / 2.0, vega(s, c.strike, yrs, iv));
     r.is_finite().then(|| Obs { sym: sym.into(), t: ms(t), iv, r, half: (ask - bid) / 2.0, kind: Kind::Quote })
 }
 
@@ -121,7 +121,7 @@ pub fn trade_obs(sym: &str, p: f64, s: f64, t: &Ts, half: Option<f64>) -> Option
     let yrs = years(t, c.expiry);
     let iv = implied_vol(p, s, c.strike, yrs, c.right)?;
     let r = match half {
-        Some(h) => spread_var(h, vega(s, c.strike, yrs, iv, c.right)),
+        Some(h) => spread_var(h, vega(s, c.strike, yrs, iv)),
         None => TRADE_SD * TRADE_SD,
     };
     r.is_finite().then(|| Obs { sym: sym.into(), t: ms(t), iv, r, half: 0.0, kind: Kind::Trade })
@@ -634,7 +634,7 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
     let c = parse_occ(sym)?;
     let t = years(at, c.expiry);
     let v = bs(s, c.strike, t, iv, c.right);
-    let band = vega(s, c.strike, t, iv, c.right) * sd;
+    let band = vega(s, c.strike, t, iv) * sd;
     (v.is_finite() && band.is_finite()).then_some((v, band))
 }
 
@@ -873,6 +873,8 @@ pub fn ma_drift(bars: &Value) -> Option<f64> {
 thread_local! {
     /// ``ma_drift``'s answers by symbol, from the daily closes the Strategy explorer sent last.
     static DRIFTS: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
+    /// ``reprice::realized_vol``'s answers by symbol, from the 5-minute bars the Strategy explorer sent last.
+    static RVOLS: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
 }
 
 /// ``pace`` for ``symbol``'s bars, worked out once for the same bars.
@@ -1004,7 +1006,7 @@ pub fn quoting(syms: &[String]) -> HashMap<String, (f64, f64)> {
 /// underlying, bars: its 5-minute bars (optional), days: {expiration: trading days}}. The measurements go into the
 /// filters (this page's own, merged with ``kf``); the answer is {est: {contract: [iv, standard error]}, kf: the
 /// filters to save, pace: {vol, volatile: the chance it's in its volatile regime, moves: {expiration: quantiles of
-/// its log move by then}} or null}.
+/// its log move by then}} or null, drift: the stock's drift per year or null, rv: its realized volatility or null}.
 pub fn chain(req: &Value) -> Value {
     merge(req.get("kf"));
     let now = req.get("now").and_then(|v| v.as_f64()).map(|m| from_ms(m as i64)).unwrap_or_default();
@@ -1030,6 +1032,11 @@ pub fn chain(req: &Value) -> Value {
     // the stock's pace (from ``bars`` when sent, else the last ones sent for it): its regime, and its fat-tailed
     // moves over each of ``days`` (expiration -> trading days), as quantiles
     let und = jv::s(req, "und");
+    // its realized volatility from the same 5-minute bars (``reprice::realized_vol``), kept for the requests without them
+    if let Some(v) = req.get("bars").filter(|b| !jv::arr(Some(b)).is_empty()).and_then(rp::realized_vol) {
+        RVOLS.with(|c| c.borrow_mut().insert(und.clone(), v));
+    }
+    let rv = RVOLS.with(|c| c.borrow().get(&und).copied());
     let pace = match req.get("bars").filter(|b| !jv::arr(Some(b)).is_empty()) {
         Some(b) => pace_of(&und, b),
         None => PACES.with(|c| c.borrow().get(&und).and_then(|(_, v)| v.clone())),
@@ -1049,7 +1056,9 @@ pub fn chain(req: &Value) -> Value {
             .unwrap_or_default();
         json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "drift": drift.map(|d| d * rp::TRADING_DAYS), "moves": moves})
     });
-    json!({"est": est, "kf": saved(&now), "pace": pace})
+    // the drift (per year) and realized volatility at either Model: the chance of profit carries the drift, and the
+    // scanner's realized-volatility figures use the volatility
+    json!({"est": est, "kf": saved(&now), "pace": pace, "drift": drift.map(|d| d * rp::TRADING_DAYS), "rv": rv})
 }
 
 #[cfg(test)]

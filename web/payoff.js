@@ -6,20 +6,31 @@
 globalThis.aaPayoff = (() => {
   // the bands of a cloud: a bell curve's standard deviations, outermost first (CLOUD_Z in engine/src/report/mod.rs)
   const Z = [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25];
-  function erf(x) {      // Abramowitz-Stegun 7.1.26, |error| < 1.5e-7
+  // Prices come from the engine's one pricing core (engine/src/pricing.rs) through globalThis.aaPricing, which the web
+  // app sets once the engine is loaded (strategies.js), so every chart values options with the engine's own math and
+  // rate. A report opened on its own has no engine: it falls back to the same formula here (at the report's rate).
+  const P = () => globalThis.aaPricing;
+  function erf(x) {      // Abramowitz-Stegun 7.1.26, |error| < 1.5e-7 (the fallback only)
     const s = Math.sign(x); x = Math.abs(x);
     const t = 1 / (1 + 0.3275911 * x);
     return s * (1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x));
   }
-  const N = (x) => 0.5 * (1 + erf(x / Math.SQRT2));
+  const N = (x) => (P() ? P().ncdf(x) : 0.5 * (1 + erf(x / Math.SQRT2)));
   function bs(S, K, T, iv, call, r = 0) {
+    if (P()) return P().bs(S, K, T, iv, call ? 'C' : 'P');
     if (T <= 0 || iv <= 0) return call ? Math.max(S - K, 0) : Math.max(K - S, 0);
     const v = iv * Math.sqrt(T), d1 = (Math.log(S / K) + (r + 0.5 * iv * iv) * T) / v, d2 = d1 - v, df = Math.exp(-r * T);
     return call ? S * N(d1) - K * df * N(d2) : K * df * N(-d2) - S * N(-d1);
   }
+  // vega (per 1.00 of volatility)
+  function vega(S, K, T, iv, call, r = 0) {
+    if (P()) return P().vega(S, K, T, iv);
+    const h = 1e-3;
+    return (bs(S, K, T, iv + h, call, r) - bs(S, K, T, Math.max(iv - h, 1e-4), call, r)) / (iv + h - Math.max(iv - h, 1e-4));
+  }
   // P&L of a leg set `m` ({legs: [strike, is_call (1/0), signed quantity x100, years to expiration, iv, iv's standard
   // error], shares, cost}) at the underlying's price S, `dt` years from now, its volatility shifted by `shift`
-  // (0.1 = +10%), at interest rate r
+  // (0.1 = +10%); at the engine's rate, or r without the engine
   function pnl(m, S, shift = 0, dt = 0, r = 0) {
     let y = -m.cost + m.shares * S;
     for (const [K, c, q, T, iv] of m.legs) y += q * bs(S, K, Math.max(T - dt, 0), Math.max(iv * (1 + shift), 1e-3), c === 1, r);
@@ -33,9 +44,8 @@ globalThis.aaPayoff = (() => {
     const byT = new Map();
     for (const [K, c, q, T, iv, sd] of m.legs) {
       if (!(sd > 0)) continue;
-      const t = Math.max(T - dt, 0), s = Math.max(iv * (1 + shift), 1e-3), h = 1e-3;
-      const vega = (bs(S, K, t, s + h, c === 1, r) - bs(S, K, t, Math.max(s - h, 1e-4), c === 1, r)) / (s + h - Math.max(s - h, 1e-4));
-      byT.set(T, (byT.get(T) || 0) + q * vega * sd);
+      const t = Math.max(T - dt, 0), s = Math.max(iv * (1 + shift), 1e-3);
+      byT.set(T, (byT.get(T) || 0) + q * vega(S, K, t, s, c === 1, r) * sd);
     }
     let v2 = 0;
     for (const b of byT.values()) v2 += b * b;
@@ -82,9 +92,8 @@ globalThis.aaPayoff = (() => {
   // where it most likely is; behind the curves, in the legend once (syncShade shows and hides the rest with it). Its
   // ±2σ range shows on hover, from an unseen trace across it.
   function xcloud(qs, spot, col, group, name, ys, center, mc) {
-    const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
     const shapes = Z.map((z, i) => {
-      const lo = moveAt(qs, spot, phi(-z)), hi = moveAt(qs, spot, phi(z));
+      const lo = moveAt(qs, spot, N(-z)), hi = moveAt(qs, spot, N(z));
       return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
         showlegend: i === 0, legendgroup: group, name };
     });
@@ -268,5 +277,5 @@ globalThis.aaPayoff = (() => {
     });
     if (tips.length) plotly.restyle(el, { visible: vis }, tips);
   }
-  return { Z, bs, pnl, band, moveAt, thin, colors, rgba, cloud, figure, syncShade };
+  return { Z, bs, N, pnl, band, moveAt, thin, colors, rgba, cloud, figure, syncShade };
 })();

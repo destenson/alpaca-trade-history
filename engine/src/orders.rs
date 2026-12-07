@@ -9,9 +9,9 @@ use crate::interpret::{evaluate as eval_group, grid, name_group, Greeks, Unit, S
 use crate::jv;
 use crate::ledger::{classify, Combo, Ledger};
 use crate::occ::{parse_occ, underlying_of};
-use crate::optmath::{bs_price, payoff_curves, LegIn};
+use crate::optmath::{payoff_curves, LegIn};
 use crate::reprice::{self as rp, LegModel, Market};
-use crate::util::{self, erf, linspace, round_dp, Ts};
+use crate::util::{self, linspace, round_dp, Ts};
 
 use crate::analysis::OpenPos;
 
@@ -269,49 +269,55 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
 // --------------------------------------------------------------------------------- evaluation
 /// How many of the stock's fat-tailed moves the chance of profit counts over (at Model: Kalman filter).
 pub const POP_DRAWS: usize = 4000;
-/// The chance of profit at ``expiry``: lognormal at ``iv``, no drift; or with ``pace`` (Model: Kalman filter), the
-/// share of the stock's fat-tailed moves to then (``kalman::Pace::moves``) that end in profit.
-fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, drift: Option<f64>) -> Option<f64> {
-    pop_at(legs, spot, today, expiry, iv, pace, drift, 1.0)
+/// The chance of profit at ``expiry`` from ``now``: under the distribution the expiration's volatility smile ``sm``
+/// prices in (``pricing::smile_cdf``), or with ``pace`` (Model: Kalman filter), the share of the stock's fat-tailed
+/// moves to then (``kalman::Pace::moves``) that end in profit. Either way centered where the stock's ``drift`` (the
+/// velocity of its daily 72-day moving average, per trading day) takes it.
+fn pop(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, drift: Option<f64>) -> Option<f64> {
+    pop_at(legs, spot, now, expiry, sm, pace, drift, 1.0)
 }
 
-/// ``pop`` with the volatility (the lognormal's, or the fat-tailed moves') scaled by ``k``. ``drift``: at Model:
-/// Kalman filter, the stock's drift (``Underlying::drift``, per trading day), which moves where it finishes.
+/// ``pop`` with the volatility (the smile's, or the fat-tailed moves') scaled by ``k``.
 #[allow(clippy::too_many_arguments)]
-fn pop_at(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, drift: Option<f64>, k: f64) -> Option<f64> {
+fn pop_at(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, drift: Option<f64>, k: f64) -> Option<f64> {
     let expiry = expiry?;
     if spot == 0.0 {
         return None;
     }
-    let days = crate::fillodds::sessions_until(&crate::util::from_ny(today, 12, 0, 0), expiry).saturating_sub(1) as f64 + 0.5;
+    let t = crate::pricing::years(now, expiry);
+    let days = t * rp::TRADING_DAYS;
     let mu = drift.unwrap_or(0.0) * days;
     if let Some(p) = pace {
         let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * (k * m + mu).exp()).collect();
-        let y = payoff_curves(legs, spot, today, 0.0, 0.0, &xs).expiry;
+        let y = payoff_curves(legs, spot, now, 0.0, 0.0, &xs).expiry;
         return Some(y.iter().filter(|v| **v > 0.0).count() as f64 / xs.len() as f64);
     }
-    let iv = iv.filter(|v| *v != 0.0 && !v.is_nan())? * k;
-    let t = ((expiry - today).num_days().max(0)) as f64 / 365.0 + 0.5 / 365.0;
-    let s = iv * t.sqrt();
-    let xs: Vec<f64> = linspace(-6.0 * s, 6.0 * s, 2401).iter().map(|z| spot * z.exp()).collect();
-    let y = payoff_curves(legs, spot, today, 0.0, 0.0, &xs).expiry;
-    let cdf: Vec<f64> = xs.iter().map(|x| ((x / spot).ln() - mu + 0.5 * s * s) / s).map(|z| 0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))).collect();
+    let sm: Vec<(f64, f64)> = sm.iter().filter(|p| p.1 > 0.0 && p.1.is_finite()).map(|&(x, v)| (x, v * k)).collect();
+    let atm = crate::pricing::vol_at(&sm, spot)?;
+    let s = atm * t.sqrt();
+    let xs: Vec<f64> = linspace(-6.0 * s, 6.0 * s, 2401).iter().map(|z| spot * (z + mu).exp()).collect();
+    let y = payoff_curves(legs, spot, now, 0.0, 0.0, &xs).expiry;
+    // kept in order, so no stretch counts below zero where the smile's slope bends the distribution
+    let mut cdf: Vec<f64> = xs.iter().map(|x| crate::pricing::smile_cdf(&sm, spot, t, *x, mu)).collect();
+    for i in 1..cdf.len() {
+        cdf[i] = cdf[i].max(cdf[i - 1]);
+    }
     let mut p = 0.0;
     for i in 0..xs.len() - 1 {
         if (y[i] + y[i + 1]) / 2.0 > 0.0 {
             p += cdf[i + 1] - cdf[i];
         }
     }
-    Some(p)
+    Some(p.clamp(0.0, 1.0))
 }
 
 /// ``pop``'s uncertainty at Model: Kalman filter (a standard deviation): half the change in it when the volatility
 /// is one standard error (``rel``, relative) higher and lower, together with the sampling error of the moves.
 #[allow(clippy::too_many_arguments)]
-fn pop_sd(p: f64, legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>, drift: Option<f64>, rel: f64) -> Option<f64> {
+fn pop_sd(p: f64, legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, drift: Option<f64>, rel: f64) -> Option<f64> {
     let rel = rel.clamp(0.0, 0.9);
-    let hi = pop_at(legs, spot, today, expiry, iv, pace, drift, 1.0 + rel)?;
-    let lo = pop_at(legs, spot, today, expiry, iv, pace, drift, 1.0 - rel)?;
+    let hi = pop_at(legs, spot, now, expiry, sm, pace, drift, 1.0 + rel)?;
+    let lo = pop_at(legs, spot, now, expiry, sm, pace, drift, 1.0 - rel)?;
     let draws = if pace.is_some() { p * (1.0 - p) / POP_DRAWS as f64 } else { 0.0 };
     Some(((hi - lo) / 2.0).hypot(draws.sqrt()))
 }
@@ -421,7 +427,7 @@ pub fn curve_open(units: &[&Unit], models: &HashMap<String, LegModel>, xs: &[f64
                     y += u.qty * x;
                 } else {
                     let m = &models[&u.symbol];
-                    y += 100.0 * u.qty * bs_price(x, m.strike, m.t, (m.iv * (1.0 + iv_shift)).max(1e-3), m.right, rp::R);
+                    y += 100.0 * u.qty * rp::bs(x, m.strike, m.t, (m.iv * (1.0 + iv_shift)).max(1e-3), m.right);
                 }
             }
             round_dp(y, 2)
@@ -453,9 +459,10 @@ pub fn evaluate(
     open_positions: &[OpenPos],
     snapshots: &Value,
     spot_of: &dyn Fn(&str) -> Option<f64>,
-    today: NaiveDate,
+    now: &Ts,
     market: Option<&Market>,
 ) {
+    let today = util::ny_date(now);
     let und_ivs = rp::underlying_ivs(snapshots);
     for po in orders.iter_mut() {
         let units_n = po.units;
@@ -534,7 +541,7 @@ pub fn evaluate(
         let pos = position_units(open_positions, &po.underlying, snapshots, today, market);
         let allu: Vec<&Unit> = units.iter().chain(pos.iter()).collect();
         let (xs, risk_xs) = grid(&allu, spot);
-        let g = eval_group(&ur, &po.strategy, spot, today, &xs, &risk_xs);
+        let g = eval_group(&ur, &po.strategy, spot, now, &xs, &risk_xs);
         po.max_gain = g.max_gain;
         po.max_loss = g.max_loss;
         po.breakevens = g.breakevens.clone();
@@ -566,9 +573,26 @@ pub fn evaluate(
             }
         }
         let iv = if ivs.is_empty() { mu.and_then(|u| u.realized_vol) } else { Some(util::mean(&ivs)) };
+        // the expiration's volatility smile: from every strike's last trade in the latest session (``Market::trade_smile``)
+        // when at least 3 strikes traded, else from the IVs of the contracts held or ordered there (as the Pricing setting
+        // says); with none, flat at the legs' average IV (or the underlying's, or its realized volatility)
+        let traded = market.zip(po.expiry).and_then(|(m, e)| m.trade_smile.get(&(po.underlying.clone(), e))).filter(|v| v.len() >= 3).cloned();
+        let sm = if let Some(v) = traded { v } else {
+            let mut by: std::collections::BTreeMap<i64, (f64, Option<f64>, Option<f64>)> = std::collections::BTreeMap::new();
+            if let (Some(o), Some(e)) = (jv::obj(Some(snapshots)), po.expiry) {
+                for k in o.keys() {
+                    let Some(c) = parse_occ(k).filter(|c| c.underlying == po.underlying && c.expiry == e) else { continue };
+                    let Some(v) = piv(k) else { continue };
+                    let x = by.entry((c.strike * 1000.0).round() as i64).or_insert((c.strike, None, None));
+                    if c.is_call() { x.1 = Some(v) } else { x.2 = Some(v) }
+                }
+            }
+            let sm = crate::pricing::smile(&by.into_values().collect::<Vec<_>>(), spot);
+            if sm.is_empty() { iv.filter(|v| *v > 0.0).map(|v| vec![(spot, v)]).unwrap_or_default() } else { sm }
+        };
         let pace = market.filter(|m| m.kalman).and(mu).and_then(|u| u.pace.clone());
-        let drift = market.filter(|m| m.kalman).and(mu).and_then(|u| u.drift);
-        po.pop = pop(&legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref(), drift);
+        let drift = mu.and_then(|u| u.drift);
+        po.pop = pop(&legs_in(&ur), spot, now, po.expiry, &sm, pace.as_deref(), drift);
         // at Model: Kalman filter, how uncertain it is: from the stock's filtered pace's error, or (without its bars)
         // the legs' filtered volatilities' errors
         if let (Some(p), Some(m)) = (po.pop, market.filter(|m| m.kalman)) {
@@ -577,7 +601,7 @@ pub fn evaluate(
                 (!r.is_empty()).then(|| util::mean(&r))
             };
             if let Some(rel) = pace.as_ref().map(|p| p.rel).or_else(leg_rel) {
-                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref(), drift, rel);
+                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, now, po.expiry, &sm, pace.as_deref(), drift, rel);
             }
         }
         let mut curves = OrderCurves { x: g.curve_x.clone(), expiry: g.curve_expiry.clone(), today: g.curve_today.clone(), ..Default::default() };
@@ -598,8 +622,8 @@ pub fn evaluate(
         }
         if !pos.is_empty() {
             let pr: Vec<&Unit> = pos.iter().collect();
-            let cur = eval_group(&pr, "Position", spot, today, &xs, &risk_xs);
-            let mut comb = eval_group(&allu, "Position + order", spot, today, &xs, &risk_xs);
+            let cur = eval_group(&pr, "Position", spot, now, &xs, &risk_xs);
+            let mut comb = eval_group(&allu, "Position + order", spot, now, &xs, &risk_xs);
             if po.model.is_some() {
                 comb.curve_today = curve_open(&allu, &models, &g.curve_x, 0.0);
             }
@@ -635,7 +659,8 @@ pub struct Combined {
 }
 
 /// Every order on one underlying filling together (plus the current position).
-pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: &Value, today: NaiveDate, market: Option<&Market>) -> Option<Combined> {
+pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: &Value, now: &Ts, market: Option<&Market>) -> Option<Combined> {
+    let today = util::ny_date(now);
     let os: Vec<&&PendingOrder> = orders.iter().filter(|o| o.is_option && o.net.is_some() && o.spot.map(|s| s != 0.0).unwrap_or(false)).collect();
     if os.len() < 2 {
         return None;
@@ -646,7 +671,7 @@ pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: 
     let ur: Vec<&Unit> = units.iter().collect();
     let allu: Vec<&Unit> = units.iter().chain(pos.iter()).collect();
     let (xs, risk_xs) = grid(&allu, spot);
-    let g = eval_group(&ur, "All orders", spot, today, &xs, &risk_xs);
+    let g = eval_group(&ur, "All orders", spot, now, &xs, &risk_xs);
     let mut d = Combined {
         curves: OrderCurves { x: g.curve_x.clone(), expiry: g.curve_expiry.clone(), today: g.curve_today.clone(), ..Default::default() },
         max_gain: g.max_gain,
@@ -686,8 +711,8 @@ pub fn combine(orders: &[&PendingOrder], open_positions: &[OpenPos], snapshots: 
     }
     if !pos.is_empty() {
         let pr: Vec<&Unit> = pos.iter().collect();
-        let cur = eval_group(&pr, "Position", spot, today, &xs, &risk_xs);
-        let mut comb = eval_group(&allu, "Position + orders", spot, today, &xs, &risk_xs);
+        let cur = eval_group(&pr, "Position", spot, now, &xs, &risk_xs);
+        let mut comb = eval_group(&allu, "Position + orders", spot, now, &xs, &risk_xs);
         if !models.is_empty() {
             comb.curve_today = curve_open(&allu, &models, &g.curve_x, 0.0);
         }

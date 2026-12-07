@@ -191,7 +191,7 @@ fn trivial(name: &str) -> bool {
     ["Long calls (", "Long puts (", "Short calls (", "Short puts ("].iter().any(|p| name.starts_with(p))
 }
 
-pub fn evaluate(units: &[&Unit], strategy: &str, spot: f64, today: NaiveDate, xs: &[f64], risk_xs: &[f64]) -> Group {
+pub fn evaluate(units: &[&Unit], strategy: &str, spot: f64, now: &crate::util::Ts, xs: &[f64], risk_xs: &[f64]) -> Group {
     let legs: Vec<LegIn> = units
         .iter()
         .filter(|u| u.symbol != STOCK)
@@ -199,8 +199,8 @@ pub fn evaluate(units: &[&Unit], strategy: &str, spot: f64, today: NaiveDate, xs
         .collect();
     let shares: f64 = units.iter().filter(|u| u.symbol == STOCK).map(|u| u.qty).sum();
     let share_cost: f64 = units.iter().filter(|u| u.symbol == STOCK).map(|u| u.cost).sum();
-    let shown = payoff_curves(&legs, spot, today, shares, share_cost, xs);
-    let risk = payoff_curves(&legs, spot, today, shares, share_cost, risk_xs);
+    let shown = payoff_curves(&legs, spot, now, shares, share_cost, xs);
+    let risk = payoff_curves(&legs, spot, now, shares, share_cost, risk_xs);
     // exact, from the strikes (see optmath::exact_expiry)
     let (max_gain, max_loss) = (risk.max_profit, risk.max_loss);
     let mut greeks = Greeks::default();
@@ -269,10 +269,10 @@ fn key(units: &[&Unit]) -> Key {
     v
 }
 
-pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Vec<String>]>) -> (Vec<Reading>, Whole) {
+pub fn readings(units: &[Unit], spot: f64, now: &crate::util::Ts, opened: Option<&[Vec<String>]>) -> (Vec<Reading>, Whole) {
     let all: Vec<&Unit> = units.iter().collect();
     let (xs, risk_xs) = grid(&all, spot);
-    let whole = evaluate(&all, "Whole position", spot, today, &xs, &risk_xs);
+    let whole = evaluate(&all, "Whole position", spot, now, &xs, &risk_xs);
     let mut seen: HashSet<Vec<Key>> = HashSet::new();
     let mut out: Vec<(Vec<Key>, Vec<Vec<&Unit>>, Vec<String>, Vec<Vec<usize>>)> = Vec::new();
     for part in set_partitions(units.len(), 0) {
@@ -334,7 +334,7 @@ pub fn readings(units: &[Unit], spot: f64, today: NaiveDate, opened: Option<&[Ve
                 .zip(&names)
                 .zip(&part)
                 .map(|((g, n), ix)| {
-                    memo.entry(ix.clone()).or_insert_with(|| evaluate(g, n, spot, today, &xs, &risk_xs)).clone()
+                    memo.entry(ix.clone()).or_insert_with(|| evaluate(g, n, spot, now, &xs, &risk_xs)).clone()
                 })
                 .collect();
             crate::util::sort_by(&mut gs, |a, b| {

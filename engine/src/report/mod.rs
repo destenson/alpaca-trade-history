@@ -648,7 +648,7 @@ pub fn day_range(a: &Analysis, und: &str) -> Value {
 /// market is closed), at the next open, from its moves over the first half hour of a session, which carries the gap
 /// since the last close in its filter (see ``kalman::half_hours``). Both centered where the stock's drift takes it
 /// (``Underlying::drift``), as quantiles of its log move from the current price.
-pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, today: NaiveDate, next_open: bool) -> Value {
+pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, next_open: bool) -> Value {
     let Some(u) = market.underlyings.get(und).filter(|_| market.kalman) else { return json!([]) };
     let Some(p) = u.pace.clone() else { return json!([]) };
     let drift = u.drift.unwrap_or(0.0);
@@ -658,7 +658,7 @@ pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, today: 
     };
     let mut out = vec![];
     if let Some(e) = exp {
-        let days = crate::fillodds::sessions_until(&util::from_ny(today, 12, 0, 0), e).saturating_sub(1) as f64 + 0.5;
+        let days = crate::pricing::years(&market.asof, e) * crate::pricing::TRADING_DAYS;
         out.push(json!({"qs": qs(days, 1), "when": "exp"}));
     }
     if next_open {
@@ -985,16 +985,16 @@ impl<'a> Report<'a> {
             let bars = lt.get("bars").unwrap_or(&serde_json::Value::Null);
             let trades = serde_json::Value::Object(trades);
             m.trade_iv = rp::trade_ivs(&m, bars, &trades, &want);
+            m.trade_smile = rp::trade_smiles(&m, bars, &trades);
             m.kf = crate::kalman::run(&m, &a.bundle.option_snapshots, bars, &trades, &want, &self.now);
             m.kf_quote = crate::kalman::quoting(&want);
             m.kalman = self.kalman;
             for u in m.underlyings.values_mut() {
                 u.pace = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::pace_of(&u.symbol, b));
                 u.kf_vol = u.pace.as_ref().map(|p| (p.vol, p.rel));
-                if self.kalman {
-                    let daily = a.bundle.bars.get(&u.symbol).filter(|b| b.as_array().map(|x| x.len()).unwrap_or(0) > crate::kalman::MA_DAYS).or_else(|| a.bundle.trend_bars.get(&u.symbol));
-                    u.drift = daily.and_then(crate::kalman::ma_drift);
-                }
+                // its drift (the 72-day moving average's trend), which the chance of profit carries at either Model
+                let daily = a.bundle.bars.get(&u.symbol).filter(|b| b.as_array().map(|x| x.len()).unwrap_or(0) > crate::kalman::MA_DAYS).or_else(|| a.bundle.trend_bars.get(&u.symbol));
+                u.drift = daily.and_then(crate::kalman::ma_drift);
                 if self.kalman {
                     u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);
                 }

@@ -44,27 +44,7 @@ pub struct FillSd {
     pub p_fill: f64,
 }
 
-fn ncdf(x: f64) -> f64 {
-    let z = x.abs() / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.3275911 * z);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-z * z).exp();
-    0.5 * (1.0 + x.signum() * y * if x == 0.0 { 0.0 } else { 1.0 })
-}
-
-fn bs(s: f64, k: f64, t: f64, iv: f64, right: char) -> f64 {
-    if t <= 0.0 {
-        return if right == 'C' { (s - k).max(0.0) } else { (k - s).max(0.0) };
-    }
-    let v = iv * t.sqrt();
-    let d1 = ((s / k).ln() + (rp::R + 0.5 * iv * iv) * t) / v;
-    let d2 = d1 - v;
-    let df = (-rp::R * t).exp();
-    if right == 'C' {
-        s * ncdf(d1) - k * df * ncdf(d2)
-    } else {
-        k * df * ncdf(-d2) - s * ncdf(-d1)
-    }
-}
+use crate::pricing::bs;
 
 pub fn sessions_until(start: &util::Ts, end_day: NaiveDate) -> usize {
     let mut d = ny_date(start);
@@ -137,7 +117,7 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
         let mut wv = 0.0;
         for (l, m) in legs.iter().zip(&models) {
             let (h, w) = *market.kf_quote.get(&l.symbol)?;
-            let vega = (bs(s0, m.1, m.2, m.4 + 1e-3, m.3) - bs(s0, m.1, m.2, (m.4 - 1e-3).max(1e-4), m.3)) / (m.4 + 1e-3 - (m.4 - 1e-3).max(1e-4));
+            let vega = crate::pricing::vega(s0, m.1, m.2, m.4);
             hs += l.ratio.abs() * h;
             wv += (l.ratio * vega * w).powi(2);
         }

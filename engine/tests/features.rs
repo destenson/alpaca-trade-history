@@ -57,7 +57,7 @@ fn snap(bp: f64, ap: f64, iv: f64) -> Value {
 fn evaluate(raw: Vec<Value>, snaps: Value, spot: f64) -> Vec<O::PendingOrder> {
     let a = analyze(&json!({"activities": [{"activity_type": "CSD", "date": "2026-01-05", "net_amount": "1000"}]}), &["SPY"]);
     let mut os = O::parse_orders(&raw);
-    O::evaluate(&mut os, &a.ledger, &a.open_positions, &snaps, &|_| Some(spot), date_ymd(2026, 11, 22), None);
+    O::evaluate(&mut os, &a.ledger, &a.open_positions, &snaps, &|_| Some(spot), &alpaca_engine::util::from_ny(date_ymd(2026, 11, 22), 12, 0, 0), None);
     os
 }
 
@@ -330,7 +330,7 @@ fn zs_order(b: &Value) -> (O::PendingOrder, rp::Market) {
     let qt = rp::quote_times(&b["option_snapshots"]);
     let m = rp::market_state(Some(&b["clock"]), Some(&b["stock_snapshots"]), &["ZS".to_string()], &qt, &HashMap::new(), &now());
     let mut os = O::parse_orders(b["orders"].as_array().unwrap());
-    O::evaluate(&mut os, &a.ledger, &a.open_positions, &b["option_snapshots"], &|_| None, date_ymd(2026, 11, 22), Some(&m));
+    O::evaluate(&mut os, &a.ledger, &a.open_positions, &b["option_snapshots"], &|_| None, &alpaca_engine::util::from_ny(date_ymd(2026, 11, 22), 12, 0, 0), Some(&m));
     (os.remove(0), m)
 }
 
@@ -486,7 +486,7 @@ fn six_leg() -> (Vec<alpaca_engine::interpret::Reading>, alpaca_engine::interpre
         vec!["X261123C00130000".to_string(), "X261123C00131000".to_string()],
         ["X261125C00136000", "X261125C00137000", "X261125P00134000", "X261125P00136000"].iter().map(|s| s.to_string()).collect(),
     ];
-    readings(&units, 128.0, date_ymd(2026, 11, 20), Some(&opened))
+    readings(&units, 128.0, &alpaca_engine::util::from_ny(date_ymd(2026, 11, 20), 12, 0, 0), Some(&opened))
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn stock_lots_pair_with_options() {
     let rows = [OptRow { symbol: "X261218C00055000".into(), qty: -2.0, cost_basis: -300.0, market_value: -250.0 }];
     let (units, odd, split) = build_units(&rows, 250.0, 12500.0, 12000.0, &json!({}), None);
     assert!(split && units.iter().filter(|u| u.symbol == STOCK).count() == 2 && odd.unwrap().qty == 50.0);
-    let (rs, whole) = readings(&units, 50.0, date_ymd(2026, 11, 20), None);
+    let (rs, whole) = readings(&units, 50.0, &alpaca_engine::util::from_ny(date_ymd(2026, 11, 20), 12, 0, 0), None);
     assert!(rs.iter().any(|r| r.label() == "Covered call + Covered call"));
     for r in &rs {
         let sh: f64 = r.groups.iter().flat_map(|g| &g.units).filter(|u| u.symbol == STOCK).map(|u| u.qty).sum();
