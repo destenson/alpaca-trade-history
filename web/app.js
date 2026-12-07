@@ -1137,6 +1137,13 @@ window.addEventListener('focus', () => {
   checkForUpdate().then((upd) => { if (!upd) autoRefresh(); });
 });
 let refreshing = false;
+// The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh
+// (the Refresh button or an automatic one) or a live update is downloading.
+const spinL = document.createElement('span');
+spinL.className = 'spin';
+spinL.setAttribute('aria-hidden', 'true');
+spinL.title = 'Updating';
+const spin = () => spinL.classList.toggle('on', refreshing || liveBusy || $('refresh').disabled);   // disabled: a refresh is starting
 
 // Keep the report current without a manual Refresh: on coming back to the page, re-check orders, positions and quotes (at most every 30 s, every 10 minutes while the market is closed) and redraw only if something changed. Switching report tabs reuses what's already loaded.
 // Skipped while the order popup is open or the re-pricing inputs hold edits (a redraw would drop them).
@@ -1209,6 +1216,7 @@ async function liveTick() {
   if (marketClosed() && Date.now() - Math.max(lastLiveAt, lastAutoAt) < CLOSED_EVERY) return;
   lastLiveAt = Date.now();
   liveBusy = true;
+  spin();
   const sink = stepSink;
   stepSink = () => {};
   try {
@@ -1232,6 +1240,7 @@ async function liveTick() {
   } finally {
     stepSink = sink;
     liveBusy = false;
+    spin();
   }
 }
 setInterval(liveTick, 5000);
@@ -1337,7 +1346,8 @@ async function refresh(force = false, auto = false) {
   const btn = $('refresh');
   btn.disabled = true;                  // immediate feedback, also while checking for a new version
   btn.textContent = 'Refreshing…';
-  if (await checkForUpdate()) { btn.disabled = false; btn.textContent = 'Refresh'; return; }   // the new version re-runs the report itself
+  spin();
+  if (await checkForUpdate()) { btn.disabled = false; btn.textContent = 'Refresh'; spin(); return; }   // the new version re-runs the report itself
   refreshing = true;
   $('refreshStatus').classList.remove('err');
   stepSink = (t) => { $('refreshStatus').textContent = '· ' + t; };
@@ -1355,6 +1365,7 @@ async function refresh(force = false, auto = false) {
     refreshing = false;
     btn.disabled = false;
     btn.textContent = 'Refresh';
+    spin();
   }
 }
 
@@ -1544,7 +1555,7 @@ async function render(html) {
   if (styleEl('report-css').textContent !== css) styleEl('report-css').textContent = css;
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
-  if (currentView === 'full') box.querySelector('nav #theme')?.before(pricingL, modelL);   // the header's Pricing and Model (app only)
+  box.querySelector('nav #theme')?.before(spinL, ...(currentView === 'full' ? [pricingL, modelL] : []));   // the spinner, then the header's Pricing and Model (app only)
   if (currentView === 'full') strategies.mount(box);   // the strategy explorer tab (app only, uses the account)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;
