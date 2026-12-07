@@ -81,18 +81,18 @@ globalThis.aaPayoff = (() => {
   // a bell curve has at 2, 1.75, … 0.25 standard deviations, each faint like the cloud's, so the shading is densest
   // where it most likely is; behind the curves, in the legend once (syncShade shows and hides the rest with it). Its
   // ±2σ range shows on hover, from an unseen trace across it.
-  function xcloud(qs, spot, col, group, name, ys, center) {
+  function xcloud(qs, spot, col, group, name, ys, center, mc) {
     const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
     const shapes = Z.map((z, i) => {
       const lo = moveAt(qs, spot, phi(-z)), hi = moveAt(qs, spot, phi(z));
       return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
         showlegend: i === 0, legendgroup: group, name };
     });
-    // its center (the median), a labelled dashed line like the current price's (at expiration only: at the next
-    // open it sits about at the current price)
+    // its center (the median), a labelled dashed line like the current price's, in `mc` (a color that stands out
+    // on the shading; at expiration only: at the next open it sits about at the current price)
     const mid = moveAt(qs, spot, 0.5);
     if (center) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: mid, x1: mid, y0: 0, y1: 1, editable: false, showlegend: false, legendgroup: group,
-      line: { color: col, width: 1, dash: 'dash' }, label: { text: `${name} ${usd(mid)}`, textangle: 0, textposition: 'start', xanchor: 'right', yanchor: 'bottom', font: { size: 11, color: col } } });
+      line: { color: mc, width: 1, dash: 'dash' }, label: { text: `${name} ${usd(mid)}`, textangle: 0, textposition: 'start', xanchor: 'right', yanchor: 'bottom', font: { size: 11, color: mc } } });
     const lo = shapes[0].x0, hi = shapes[0].x1, n = 40;
     const xs = Array.from({ length: n + 1 }, (_, i) => lo + (hi - lo) * i / n);
     const tip = { x: xs, y: xs.map(() => ys), mode: 'markers', marker: { opacity: 0, size: 1 }, showlegend: false, legendgroup: group, meta: group,
@@ -198,7 +198,7 @@ globalThis.aaPayoff = (() => {
     for (const x of spec.xc || []) {
       if (!(x.qs?.length > 1) || !(spec.spot > 0)) continue;
       const open = x.when === 'open';
-      const s = xcloud(x.qs, spec.spot, open ? c.accent : c.s3, open ? 'xcloud-open' : 'xcloud', open ? 'Spot (at next open)' : 'Spot (at exp)', 0, !open);
+      const s = xcloud(x.qs, spec.spot, open ? c.accent : c.s3, open ? 'xcloud-open' : 'xcloud', open ? 'Spot (at next open)' : 'Spot (at exp)', 0, !open, c.series[6] || c.ink);
       shapes.push(...s.shapes);
       data.push(s.tip);
     }
