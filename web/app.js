@@ -2,7 +2,7 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
-import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf } from './strategies.js';
+import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -306,58 +306,73 @@ class Alpaca {
     return merged;
   }
 
-  // Daily bars, split/dividend adjusted. Free plans can't query the last 15 min of SIP data, so end
-  // 16 minutes ago; if SIP is refused altogether, fall back to the free IEX feed.
-  // `adjustment` 'raw': the prices that actually traded (for valuing what was held on each day).
-  async dailyBars(symbols, startISO, adjustment = 'all') {
-    const out = {};
-    const end = iso(new Date(Date.now() - 16 * 60e3));
-    let feed;
-    const fetchChunk = async (chunk) => {
-      const params = { symbols: chunk.join(','), timeframe: '1Day', start: startISO, end, adjustment,
-        limit: 10000, feed };
-      for (;;) {
-        const r = await this.get(`${DATA}/v2/stocks/bars`, params);
-        for (const [sym, bars] of Object.entries(r.bars || {})) {
-          (out[sym] ||= []).push(...bars.map((b) => ({ t: b.t, c: b.c })));
+  // Every stock bar the app downloads comes through here, from the feed the header's Feed picks (feed.mode):
+  //  sip: the full market feed, up to 16 minutes ago (free plans can't query its last 15 minutes); IEX if it's refused
+  //  iex: the IEX exchange's own bars, live to now (a small share of the market's volume)
+  //  mix: the full feed up to 16 minutes ago, then IEX's bars from the full feed's last bar on, to now
+  // `timeframe`: Alpaca's (1Min, 5Min, 1Day, ...); `start` ISO; `adjustment` 'raw': the prices that actually traded.
+  // Returns {bars: {symbol: [raw bar]} in time order, end: the time (ms) the bars reach}. A chunk of 50 symbols that
+  // fails is retried a symbol at a time, skipping the ones that fail (one bad symbol fails the whole request).
+  async stockBars(symbols, timeframe, start, { adjustment, end: until } = {}) {
+    const now = Date.now(), sipEnd = Math.min(until ?? now, now - 16 * 60e3), mode = FEED.mode;
+    const pull = async (feedName, endMs, startOf = () => start, syms = symbols) => {
+      const out = {};
+      const chunk = async (list, st0) => {
+        const params = { symbols: list.join(','), timeframe, start: st0, end: iso(new Date(endMs)), adjustment, limit: 10000, feed: feedName };
+        for (;;) {
+          const r = await this.get(`${DATA}/v2/stocks/bars`, params);
+          for (const [sym, bars] of Object.entries(r?.bars || {})) (out[sym] ||= []).push(...bars);
+          if (!r?.next_page_token) break;
+          params.page_token = r.next_page_token;
         }
-        if (!r.next_page_token) break;
-        params.page_token = r.next_page_token;
+      };
+      for (let i = 0; i < syms.length; i += 50) {
+        const list = syms.slice(i, i + 50);
+        const st0 = list.map(startOf).sort()[0];
+        try { await chunk(list, st0); }
+        catch (e) {
+          if (e.status === 403 && !feedName) throw e;
+          for (const s of list) { try { await chunk([s], startOf(s)); } catch (_) { /* unknown or delisted */ } }
+        }
       }
+      return out;
     };
-    for (let i = 0; i < symbols.length; i += 50) {
-      const chunk = symbols.slice(i, i + 50);
-      try {
-        await fetchChunk(chunk);
-      } catch (e) {
-        if (e.status === 403 && !feed) { feed = 'iex'; i -= 50; note('(using IEX feed)'); continue; }
-        // One bad symbol fails the whole request: retry individually and skip the ones that fail.
-        for (const s of chunk) { try { await fetchChunk([s]); } catch (_) { /* unknown or delisted */ } }
-      }
+    if (mode === 'iex') return { bars: await pull('iex', until ?? now), end: until ?? now };
+    let bars, end = sipEnd;
+    try { bars = await pull(undefined, sipEnd); }
+    catch (e) {
+      if (e.status !== 403) throw e;
+      note('(using IEX feed)');
+      return { bars: await pull('iex', until ?? now), end: until ?? now };
     }
-    return out;
+    if (mode === 'mix' && (until ?? now) > sipEnd) {
+      // IEX from each symbol's last full-feed bar (its close is newer there), or from the start
+      const lastT = (s) => bars[s]?.length ? bars[s][bars[s].length - 1].t : start;
+      const tail = await pull('iex', until ?? now, lastT).catch(() => ({}));
+      for (const [s, list] of Object.entries(tail)) {
+        const from = bars[s]?.length ? Date.parse(bars[s][bars[s].length - 1].t) : -Infinity;
+        const more = list.filter((b) => Date.parse(b.t) >= from);
+        if (!more.length) continue;
+        bars[s] = [...(bars[s] || []).filter((b) => Date.parse(b.t) < Date.parse(more[0].t)), ...more];
+      }
+      end = until ?? now;
+    }
+    return { bars, end };
+  }
+
+  // Daily bars, split/dividend adjusted, as {t, c}. `adjustment` 'raw': the prices that actually traded (for valuing
+  // what was held on each day).
+  async dailyBars(symbols, startISO, adjustment = 'all') {
+    const { bars } = await this.stockBars(symbols, '1Day', startISO, { adjustment });
+    return Object.fromEntries(Object.entries(bars).map(([s, list]) => [s, list.map((b) => ({ t: b.t, c: b.c }))]));
   }
 
   // 5-minute closes over the last two weeks (regular and extended hours; the engine keeps the regular session)
   async intradayBars(symbols) {
-    const out = {};
-    const params = { symbols: symbols.join(','), timeframe: '5Min', start: iso(new Date(Date.now() - 14 * 864e5)),
-      end: iso(new Date(Date.now() - 16 * 60e3)), limit: 10000 };
-    for (const feed of [undefined, 'iex']) {
-      try {
-        const p = { ...params, feed };
-        for (;;) {
-          const r = await this.get(`${DATA}/v2/stocks/bars`, p);
-          for (const [sym, bars] of Object.entries(r.bars || {})) (out[sym] ||= []).push(...bars.map((b) => ({ t: b.t, c: b.c })));
-          if (!r.next_page_token) break;
-          p.page_token = r.next_page_token;
-        }
-        return out;
-      } catch (e) {
-        if (e.status !== 403 || feed) return out;
-      }
-    }
-    return out;
+    try {
+      const { bars } = await this.stockBars(symbols, '5Min', iso(new Date(Date.now() - 14 * 864e5)));
+      return Object.fromEntries(Object.entries(bars).map(([s, list]) => [s, list.map((b) => ({ t: b.t, c: b.c }))]));
+    } catch (_) { return {}; }
   }
 
   // Daily bars of option contracts (each day's closing trade; days without trades have no bar). Alpaca has
@@ -405,7 +420,8 @@ class Alpaca {
     for (let i = 0; i < symbols.length; i += 100) {
       const syms = symbols.slice(i, i + 100).join(',');
       let r;
-      try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: syms, feed }); }
+      // the header's Feed at IEX: IEX's snapshots; otherwise the full feed's, IEX's when it's refused
+      try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: syms, feed: feed || (FEED.mode === 'iex' ? 'iex' : undefined) }); }
       catch (e) {
         if (feed) continue;
         try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: syms, feed: 'iex' }); }
@@ -420,7 +436,7 @@ class Alpaca {
     const out = {};
     for (let i = 0; i < symbols.length; i += 100) {
       let r;
-      try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: symbols.slice(i, i + 100).join(',') }); }
+      try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: symbols.slice(i, i + 100).join(','), feed: FEED.mode === 'iex' ? 'iex' : undefined }); }
       catch (e) {
         try { r = await this.get(`${DATA}/v2/stocks/snapshots`, { symbols: symbols.slice(i, i + 100).join(','), feed: 'iex' }); }
         catch (_) { continue; }
@@ -617,20 +633,8 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
   if (needBars) {
     // after the first download, only the minutes since the last one (less the 16 minutes free plans can't see yet)
     const start = iso(new Date(same && barsAt ? barsAt - 20 * 6e4 : now - (open ? 1 : 6) * 864e5));
-    const pullBars = async (feed, end) => {
-      const out = {};
-      const params = { symbols: unds.join(','), timeframe: '1Min', start, end: iso(end), limit: 10000, feed };
-      for (let i = 0; i < 50; i++) {
-        const r = await api.get(`${DATA}/v2/stocks/bars`, params);
-        for (const [sym, rows] of Object.entries(r.bars || {})) (out[sym] ||= []).push(...rows);
-        if (!r.next_page_token) break;
-        params.page_token = r.next_page_token;
-      }
-      return out;
-    };
     let raw = {}, end = new Date(now - 16 * 6e4);
-    try { raw = await pullBars(undefined, end); }
-    catch (_) { end = new Date(); try { raw = await pullBars('iex', end); } catch (_) { raw = {}; } }
+    try { const r = await api.stockBars(unds, '1Min', start); raw = r.bars; end = new Date(r.end); } catch (_) { raw = {}; }
     const had = bars;
     bars = {};
     complete = !open;
@@ -1445,6 +1449,18 @@ modelSel.addEventListener('change', async (e) => {
     console.warn('Redraw for the new Model failed:', err);
   }
 });
+// The header's Feed (where every stock price and bar comes from, see Alpaca.stockBars): used from the next download
+// on; the explorer's moving average and bands again at once
+const feedL = $('feedTpl').content.firstElementChild.cloneNode(true);
+const feedSel = feedL.querySelector('select');
+feedSel.value = FEED.mode;
+feedSel.addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (!FEEDS.includes(v) || v === FEED.mode) return;
+  FEED.mode = v;
+  try { localStorage.setItem(FEED_KEY, v); } catch (_) { /* storage unavailable */ }
+  strategies.refed();
+});
 // charts the viewer switched to log scale (ids only), restored into every report
 const LOG_STORE = 'alpaca-analyzer.logcharts';
 function logCharts() {
@@ -1555,7 +1571,7 @@ async function render(html) {
   if (styleEl('report-css').textContent !== css) styleEl('report-css').textContent = css;
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
-  box.querySelector('nav #theme')?.before(spinL, ...(currentView === 'full' ? [pricingL, modelL] : []));   // the spinner, then the header's Pricing and Model (app only)
+  box.querySelector('nav #theme')?.before(spinL, ...(currentView === 'full' ? [pricingL, modelL, feedL] : []));   // the spinner, then the header's Pricing, Model and Feed (app only)
   if (currentView === 'full') strategies.mount(box);   // the strategy explorer tab (app only, uses the account)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;

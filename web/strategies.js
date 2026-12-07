@@ -155,26 +155,12 @@ const nyMin = (ms) => { const [h, m] = new Date(ms).toLocaleTimeString('en-GB', 
 const EXT_OPEN = 4 * 60, EXT_CLOSE = 20 * 60;
 const inExt = (ms) => { const m = nyMin(ms); return m >= EXT_OPEN && m < EXT_CLOSE; };
 /** Low and high of each New York day's extended-hours session (4:00-20:00) over the last week, per symbol,
- *  from 5-minute bars: {symbol: {day: [low, high]}}. Free plans can't query the latest 15 minutes of SIP
- *  data, so SIP ends 16 minutes ago; if SIP is refused, the IEX feed up to now. */
+ *  from 5-minute bars (from the header's Feed, see Alpaca.stockBars): {symbol: {day: [low, high]}}. */
 export async function sessionHiLo(api, data, symbols, since = null) {
   const out = {};
   if (!symbols.length) return out;
   const start = new Date(since ?? Date.now() - 7 * 864e5).toISOString();
-  const pull = async (feed, end) => {
-    const got = {};
-    const params = { symbols: symbols.join(','), timeframe: '5Min', start, end: end.toISOString(), limit: 10000, feed };
-    for (let i = 0; i < 50; i++) {
-      const r = await api.get(`${data}/v2/stocks/bars`, params);
-      for (const [sym, bars] of Object.entries(r?.bars || {})) (got[sym] ||= []).push(...bars);
-      if (!r?.next_page_token) break;
-      params.page_token = r.next_page_token;
-    }
-    return got;
-  };
-  let raw;
-  try { raw = await pull(undefined, new Date(Date.now() - 16 * 6e4)); }
-  catch (_) { raw = await pull('iex', new Date()).catch(() => ({})); }
+  const raw = (await api.stockBars(symbols, '5Min', start).catch(() => ({ bars: {} }))).bars;
   for (const [sym, bars] of Object.entries(raw)) {
     const days = {};
     for (const b of bars) {
@@ -209,37 +195,49 @@ export function dayRange(days, snap, now = Date.now()) {
   if (!use.length) return null;
   return [Math.min(...use.map((r) => r[0])), Math.max(...use.map((r) => r[1]))];
 }
-// ------------------------------------------------------------------ 72-day MA and Bollinger bands
-export const BB_DAYS = 72, BB_K = 2;
-/** The 72-day moving average and its Bollinger bands from daily closes (`bars`: [{t, c}], any order), completed
- *  sessions only (today's bar is left out until 4:00 PM New York), and where `price` (default: the last close)
- *  sits: {ma, sd, lo, hi, z (the price's distance from the MA in σ), width (the bands' width over the MA), pct
- *  (its rank among the last year's widths, 0-1, null with fewer than 20 to rank against), trend ('up', 'down' or
- *  null), strong, near ('ma', 'band' or null), wide, narrow, setup}. null with fewer than 72 closes.
- *  Strong trend: the MA moved at least 0.5σ over the last 20 sessions, and at least 16 of those 20 closes were on
- *  that side of their day's MA. Near: within 0.5σ of the MA, or of a band (inside or outside it). Wide / narrow: the
- *  top / bottom 20% of the year's widths. Setups, in this order: a strong trend near the MA ('trend', with it); a
- *  weak trend near a band with wide bands ('revert', back to the MA); narrow bands near a band ('bounce', off the
- *  band until it breaks out); each with its direction `dir` (1 bullish, -1 bearish). */
-export function bollinger(bars, price = null, now = Date.now()) {
-  const today = nyDay(now), done = nyMin(now) >= 960;
-  const c = [...new Map((bars || []).map((b) => [nyDay(Date.parse(b.t)), +b.c]).filter(([d, v]) => d && v > 0 && (d < today || (d === today && done)))).entries()]
-    .sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((x) => x[1]);
-  const n = c.length, N = BB_DAYS;
-  if (n < N) return null;
-  // mean and standard deviation of the N closes ending at (before) index `end`
+// ------------------------------------------------------------------ 72-bar MA and Bollinger bands
+export const BB_N = 72, BB_K = 2, BB_RANK = 250;
+/** The timeframes the MA and bands are worked out on: regular-hours bars only (the hour's bars from 9:30, built from
+ *  30-minute bars), `min` its length in minutes. */
+export const TIMEFRAMES = [
+  { id: 'day', label: 'Daily', min: 390 }, { id: '1h', label: '1h', min: 60, src: '30Min' }, { id: '15m', label: '15m', min: 15, src: '15Min' },
+  { id: '5m', label: '5m', min: 5, src: '5Min' }, { id: '1m', label: '1m', min: 1, src: '1Min' }];
+/** The timeframes turned on with the explorer's timeframe badges (their ids), saved as a comma-separated list. */
+export const TF_KEY = 'alpaca-analyzer.bbtfs';
+export const bbTfs = new Set((() => { try { const v = (localStorage.getItem(TF_KEY) ?? '15m').split(',').filter((x) => TIMEFRAMES.some((t) => t.id === x)); return v; } catch (_) { return ['15m']; } })());
+/** Where the intraday bars come from: the full market feed (SIP, 15 minutes late without a subscription) with IEX's
+ *  live bars for the last 15 minutes, the full feed alone, or IEX alone. */
+export const FEED_KEY = 'alpaca-analyzer.feed';
+export const FEEDS = ['mix', 'sip', 'iex'];
+export const feed = { mode: (() => { try { const v = localStorage.getItem(FEED_KEY); return FEEDS.includes(v) ? v : 'mix'; } catch (_) { return 'mix'; } })() };
+/** The 72-bar moving average and its Bollinger bands (2σ) from completed bars' closes `c` (oldest first), and where
+ *  `price` (default: the last close) sits: {ma, sd, lo, hi, price, z (its distance from the MA in σ), width (the bands'
+ *  width over the MA), pct (its rank among the last 250 bars' widths, 0-1; null with fewer than 20), trend ('up',
+ *  'down' or null), strong, near ('ma', 'band' or null), wide, narrow, and the change over the last bar: dMa (the MA's
+ *  slope, σ a bar), dz (the last close's move in σ against its MA), widening; then setup, dir (1 bullish, -1 bearish)
+ *  and state ('confirmed', 'forming' or 'rejected')}. null with fewer than 73 closes.
+ *  Strong trend: the MA moved at least 0.5σ over the last 20 bars, and at least 16 of those 20 closes were on that
+ *  side of their bar's MA. Near: within 0.5σ of the MA, or of a band (inside or outside it). Wide / narrow: the top /
+ *  bottom 20% of the widths. Setups, in this order: a strong trend near the MA ('trend', with it); a weak trend near a
+ *  band with wide bands ('revert', back to the MA); narrow bands near a band ('bounce', off the band until it breaks
+ *  out). A setup is rejected when the MA's slope points against the trade, confirmed when the last bar's close moved
+ *  the trade's way (and, bouncing off a band, the bands aren't widening as the price pushes out: a breakout), else forming. */
+export function bbCore(c, price = null) {
+  const n = c.length, N = BB_N;
+  if (n < N + 1) return null;
   const at = (end) => {
     let s = 0, ss = 0;
     for (let i = end - N; i < end; i++) { s += c[i]; ss += c[i] * c[i]; }
     const m = s / N;
     return { m, sd: Math.sqrt(Math.max(ss / N - m * m, 0)) };
   };
-  const { m: ma, sd } = at(n);
+  const { m: ma, sd } = at(n), prev = at(n - 1);
   const p = price > 0 ? price : c[n - 1];
-  const z = sd > 0 ? (p - ma) / sd : 0;
-  const width = 2 * BB_K * sd / ma;
+  const zOf = (x, a) => (a.sd > 0 ? (x - a.m) / a.sd : 0);
+  const z = zOf(p, { m: ma, sd });
+  const width = 2 * BB_K * sd / ma, wPrev = 2 * BB_K * prev.sd / prev.m;
   const past = [];
-  for (let end = Math.max(N, n - 252); end < n; end++) { const a = at(end); past.push(2 * BB_K * a.sd / a.m); }
+  for (let end = Math.max(N, n - BB_RANK); end < n; end++) { const a = at(end); past.push(2 * BB_K * a.sd / a.m); }
   const pct = past.length >= 20 ? past.filter((w) => w < width).length / past.length : null;
   let trend = null, strong = false;
   if (n >= N + 20) {
@@ -249,13 +247,46 @@ export function bollinger(bars, price = null, now = Date.now()) {
     for (let end = n - 19; end <= n; end++) { const m = at(end).m; if (trend === 'up' ? c[end - 1] > m : c[end - 1] < m) side++; }
     strong = trend !== null && Math.abs(move) >= 0.5 * sd && side >= 16;
   }
+  const dMa = sd > 0 ? (ma - prev.m) / sd : 0;
+  const dz = zOf(c[n - 1], { m: ma, sd }) - zOf(c[n - 2], prev);
+  const widening = width > wPrev;
   const near = Math.abs(z) <= 0.5 ? 'ma' : Math.abs(Math.abs(z) - BB_K) <= 0.5 ? 'band' : null;
   const wide = pct !== null && pct >= 0.8, narrow = pct !== null && pct <= 0.2;
   let setup = null, dir = 0;
   if (strong && near === 'ma') { setup = 'trend'; dir = trend === 'up' ? 1 : -1; }
   else if (!strong && near === 'band' && wide) { setup = 'revert'; dir = z > 0 ? -1 : 1; }
   else if (near === 'band' && narrow) { setup = 'bounce'; dir = z > 0 ? -1 : 1; }
-  return { ma, sd, lo: ma - BB_K * sd, hi: ma + BB_K * sd, price: p, z, width, pct, trend, strong, near, wide, narrow, setup, dir };
+  let state = null, breakout = false;
+  if (setup) {
+    breakout = setup === 'bounce' && widening && Math.sign(dz) === Math.sign(z);
+    state = Math.sign(dMa) === -dir ? 'rejected' : dz * dir > 0 && !breakout ? 'confirmed' : 'forming';
+  }
+  return { ma, sd, lo: ma - BB_K * sd, hi: ma + BB_K * sd, price: p, z, width, pct, trend, strong, near, wide, narrow, dMa, dz, widening, setup, dir, state, breakout };
+}
+/** bbCore on daily closes (`bars`: [{t, c}], any order), completed sessions only: today's bar is left out until
+ *  4:00 PM New York. */
+export function bollinger(bars, price = null, now = Date.now()) {
+  const today = nyDay(now), done = nyMin(now) >= 960;
+  const c = [...new Map((bars || []).map((b) => [nyDay(Date.parse(b.t)), +b.c]).filter(([d, v]) => d && v > 0 && (d < today || (d === today && done)))).entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((x) => x[1]);
+  return bbCore(c, price);
+}
+/** Intraday closes from raw bars ([{t, c}] of `src`'s length, any order) of the sessions `sess` ([{open, close}] in
+ *  ms): regular hours only, a bar counted when it's complete by `end` (ms); the hour's bars start at each session's
+ *  open, each the last close of its two 30-minute bars. Oldest first, [start, close]. */
+export function sessionBars(bars, tf, sess, end) {
+  const out = new Map();
+  for (const b of bars || []) {
+    const t = Date.parse(b.t), v = +b.c;
+    if (!Number.isFinite(t) || !(v > 0)) continue;
+    const s = sess.find((x) => t >= x.open && t < x.close);
+    if (!s) continue;
+    const start = s.open + Math.floor((t - s.open) / (tf.min * 6e4)) * tf.min * 6e4;
+    if (Math.min(start + tf.min * 6e4, s.close) > end) continue;
+    const o = out.get(start);
+    if (!o || t >= o[0]) out.set(start, [t, v]);
+  }
+  return [...out.entries()].sort((a, b) => a[0] - b[0]).map(([start, [, v]]) => [start, v]);
 }
 /** A setup's name, with its direction. */
 export function setupName(b) {
@@ -264,24 +295,42 @@ export function setupName(b) {
   if (b.setup === 'revert') return b.dir < 0 ? 'Back to the MA from the upper band' : 'Back to the MA from the lower band';
   return b.dir < 0 ? 'Bouncing off the upper band' : 'Bouncing off the lower band';
 }
+/** A setup's state in words: confirmed (the last bar moved the trade's way), forming, or rejected (the MA's slope
+ *  points against it); a possible breakout when the bands widen as the price pushes out. */
+export function setupState(b) {
+  if (!b?.setup) return '';
+  if (b.state === 'rejected') return 'rejected: the MA slopes against it';
+  if (b.breakout) return 'forming, possible breakout: the bands are widening as the price pushes out';
+  return b.state === 'confirmed' ? 'confirmed: the last bar moved its way' : 'forming';
+}
 /** What a setup suggests trading. */
 export function setupIdea(b) {
-  if (!b?.setup) return 'Price is not near the 72-day MA or a band in a way the setups use';
+  if (!b?.setup) return 'Price is not near the 72-bar MA or a band in a way the setups use';
   const bull = b.dir > 0;
-  if (b.setup === 'trend') return bull ? 'Strong uptrend back at its 72-day MA: trade with the trend, e.g. a bull put spread with the short strike below the MA, or a bull call spread toward the upper band'
-    : 'Strong downtrend back at its 72-day MA: trade with the trend, e.g. a bear call spread with the short strike above the MA, or a bear put spread toward the lower band';
-  if (b.setup === 'revert') return bull ? 'Weak trend at its lower band, bands wide: trade a return to the 72-day MA, e.g. a bull call spread toward the MA, or a bull put spread with the short strike below the band'
-    : 'Weak trend at its upper band, bands wide: trade a return to the 72-day MA, e.g. a bear put spread toward the MA, or a bear call spread with the short strike above the band';
+  if (b.setup === 'trend') return bull ? 'Strong uptrend back at its 72-bar MA: trade with the trend, e.g. a bull put spread with the short strike below the MA, or a bull call spread toward the upper band'
+    : 'Strong downtrend back at its 72-bar MA: trade with the trend, e.g. a bear call spread with the short strike above the MA, or a bear put spread toward the lower band';
+  if (b.setup === 'revert') return bull ? 'Weak trend at its lower band, bands wide: trade a return to the 72-bar MA, e.g. a bull call spread toward the MA, or a bull put spread with the short strike below the band'
+    : 'Weak trend at its upper band, bands wide: trade a return to the 72-bar MA, e.g. a bear put spread toward the MA, or a bear call spread with the short strike above the band';
   return bull ? 'Narrow bands, price at the lower band: it tends to bounce off the band until it breaks out, e.g. a bull put spread with the short strike below the band (breakout risk)'
     : 'Narrow bands, price at the upper band: it tends to bounce off the band until it breaks out, e.g. a bear call spread with the short strike above the band (breakout risk)';
 }
-/** The numbers behind a setup, in words. */
-export function bandsTxt(b) {
+const BB_CHANGES = true;
+const sgn = (v, d) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(d)}`;
+/** One timeframe's numbers in words; `ctx`: the higher timeframes' results by label, whose trends are said to agree
+ *  or disagree with the setup. */
+export function bandsTxt(b, label = 'Daily', ctx = {}) {
   if (!b) return '';
   const pos = Math.abs(b.z) < 0.05 ? 'at the MA' : `${Math.abs(b.z).toFixed(1)}σ ${b.z > 0 ? 'above' : 'below'} the MA`;
   const tr = b.trend ? `${b.strong ? 'strong' : 'weak'} ${b.trend}trend` : 'no trend';
-  const w = b.pct === null ? '' : ` · bands ${b.wide ? 'wide' : b.narrow ? 'narrow' : 'normal width'} (wider than ${Math.round(100 * b.pct)}% of the last year)`;
-  return `72-day MA ${usd(b.ma)} · bands ${usd(b.lo)}–${usd(b.hi)} · ${pos} · ${tr}${w}`;
+  const w = b.pct === null ? '' : ` · bands ${b.wide ? 'wide' : b.narrow ? 'narrow' : 'normal width'} (wider than ${Math.round(100 * b.pct)}% of the last ${BB_RANK} bars)`;
+  let set = '';
+  if (b.setup) {
+    const agree = Object.entries(ctx).filter(([, x]) => x?.trend).map(([l, x]) => `${l} trend ${(x.trend === 'up' ? 1 : -1) === b.dir ? 'agrees' : 'disagrees'}`);
+    set = ` · setup: ${setupName(b).replace(/^./, (x) => x.toLowerCase())}, ${setupState(b)}${agree.length ? ` · ${agree.join(', ')}` : ''}`;
+  }
+  // the last bar's changes (the MA's slope, the bands' width, the close's move in σ): set BB_CHANGES false to leave them out
+  const ch = (t) => (BB_CHANGES ? t : '');
+  return `${label} · MA ${usd(b.ma)}${ch(` (${sgn(b.dMa, 2)}σ/bar)`)} · bands ${usd(b.lo)}–${usd(b.hi)}${ch(`, ${b.widening ? 'widening' : 'narrowing'}`)} · ${pos}${ch(` (last bar ${sgn(b.dz, 1)}σ)`)} · ${tr}${w}${set}`;
 }
 /** Expiration close (16:00 New York) of an expiration date, as a time. */
 export function expClose(exp) {
@@ -739,21 +788,7 @@ export function initStrategies(loadScript, acct) {
     const more = c && c.und === und && c.bars.length;
     const api = acct.api();
     const start = new Date(more ? c.at - 20 * 6e4 : Date.now() - 6 * 864e5).toISOString();
-    const pull = async (feed, end) => {
-      const out = [];
-      let token;
-      for (let i = 0; i < 20; i++) {
-        const r = await api.get(`${acct.data}/v2/stocks/bars`, { symbols: und, timeframe: '1Min', start, end, limit: 10000, feed, page_token: token });
-        out.push(...(r?.bars?.[und] || []));
-        token = r?.next_page_token;
-        if (!token) break;
-      }
-      return out;
-    };
-    let raw;
-    // free plans can't query the last 15 minutes of SIP data: end 16 minutes ago, else the IEX feed to now
-    try { raw = await pull(undefined, new Date(Date.now() - 16 * 6e4).toISOString()); }
-    catch (_) { raw = await pull('iex', new Date().toISOString()).catch(() => []); }
+    const raw = (await api.stockBars([und], '1Min', start).catch(() => ({ bars: {} }))).bars[und] || [];
     const fresh = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && nyMin(t) >= 570 && nyMin(t) < 960);
     const bars = [...new Map([...(more ? c.bars : []), ...fresh]).entries()].sort((a, b) => a[0] - b[0]);
     const session = bars.length ? nyDay(bars[bars.length - 1][0]) : null;
@@ -774,26 +809,113 @@ export function initStrategies(loadScript, acct) {
     try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
     try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
   }
-  // the stock's daily closes over about 500 days, for its 72-day MA and Bollinger bands (bollinger): a year of band
-  // widths to rank against; kept for an hour per symbol, shared with the setups list
+  // ---- the 72-bar MA and Bollinger bands on each timeframe (bbCore): the closes behind them, by symbol
+  const bbCl = new Map();    // symbol -> {day: closes, '1h': [[start, close]], ...}
+  const clOf = (sym) => { if (!bbCl.has(sym)) bbCl.set(sym, {}); return bbCl.get(sym); };
+  // daily closes over about 500 days (250 widths to rank against), kept for an hour per symbol
   const dbars = new Map();   // symbol -> {at, bars}
   async function loadDaily(syms) {
     const need = syms.filter((s) => !(Date.now() - (dbars.get(s)?.at || 0) < 3600e3));
-    if (need.length && acct.api()) {
+    if (need.length) {
       const got = await acct.api().dailyBars(need, new Date(Date.now() - 500 * 864e5).toISOString());
       for (const s of need) dbars.set(s, { at: Date.now(), bars: got[s] || [] });
     }
-    return Object.fromEntries(syms.map((s) => [s, dbars.get(s)?.bars || []]));
+    for (const s of syms) clOf(s).dayBars = dbars.get(s)?.bars || [];
   }
-  // the 72-day MA and bands, for the status line and the chart, once loadDaily has the symbol's closes
+  // the regular sessions of the last 100 days, [{open, close}] in ms (Alpaca's calendar), kept for an hour
+  let calP = null, calAt = 0;
+  const nyAt = (d, hm) => {
+    const [h, m] = hm.split(':').map(Number);
+    let t = Date.parse(`${d}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`) + 5 * 36e5;
+    let diff = h * 60 + m - nyMin(t);
+    if (diff > 720) diff -= 1440; else if (diff < -720) diff += 1440;
+    return t + diff * 6e4;
+  };
+  async function sessions() {
+    if (!calP || Date.now() - calAt > 3600e3) {
+      calAt = Date.now();
+      const api = acct.api();
+      calP = api.get(`${api.base}/v2/calendar`, { start: new Date(Date.now() - 100 * 864e5).toISOString().slice(0, 10), end: todayISO() })
+        .then((list) => (Array.isArray(list) ? list : []).map((d) => ({ open: nyAt(d.date, d.open), close: nyAt(d.date, d.close) })))
+        .catch((e) => { calP = null; throw e; });
+    }
+    return (await calP).filter((x) => x.open <= Date.now());
+  }
+  // a timeframe's raw bars by feed and symbol, those over 20 minutes old (settled on any feed) kept: each download
+  // asks only for the bars from the last one kept on
+  const ibars = new Map();   // `${tf}|${feed}|${symbol}` -> [{t, c}] in order
+  const iso = (ms) => new Date(ms).toISOString();
+  async function loadIntra(syms, tf) {
+    const ss = await sessions();
+    const k = Math.min(ss.length, Math.ceil((BB_N + BB_RANK + 1) / Math.ceil(390 / tf.min)) + 1);
+    const sess = ss.slice(-k);
+    if (!sess.length) return;
+    const key = (s) => `${tf.id}|${feed.mode}|${s}`;
+    const kept = (s) => ibars.get(key(s)) || [];
+    const from = (s) => { const b = kept(s); return b.length ? Date.parse(b[b.length - 1].t) + 1000 : sess[0].open; };
+    // the symbols with bars kept, from the earliest of their last ones; the others from the first session's open
+    const bars = {};
+    let end = Date.now();
+    for (const list of [syms.filter((s) => ibars.has(key(s))), syms.filter((s) => !ibars.has(key(s)))]) {
+      if (!list.length) continue;
+      const r = await acct.api().stockBars(list, tf.src, iso(Math.min(...list.map(from))));
+      Object.assign(bars, r.bars);
+      end = Math.min(end, r.end);
+    }
+    const settled = Date.now() - 20 * 6e4, srcMs = (tf.src === '30Min' ? 30 : tf.min) * 6e4;
+    for (const s of syms) {
+      const got = (bars[s] || []).filter((b) => Date.parse(b.t) >= from(s));
+      const all = [...kept(s), ...got.map((b) => ({ t: b.t, c: b.c }))].filter((b) => Date.parse(b.t) >= sess[0].open);
+      ibars.set(key(s), all.filter((b) => Date.parse(b.t) + srcMs <= settled));
+      clOf(s)[tf.id] = sessionBars(all, tf, sess, end);
+    }
+  }
+  // the closes behind every timeframe for `syms`: daily and each intraday one, with what failed left as it was
+  // (`tfs`: only these timeframes' ids; intraday bars are costly: Alpaca counts the minutes in them, extended hours
+  // too, so an hour's bar over a quarter of a year takes about 5 pages a symbol)
+  async function loadBands(syms, tfs = null) {
+    if (!acct.api() || !syms.length) return;
+    const want = TIMEFRAMES.filter((t) => t.src && (!tfs || tfs.includes(t.id)));
+    await Promise.all([loadDaily(syms), ...want.map((t) => loadIntra(syms, t))].map((p) => p.catch((e) => console.warn('MA and bands:', e))));
+  }
+  // every timeframe's MA and bands for a symbol at `price`, {tf id: bbCore result or null}
+  function bandsAll(sym, price) {
+    const c = bbCl.get(sym) || {};
+    const out = {};
+    for (const t of TIMEFRAMES) out[t.id] = t.id === 'day' ? (c.dayBars ? bollinger(c.dayBars, price) : null) : (c[t.id] ? bbCore(c[t.id].map((x) => x[1]), price) : null);
+    return out;
+  }
+  const tfsOn = () => TIMEFRAMES.filter((t) => bbTfs.has(t.id));
+  // the turned-on timeframes' MAs and bands for the chart, each its own legend item
   function bandsOf(und) {
-    const d = dbars.get(und);
-    return d ? bollinger(d.bars, st.spot) : null;
+    const all = bandsAll(und, st.spot);
+    return tfsOn().filter((t) => all[t.id]).map((t) => ({ ...all[t.id], name: `${t.label} 72-bar MA`, tf: t.label, k: TIMEFRAMES.indexOf(t) }));
   }
-  function bandsStatus(und) {
-    const b = bandsOf(und);
-    return b ? ` · ${bandsTxt(b)}${b.setup ? ` · setup: ${setupName(b).replace(/^./, (x) => x.toLowerCase())}` : ''}` : '';
+  // one line per timeframe, each with the higher of daily and 1h as its context
+  function bandsLines(sym, price) {
+    const all = bandsAll(sym, price);
+    return TIMEFRAMES.filter((t) => all[t.id]).map((t, i) => {
+      const ctx = {};
+      for (const h of TIMEFRAMES.slice(0, 2)) if (TIMEFRAMES.indexOf(h) < TIMEFRAMES.indexOf(t) && all[h.id]) ctx[h.label] = all[h.id];
+      return bandsTxt(all[t.id], t.label, ctx);
+    });
   }
+  function renderBands() {
+    const box = $('sBands');
+    if (!box) return;
+    const lines = st.und ? bandsLines(st.und, st.spot) : [];
+    box.replaceChildren(...lines.map((l) => el('div', { text: l })));
+    box.hidden = !lines.length;
+  }
+  // the loaded symbol's MA and bands again every minute, the setups list every 5 minutes while it's open
+  let bbTick = 0;
+  setInterval(async () => {
+    if (document.hidden || !st.und || !acct.api()) return;
+    bbTick++;
+    await loadBands([st.und]);
+    renderBands(); draw();
+    if (bbTick % 5 === 0 && $('sSetupsL').open) fillSetups();
+  }, 60e3);
   // the regime the stock's bars show, for the status line at Model: Kalman filter
   function regimeTxt(und) {
     const p = model.mode === 'kalman' ? kf.pace[und]?.volatile : null;
@@ -803,10 +925,8 @@ export function initStrategies(loadScript, acct) {
   async function loadRealizedVol(und) {
     if (st.rvol?.und === und && Date.now() - st.rvol.at < 3600e3) return st.rvol.v;
     const api = acct.api();
-    const start = new Date(Date.now() - 45 * 864e5).toISOString(), end = new Date(Date.now() - 16 * 6e4).toISOString();
-    let r;
-    try { r = await api.get(`${acct.data}/v2/stocks/bars`, { symbols: und, timeframe: '1Day', start, end, limit: 1000 }); }
-    catch (_) { r = await api.get(`${acct.data}/v2/stocks/bars`, { symbols: und, timeframe: '1Day', start, limit: 1000, feed: 'iex' }); }
+    const start = new Date(Date.now() - 45 * 864e5).toISOString();
+    const r = await api.stockBars([und], '1Day', start);
     const c = (r?.bars?.[und] || []).map((b) => +b.c).filter((v) => v > 0).slice(-21);
     let v = null;
     if (c.length === 21) {
@@ -929,27 +1049,53 @@ export function initStrategies(loadScript, acct) {
   // The held and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped like the Held row;
   // downloaded when the list is first opened, and again as the symbols change while it's open
   let activeSyms = [], heldSyms = [], setupsRun = 0;
+  const STATES = ['confirmed', 'forming', 'rejected', null];
   const SETUP_ORDER = [['trend', 1], ['trend', -1], ['revert', 1], ['revert', -1], ['bounce', 1], ['bounce', -1], [null, 0]];
+  // the timeframe badges: each turned on or off on its own, the list and the chart following them
+  function fillTfChips() {
+    $('sTfs').replaceChildren(...TIMEFRAMES.map((t) => {
+      const b = el('button', { type: 'button', class: 'chip small', text: t.label, 'aria-pressed': String(bbTfs.has(t.id)) });
+      b.addEventListener('click', () => {
+        if (bbTfs.has(t.id)) bbTfs.delete(t.id); else bbTfs.add(t.id);
+        store.set(TF_KEY, [...bbTfs].join(','));
+        b.setAttribute('aria-pressed', String(bbTfs.has(t.id)));
+        if (st.chain) draw();
+        fillSetups();
+      });
+      return b;
+    }));
+  }
+  fillTfChips();
   async function fillSetups() {
     const syms = [...new Set([...heldSyms, ...activeSyms])];
     $('sSetupsL').hidden = !syms.length;
     if (!$('sSetupsL').open || !syms.length || !acct.api()) return;
     const run = ++setupsRun;
-    if (!$('sSetups').childElementCount) $('sSetupsSt').textContent = `Loading daily closes for ${syms.length} symbols…`;
-    let bars, px;
-    try { [bars, px] = await Promise.all([loadDaily(syms), acct.api().latestPrices(syms).catch(() => ({}))]); }
-    catch (e) { if (run === setupsRun) $('sSetupsSt').textContent = `Could not load daily closes: ${e.message || e}`; return; }
+    const tfs = tfsOn();
+    if (!tfs.length) { $('sSetups').replaceChildren(); $('sSetupsSt').textContent = 'Turn on a timeframe to see its setups.'; return; }
+    $('sSetupsSt').textContent = `Loading ${tfs.map((t) => t.label).join(', ')} bars for ${syms.length} symbols…`;
+    // the list's symbols on the turned-on timeframes (and daily) only: the tooltips show the others once loaded
+    const [, px] = await Promise.all([loadBands(syms, tfs.map((t) => t.id)), acct.api().latestPrices(syms).catch(() => ({}))]);
     if (run !== setupsRun) return;
-    const by = syms.map((s) => ({ s, b: bollinger(bars[s], px[s]) })).filter((x) => x.b);
-    $('sSetupsSt').textContent = by.length < syms.length ? `${syms.length - by.length} symbol${syms.length - by.length > 1 ? 's have' : ' has'} fewer than 72 daily closes` : '';
+    // each symbol in the group of every setup one of the timeframes shows, the timeframes as badges on its chip
+    const rows = syms.map((s) => ({ s, all: bandsAll(s, px[s]) }));
+    const short = rows.filter((r) => tfs.every((t) => !r.all[t.id])).length;
+    $('sSetupsSt').textContent = short ? `${short} symbol${short > 1 ? 's have' : ' has'} too few bars` : '';
     $('sSetups').replaceChildren(...SETUP_ORDER.map(([k, d]) => {
-      const list = by.filter((x) => (x.b.setup || null) === k && (k === null || x.b.dir === d)).sort((a, b) => (a.s < b.s ? -1 : 1));
+      const list = rows.map((r) => {
+        const on = tfs.filter((t) => r.all[t.id] && (k === null ? tfs.every((u) => !r.all[u.id]?.setup) && r.all[t.id] : r.all[t.id].setup === k && r.all[t.id].dir === d));
+        return on.length ? { ...r, on: k === null ? [] : on, b: r.all[on[0].id] } : null;
+      }).filter(Boolean);
       if (!list.length) return null;
+      // most timeframes first, then confirmed before forming before rejected (on the shortest timeframe), then by name
+      const rank = (r) => STATES.indexOf(r.on.length ? r.all[r.on[r.on.length - 1].id].state : null);
+      list.sort((a, b) => (b.on.length - a.on.length) || (rank(a) - rank(b)) || (a.s < b.s ? -1 : 1));
       const name = el('span', { class: 'sgname', text: setupName(list[0].b) });
       name.title = setupIdea(list[0].b);
-      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, b }) => {
+      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, on }) => {
         const c = el('button', { type: 'button', class: 'chip small', text: s });
-        c.title = `${usd(b.price)} · ${bandsTxt(b)}`;
+        for (const t of on) c.append(el('span', { class: 'sbadge pos', text: t.label }));
+        c.title = `${usd(px[s] || 0)}\n${bandsLines(s, px[s]).join('\n')}`;
         nameChip(c, s);
         c.setAttribute('aria-pressed', String(s === st.und));
         c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
@@ -1229,7 +1375,7 @@ export function initStrategies(loadScript, acct) {
       try { st.quotes = await withModel(exp, await loadQuotes(st.und, exp)); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
       if (seq !== st.loading) return;
       st.exp = exp; $('sExp').value = exp;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}${bandsStatus(st.und)}`);
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}`);
     }
     const m = matchStrategy(x.legs);
     if (!m) { status('This position mixes shares with options in a way the builder can\'t show.', true); return; }
@@ -1280,6 +1426,7 @@ export function initStrategies(loadScript, acct) {
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       if (st.order && st.order.x.und !== und) stopEditing();
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null;
+      renderBands();
       loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; draw(); } }).catch(() => {});
       sc.run++; sc.rows = []; sc.qcache = {}; sc.about = ''; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
@@ -1312,11 +1459,12 @@ export function initStrategies(loadScript, acct) {
     status(`Loading ${st.und} quotes for ${expLabel(st.exp)}…`);
     try {
       const q = await withModel(st.exp, await loadQuotes(st.und, st.exp));
-      await loadDaily([st.und]).catch(() => {});
+      await loadBands([st.und]);
       if (seq !== st.loading) return;
       st.quotes = q;
       const n = Object.values(q).filter((x) => x.bid != null || x.ask != null).length;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}${regimeTxt(st.und)}${bandsStatus(st.und)}`);
+      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(st.exp)} · quotes as of ${quoteTime()}${regimeTxt(st.und)}`);
+      renderBands();
       build(reset);
       renderOrders(); renderPositions();
     } catch (e) {
@@ -2454,6 +2602,12 @@ export function initStrategies(loadScript, acct) {
       const n = nets();
       if (st.limitAuto !== null && st.limitAuto !== undefined && st.limit === st.limitAuto && n.entry !== null) st.limit = st.limitAuto = n.entry;
       update();
+    },
+    /** The header's Feed changed (feed.mode): the MA and bands from the new feed's bars. The rest of the explorer's
+     *  downloads use it from their next one on. */
+    async refed() {
+      if (st.und) { await loadBands([st.und]); renderBands(); if (st.chain) draw(); }
+      if ($('sSetupsL').open) fillSetups();
     },
     /** The report switched to tab `id`. */
     shown(id) {

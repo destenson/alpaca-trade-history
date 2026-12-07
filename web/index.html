@@ -31,6 +31,8 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
 
 <template id="modelTpl"><label class="pricing" title="What the model value is built from, wherever the model is used (the header's Pricing at Model, or Auto while the market is closed; the explorer's model column). Last trade: each contract's Black-Scholes value with the volatility its last trade in the latest session implies (a contract that didn't trade takes one fitted through its neighbors). Kalman filter: each contract's volatility followed through every quote and trade the app has seen, tight quotes trusted more than wide ones, then smoothed across the strikes of its expiration; the model value shows its error band (±), and the chance of filling simulates the stock at the volatility its recent 5-minute bars show, through a particle filter that takes up sudden jumps (news, earnings) at once">Model<select id="modelSel"><option value="trade">Last trade</option><option value="kalman">Kalman filter</option></select></label></template>
 
+<template id="feedTpl"><label class="pricing" title="Where every stock price and bar the app downloads comes from. Full + IEX: the full market feed (every exchange) up to 15 minutes ago, which is as recent as Alpaca's free plan allows, then the IEX exchange's own live prices for the last 15 minutes. Full feed: every exchange, 15 minutes late. IEX: live, but IEX carries a small share of the market's volume, so its bars are thinner">Feed<select id="feedSel"><option value="mix">Full + IEX</option><option value="sip">Full</option><option value="iex">IEX</option></select></label></template>
+
 <main>
   <div id="strat" hidden>
     <div class="srow">
@@ -41,12 +43,14 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <div id="sPos" class="sorders" hidden><span class="sgname">Your open positions</span><ul id="sPosList"></ul></div>
     <div id="sOrders" class="sorders" hidden><span class="sgname">Your open orders</span><ul id="sOrdList"></ul></div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>
+    <div id="sBands" class="muted sstatus" hidden title="The 72-bar moving average and its Bollinger bands (2σ) on each timeframe, regular hours only, completed bars: the MA's slope over the last bar, the bands' width and its change, where the price sits (and how the last bar's close moved, in σ), the trend (strong: the MA moved at least 0.5σ over 20 bars with 16 of their closes on that side), and the setup, rejected when the MA slopes against it and confirmed when the last bar moved its way. The timeframes turned on in the setups list are the ones the chart draws"></div>
     <details id="sActiveL" class="sscan" hidden>
       <summary>Most active options</summary>
       <div id="sActive" class="sheld"></div>
     </details>
     <details id="sSetupsL" class="sscan" hidden>
       <summary title="Your held symbols and the most active options, by where the price sits against its 72-day moving average and Bollinger bands (2σ, completed sessions). Hover a group's name for what it suggests, a symbol for its numbers">72-day MA and Bollinger setups</summary>
+      <div class="sheld" title="Turn each timeframe on or off: a symbol shows under a setup when any timeframe turned on has it, with those timeframes on its chip; the chart draws each one's MA and bands"><span class="sgname">Timeframes</span><span id="sTfs"></span></div>
       <p id="sSetupsSt" class="muted" role="status" aria-live="polite"></p>
       <div id="sSetups"></div>
     </details>
