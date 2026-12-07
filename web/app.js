@@ -457,10 +457,14 @@ function unquotedUnderlyings(orders, snaps) {
   for (const sym of orderOptionSymbols(orders)) all.add(OCC.exec(sym)[1]);
   return [...all].filter((u) => !quoted.has(u)).sort();
 }
+// Recent 5-minute prices of every underlying with an open option order: the stock's own volatility for contracts
+// with no quotes yet, and at Model: Kalman filter the pace behind the chance of filling and of profit (they're loaded
+// whichever Model is chosen, so switching to it finds them)
 async function addIntraday(api, b) {
-  const want = unquotedUnderlyings(b.orders, b.option_snapshots);
+  const want = [...new Set(orderOptionSymbols(b.orders).map((s) => OCC.exec(s)[1]))].sort();
   if (!want.length) { b.intraday = {}; return; }
-  step(`No option quotes yet for ${want.join(', ')}: loading recent 5-minute prices to estimate volatility…`);
+  const unquoted = unquotedUnderlyings(b.orders, b.option_snapshots);
+  step(unquoted.length ? `No option quotes yet for ${unquoted.join(', ')}: loading recent 5-minute prices to estimate volatility…` : 'Loading recent 5-minute prices…');
   try { b.intraday = await api.intradayBars(want); } catch (_) { b.intraday = {}; }
 }
 

@@ -89,9 +89,10 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
     }
     let n_sess = if gtc { sessions_until(&t0, last_day).max(1) } else { 1 };
     let ivs: Vec<f64> = legs.iter().map(|l| l.model.as_ref().unwrap().iv).collect();
-    // the stock moves at its legs' volatility, or at Model: Kalman filter, at the volatility its bars show
-    let kf_vol = market.underlyings.get(&po.underlying).and_then(|u| u.kf_vol).filter(|_| market.kalman).map(|v| v.0);
-    let sigma = (kf_vol.unwrap_or_else(|| util::mean(&ivs)) * (1.0 + iv_shift)).max(0.05);
+    // the stock moves at its legs' volatility; at Model: Kalman filter, at the pace its bars show (each path its
+    // own, drifting and jumping as the filter has it, so the moves are fat-tailed), when it has bars
+    let pace = market.underlyings.get(&po.underlying).and_then(|u| u.pace.clone()).filter(|_| market.kalman);
+    let sigma = (pace.as_ref().map(|p| p.vol).unwrap_or_else(|| util::mean(&ivs)) * (1.0 + iv_shift)).max(0.05);
 
     let key = if po.id.is_empty() { po.legs_label() } else { po.id.clone() };
     let seed = u64::from_str_radix(&util::sha1_hex(&key)[..8], 16).unwrap_or(0);
@@ -111,8 +112,33 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
     let value = |s: f64, elapsed: f64| -> f64 {
         models.iter().map(|(ratio, k, t, right, iv)| ratio * bs(s, *k, (t - elapsed / rp::TRADING_DAYS).max(0.0), *iv, *right)).sum()
     };
+    let t_end = models.iter().map(|m| m.2).fold(f64::INFINITY, f64::min) * rp::TRADING_DAYS;
+    // at Model: Kalman filter, the order fills when its natural price reaches the limit, as its legs' quotes move:
+    // the value plus the legs' half spreads, and a quote's surprise around it (each leg's, from its filter, through
+    // its vega), drawn afresh at every check; without the legs' quotes in the filters, when the value reaches it
+    let quotes: Option<(f64, f64)> = market.kalman.then(|| {
+        let mut hs = 0.0;
+        let mut wv = 0.0;
+        for (l, m) in legs.iter().zip(&models) {
+            let (h, w) = *market.kf_quote.get(&l.symbol)?;
+            let vega = (bs(s0, m.1, m.2, m.4 + 1e-3, m.3) - bs(s0, m.1, m.2, (m.4 - 1e-3).max(1e-4), m.3)) / (m.4 + 1e-3 - (m.4 - 1e-3).max(1e-4));
+            hs += l.ratio.abs() * h;
+            wv += (l.ratio * vega * w).powi(2);
+        }
+        Some((hs, wv.sqrt()))
+    }).flatten();
+    let scale = pace.as_ref().map(|p| p.scale(t_end.max(1.0), seed)).unwrap_or(1.0);
+    let mut hs: Vec<f64> = pace.as_ref().map(|p| (0..np).map(|_| p.draw(&mut rng)).collect()).unwrap_or_default();
     let mut z = vec![0.0; half];
-    let mut step = |log_s: &mut Vec<f64>, dt: f64, rng: &mut util::Rng| {
+    let mut step = |log_s: &mut Vec<f64>, dt: f64, open: bool, rng: &mut util::Rng| {
+        if let Some(p) = &pace {
+            for i in 0..np {
+                let zh = rng.normal();
+                let var = p.step(&mut hs[i], dt, open, zh, rng) * scale * scale;
+                log_s[i] += -0.5 * var + crate::kalman::Pace::lean(var.sqrt(), zh, rng);
+            }
+            return;
+        }
         for zi in z.iter_mut() {
             *zi = rng.normal();
         }
@@ -132,7 +158,7 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
         for c in 0..=m {
             if c > 0 {
                 let dt = sess / m as f64;
-                step(&mut log_s, dt, &mut rng);
+                step(&mut log_s, dt, false, &mut rng);
                 elapsed += dt;
             }
             if !any_alive {
@@ -148,6 +174,31 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
                 }
             }
             let dx = (hi - lo) / (GRID - 1) as f64;
+            if let Some((hs, wsd)) = quotes {
+                // the value read off the grid, then the natural price with this check's quote surprise
+                let vals: Vec<f64> = if dx > 1e-12 { (0..GRID).map(|g| value((lo + g as f64 * dx).exp(), elapsed)).collect() } else { vec![] };
+                any_alive = false;
+                for i in 0..np {
+                    if !alive[i] {
+                        continue;
+                    }
+                    let v = if vals.is_empty() {
+                        value(log_s[i].exp(), elapsed)
+                    } else {
+                        let u = (log_s[i] - lo) / dx;
+                        let g = (u as usize).min(GRID - 2);
+                        let w = (u - g as f64).clamp(0.0, 1.0);
+                        vals[g] * (1.0 - w) + vals[g + 1] * w
+                    };
+                    if v + hs + wsd * rng.normal() <= net + tol {
+                        hit_at[i] = k;
+                        alive[i] = false;
+                    } else {
+                        any_alive = true;
+                    }
+                }
+                continue;
+            }
             let fills: Vec<bool> = if dx > 1e-12 {
                 (0..GRID).map(|g| value((lo + g as f64 * dx).exp(), elapsed) <= net + tol).collect()
             } else {
@@ -174,17 +225,23 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
         }
         if k < n_sess {
             let gap = 1.0 - SESSION;
-            step(&mut log_s, gap, &mut rng);
+            step(&mut log_s, gap, true, &mut rng);
             elapsed += gap;
         }
         if !any_alive {
             break;
         }
     }
-    // carry every path on to the first expiration (one exact lognormal step) and settle the filled ones
-    let t_end = models.iter().map(|m| m.2).fold(f64::INFINITY, f64::min) * rp::TRADING_DAYS;
-    if t_end > elapsed {
-        step(&mut log_s, t_end - elapsed, &mut rng);
+    // carry every path on to the first expiration (one exact lognormal step; with the pace, a session a step) and
+    // settle the filled ones
+    if pace.is_some() {
+        while t_end > elapsed + 1e-9 {
+            let d = (t_end - elapsed).min(1.0);
+            step(&mut log_s, d, true, &mut rng);
+            elapsed += d;
+        }
+    } else if t_end > elapsed {
+        step(&mut log_s, t_end - elapsed, false, &mut rng);
     }
     let (mut n_fill, mut n_win, mut pnl) = (0usize, 0usize, 0.0);
     for i in 0..np {

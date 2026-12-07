@@ -41,11 +41,15 @@ pub const VOL_Q: f64 = 0.007;
 pub const IV_JUMP_P: f64 = 0.02;
 pub const IV_JUMP_P_OPEN: f64 = 0.1;
 pub const IV_JUMP_SD: f64 = 0.3;
+/// How much each new quote counts in a contract's half spread and its quotes' surprise (an exponential average).
+pub const QUOTE_W: f64 = 0.1;
 /// Contracts with no measurement for this long are dropped from the saved state.
 pub const KEEP_DAYS: i64 = 10;
 
 /// One contract's filter: volatility and its variance as of ``t``, and the times of the last quote and the last
-/// trade it took in (milliseconds since 1970), so the same one is never counted twice.
+/// trade it took in (milliseconds since 1970), so the same one is never counted twice. And how its quotes move:
+/// its half spread (dollars, ``hs``) and how far its quotes' mids stray from the filter (``wv``: the variance, in
+/// volatility, of a quote's surprise), both followed from quote to quote (``QUOTE_W``); 0 before any quote.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Track {
     pub iv: f64,
@@ -53,6 +57,8 @@ pub struct Track {
     pub t: i64,
     pub tq: i64,
     pub tt: i64,
+    pub hs: f64,
+    pub wv: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +74,8 @@ pub struct Obs {
     pub t: i64,
     pub iv: f64,
     pub r: f64,
+    /// a quote's half spread (dollars); 0 for a trade
+    pub half: f64,
     pub kind: Kind,
 }
 
@@ -102,7 +110,7 @@ pub fn quote_obs(sym: &str, bid: f64, ask: f64, s: f64, t: &Ts) -> Option<Obs> {
     let yrs = years(t, c.expiry);
     let iv = implied_vol(mid, s, c.strike, yrs, c.right)?;
     let r = spread_var((ask - bid) / 2.0, vega(s, c.strike, yrs, iv, c.right));
-    r.is_finite().then(|| Obs { sym: sym.into(), t: ms(t), iv, r, kind: Kind::Quote })
+    r.is_finite().then(|| Obs { sym: sym.into(), t: ms(t), iv, r, half: (ask - bid) / 2.0, kind: Kind::Quote })
 }
 
 /// A trade's measurement: the volatility its price implies at the stock price ``s`` then; its error is the
@@ -118,7 +126,7 @@ pub fn trade_obs(sym: &str, p: f64, s: f64, t: &Ts, half: Option<f64>) -> Option
         Some(h) => spread_var(h, vega(s, c.strike, yrs, iv, c.right)),
         None => TRADE_SD * TRADE_SD,
     };
-    r.is_finite().then(|| Obs { sym: sym.into(), t: ms(t), iv, r, kind: Kind::Trade })
+    r.is_finite().then(|| Obs { sym: sym.into(), t: ms(t), iv, r, half: 0.0, kind: Kind::Trade })
 }
 
 /// The drift variance of a volatility ``iv`` from ``t0`` to ``t1`` (ms), on the trading-day clock.
@@ -199,7 +207,8 @@ pub fn apply(state: &mut State, mut obs: Vec<Obs>) -> Vec<Obs> {
         match state.get_mut(&o.sym) {
             None => {
                 let (tq, tt) = if o.kind == Kind::Quote { (o.t, 0) } else { (0, o.t) };
-                state.insert(o.sym.clone(), Track { iv: o.iv, var: o.r, t: o.t, tq, tt });
+                let (hs, wv) = if o.kind == Kind::Quote { (o.half, o.r) } else { (0.0, 0.0) };
+                state.insert(o.sym.clone(), Track { iv: o.iv, var: o.r, t: o.t, tq, tt, hs, wv });
                 taken.push(o);
             }
             Some(e) => {
@@ -208,6 +217,11 @@ pub fn apply(state: &mut State, mut obs: Vec<Obs>) -> Vec<Obs> {
                     continue;
                 }
                 let q = drift(e.iv, e.t, o.t);
+                if o.kind == Kind::Quote {
+                    let w = if e.tq == 0 { 1.0 } else { QUOTE_W };
+                    e.hs += w * (o.half - e.hs);
+                    e.wv += w * ((o.iv - e.iv).powi(2) - e.wv);
+                }
                 let jv = (IV_JUMP_SD * e.iv).powi(2);
                 if let Some((x, p)) = jump_step(e.iv, e.var, q, o.iv, o.r, iv_jump_p(e.t, o.t), jv) {
                     e.iv = x.max(1e-3);
@@ -233,14 +247,14 @@ pub fn prune(state: &mut State, now: &Ts) {
     state.retain(|sym, e| e.t >= old && parse_occ(sym).map(|c| expiry_time(c.expiry) > *now).unwrap_or(false));
 }
 
-/// The saved form: {symbol: [iv, var, t, tq, tt]}.
+/// The saved form: {symbol: [iv, var, t, tq, tt, hs, wv]} (the last two newer: an older save has none).
 pub fn state_json(state: &State) -> Value {
     let mut m = serde_json::Map::new();
     let mut keys: Vec<&String> = state.keys().collect();
     keys.sort();
     for k in keys {
         let e = &state[k];
-        m.insert(k.clone(), json!([e.iv, e.var, e.t, e.tq, e.tt]));
+        m.insert(k.clone(), json!([e.iv, e.var, e.t, e.tq, e.tt, e.hs, e.wv]));
     }
     Value::Object(m)
 }
@@ -253,7 +267,7 @@ pub fn state_from_json(v: Option<&Value>) -> State {
             let f = |i: usize| a.get(i).and_then(|x| x.as_f64());
             if let (Some(iv), Some(var), Some(t)) = (f(0), f(1), f(2)) {
                 if iv.is_finite() && iv > 0.0 && var.is_finite() && var > 0.0 {
-                    out.insert(k.clone(), Track { iv, var, t: t as i64, tq: f(3).unwrap_or(0.0) as i64, tt: f(4).unwrap_or(0.0) as i64 });
+                    out.insert(k.clone(), Track { iv, var, t: t as i64, tq: f(3).unwrap_or(0.0) as i64, tt: f(4).unwrap_or(0.0) as i64, hs: f(5).unwrap_or(0.0), wv: f(6).unwrap_or(0.0) });
                 }
             }
         }
@@ -627,14 +641,10 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 }
 
 // ----------------------------------------------------------------------------- stock volatility
-/// The stock's annualized volatility now from its 5-minute bars ([{t, c}], any order; regular sessions only), and
-/// its relative standard error, through a particle filter (the crate's, seeded, so the same bars always give the
-/// same answer). The state is the log variance of a 5-minute return. Each half hour's squared returns (the move
-/// since the previous session's last bar counted in its session's first half hour) measure it with their exact
-/// chi-square likelihood. Between half hours it drifts (a random walk), and it can also jump (``JUMP_SD``): with
-/// odds ``JUMP_P`` each half hour and ``JUMP_P_OPEN`` at each session's open, where news such as earnings lands,
-/// so a sudden change of pace is taken up at once instead of being averaged in slowly.
-pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
+/// The stock's half hours from its 5-minute bars ([{t, c}], any order; regular sessions only): each one's mean
+/// squared return (the move since the previous session's last bar counted in its session's first half hour), its
+/// count, and whether it opens a session. None with too few bars.
+fn half_hours(bars: &Value) -> Option<Vec<(bool, f64, f64)>> {
     let open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
     let close = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
     let mut pts: Vec<(Ts, f64)> = jv::arr(Some(bars))
@@ -662,7 +672,6 @@ pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
         b.0 += r * r;
         b.1 += 1;
     }
-    // each half hour: (a new session, mean squared return, count)
     let mut obs: Vec<(bool, f64, f64)> = vec![];
     let mut last_day = None;
     for ((day, _), (ss, n)) in blocks {
@@ -672,28 +681,58 @@ pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
         obs.push((last_day.map(|d| d != day).unwrap_or(false), ss / n as f64, n as f64));
         last_day = Some(day);
     }
+    (!obs.is_empty()).then_some(obs)
+}
+
+/// The stock's usual pace: its half hours' median log mean squared return.
+fn usual(obs: &[(bool, f64, f64)]) -> f64 {
+    let mut lm: Vec<f64> = obs.iter().map(|o| o.1.ln()).collect();
+    lm.sort_by(|a, b| a.total_cmp(b));
+    lm.get(lm.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+/// The particle filter of the stock's pace over its half hours: the state is the log variance of a 5-minute return
+/// (and, with ``regime``, a calm 0 or volatile 1 regime). Each half hour's squared returns measure it with their
+/// exact chi-square likelihood. Between half hours it drifts (a random walk, ``VOL_Q``), and it can also jump
+/// (``JUMP_SD``): with odds ``JUMP_P`` each half hour and ``JUMP_P_OPEN`` at each session's open, where news such
+/// as earnings lands, so a sudden change of pace is taken up at once instead of being averaged in slowly. With
+/// ``regime`` the regime also switches now and then (``SWITCH_P``, ``SWITCH_P_OPEN``), and the log variance is
+/// pulled (``KAPPA``) toward its regime's level: the stock's usual pace (the half hours' median) when calm,
+/// ``REGIME_GAP`` above it when volatile.
+fn pace_filter(obs: &[(bool, f64, f64)], regime: bool) -> Option<kalman_filters::ParticleFilter<f64>> {
     let first = obs.first()?.1;
-    let mut pf = kalman_filters::ParticleFilterBuilder::<f64>::new(1, PARTICLES)
-        .initial_mean(vec![first.ln()])
-        .initial_std(vec![1.0])
-        .process_noise_std(vec![VOL_Q.sqrt()])
+    let base = usual(obs);
+    let dim = if regime { 2 } else { 1 };
+    let mut pf = kalman_filters::ParticleFilterBuilder::<f64>::new(dim, PARTICLES)
+        .initial_mean(if regime { vec![first.ln(), 0.5] } else { vec![first.ln()] })
+        .initial_std(if regime { vec![1.0, 0.0] } else { vec![1.0] })
+        .process_noise_std(if regime { vec![VOL_Q.sqrt(), 0.0] } else { vec![VOL_Q.sqrt()] })
         .measurement_noise_std(vec![1.0])
         .dt(1.0)
         .seed(SEED)
         .build()
         .ok()?;
-    // the jumps' own draws (the crate's process noise is Gaussian only): a fixed sequence, like the filter's seed
+    // the jumps' and switches' own draws (the crate's process noise is Gaussian only): seeded, like the filter
     let rng = std::cell::RefCell::new(Rng::new(SEED ^ 0x9e37_79b9_7f4a_7c15));
     for (i, &(new_day, m, n)) in obs.iter().enumerate() {
         if i > 0 {
-            let p = if new_day { JUMP_P_OPEN } else { JUMP_P };
+            let (p, ps) = if new_day { (JUMP_P_OPEN, SWITCH_P_OPEN) } else { (JUMP_P, SWITCH_P) };
             pf.predict(|x, _| {
                 let mut r = rng.borrow_mut();
+                let mut h = x[0];
                 if r.u01() < p {
-                    vec![x[0] + JUMP_SD * r.normal()]
-                } else {
-                    x.to_vec()
+                    h += JUMP_SD * r.normal();
                 }
+                if !regime {
+                    return vec![h];
+                }
+                // the regime: undecided at first (half each), then switching now and then
+                let mut g = if x[1] == 0.5 { (r.u01() < 0.5) as u8 as f64 } else { x[1] };
+                if r.u01() < ps {
+                    g = 1.0 - g;
+                }
+                h += KAPPA * (base + g * REGIME_GAP - h);
+                vec![h, g]
             });
         }
         // n * m / e^h is chi-square with n degrees of freedom: the log likelihood of h, less its peak (at h = ln m)
@@ -707,29 +746,132 @@ pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
             pf.resample().ok()?;
         }
     }
+    Some(pf)
+}
+
+/// What the stock's 5-minute bars say about its pace now (see ``pace_filter``): its annualized volatility and that
+/// volatility's relative standard error, the particles' log variances (equally likely, for ``moves``), and the
+/// chance that it is in its volatile regime.
+#[derive(Clone, Debug)]
+pub struct Pace {
+    pub vol: f64,
+    pub rel: f64,
+    pub hs: Vec<f64>,
+    pub volatile: Option<f64>,
+    /// the usual pace: the half hours' median log variance
+    pub base: f64,
+}
+
+/// 5-minute returns in a session, and half hours.
+const PER_DAY: f64 = 78.0;
+const HALF_HOURS: f64 = 13.0;
+
+/// The stock's pace from its 5-minute bars (see ``Pace``); the filters are seeded, so the same bars always give
+/// the same answer.
+pub fn pace(bars: &Value) -> Option<Pace> {
+    let obs = half_hours(bars)?;
+    let mut pf = pace_filter(&obs, false)?;
     let (h, var) = (pf.mean()[0], pf.covariance()[0]);
-    const PER_DAY: f64 = 78.0; // 5-minute returns in a session
     let vol = (h.exp() * PER_DAY * rp::TRADING_DAYS).sqrt();
     let rel = (var.max(0.0).sqrt() / 2.0).min(10.0);
-    (vol.is_finite() && vol > 0.0).then_some((vol, rel))
+    if !(vol.is_finite() && vol > 0.0) {
+        return None;
+    }
+    pf.resample().ok()?;
+    let hs = pf.particles.iter().map(|p| p.state[0]).filter(|h| h.is_finite()).collect();
+    let volatile = pace_filter(&obs, true).map(|r| r.mean()[1]).filter(|p| p.is_finite());
+    Some(Pace { vol, rel, hs, volatile, base: usual(&obs) })
+}
+
+/// The stock's annualized volatility now and its relative standard error (see ``pace``).
+pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
+    pace(bars).map(|p| (p.vol, p.rel))
+}
+
+impl Pace {
+    /// One path's starting log variance: a particle, at random.
+    pub fn draw(&self, rng: &mut Rng) -> f64 {
+        self.hs[((rng.u01() * self.hs.len() as f64) as usize).min(self.hs.len() - 1)]
+    }
+    /// A path's log variance ``h`` moved on by ``days`` trading days (its drift, and a jump at a session's open
+    /// when ``open``, as the filter has it, and a pull back toward the usual pace, ``REVERT`` a day, which the
+    /// filter's own nowcast doesn't need but a forecast of weeks does); returns the variance of the log price over that time (at the pace
+    /// halfway through). ``z``: the draw of the drift, which the price's own move leans on (``LEVERAGE``).
+    pub fn step(&self, h: &mut f64, days: f64, open: bool, z: f64, rng: &mut Rng) -> f64 {
+        let h0 = *h;
+        *h += REVERT.min(1.0) * days.min(1.0) * (self.base - *h) + (VOL_Q * HALF_HOURS * days).sqrt() * z;
+        if (open && rng.u01() < JUMP_P_OPEN) || rng.u01() < JUMP_P * HALF_HOURS * days {
+            *h += JUMP_SD * rng.normal();
+        }
+        ((h0 + *h) / 2.0).exp() * PER_DAY * days
+    }
+    /// One path's log move over ``days`` trading days (a session a step), unscaled: it starts at a particle's pace
+    /// and lets it drift and jump as the filter does, and the price leans against its pace's moves (``LEVERAGE``).
+    fn path(&self, days: f64, rng: &mut Rng) -> f64 {
+        let mut h = self.draw(rng);
+        let (mut left, mut x, mut first) = (days.max(0.0), 0.0, true);
+        while left > 1e-9 {
+            let d = left.min(1.0);
+            let z = rng.normal();
+            let v = self.step(&mut h, d, !first, z, rng);
+            x += Pace::lean(v.sqrt(), z, rng);
+            left -= d;
+            first = false;
+        }
+        x
+    }
+    /// A price move of standard deviation ``sd`` that leans against its pace's own move ``z``.
+    pub fn lean(sd: f64, z: f64, rng: &mut Rng) -> f64 {
+        sd * (LEVERAGE * z + (1.0 - LEVERAGE * LEVERAGE).sqrt() * rng.normal())
+    }
+    /// The paces' spread makes the paths' spread a little wider than the filtered volatility's: what to scale a
+    /// path's moves by over ``days`` trading days so it matches, and only the shape (the tails, the lean) differs
+    /// from a lognormal at that volatility.
+    pub fn scale(&self, days: f64, seed: u64) -> f64 {
+        let mut rng = Rng::new(seed);
+        let xs: Vec<f64> = (0..2000).map(|_| self.path(days, &mut rng)).collect();
+        let k = xs.len() as f64;
+        let mean = xs.iter().sum::<f64>() / k;
+        let sd = (xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (k - 1.0)).sqrt();
+        let want = self.vol * (days.max(0.0) / rp::TRADING_DAYS).sqrt();
+        if sd > 0.0 && want > 0.0 { want / sd } else { 1.0 }
+    }
+    /// ``n`` draws of the stock's log move over ``days`` trading days (see ``path``, ``scale``), sorted, fat-tailed
+    /// and skewed to the downside, with the filtered volatility's spread and no drift (their mean price is today's).
+    pub fn moves(&self, days: f64, n: usize, seed: u64) -> Vec<f64> {
+        let k = self.scale(days, seed ^ 0x5ca1e);
+        let mut rng = Rng::new(seed);
+        let mut out: Vec<f64> = (0..n).map(|_| k * self.path(days, &mut rng)).collect();
+        let m = (out.iter().map(|x| x.exp()).sum::<f64>() / n.max(1) as f64).ln();
+        for x in out.iter_mut() {
+            *x -= m;
+        }
+        out.sort_by(|a, b| a.total_cmp(b));
+        out
+    }
 }
 
 thread_local! {
-    /// ``stock_vol``'s answers by symbol, with the bars they came from (their count and last time): the engine
-    /// builds the market several times a run, and the bars only change on a full refresh.
-    static VOLS: std::cell::RefCell<HashMap<String, ((usize, String), Option<(f64, f64)>)>> = std::cell::RefCell::new(HashMap::new());
+    /// ``pace``'s answers by symbol, with the bars they came from (their count and last time): the engine builds
+    /// the market several times a run, and the bars only change on a full refresh.
+    static PACES: std::cell::RefCell<HashMap<String, ((usize, String), Option<std::rc::Rc<Pace>>)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// ``pace`` for ``symbol``'s bars, worked out once for the same bars.
+pub fn pace_of(symbol: &str, bars: &Value) -> Option<std::rc::Rc<Pace>> {
+    let a = jv::arr(Some(bars));
+    let key = (a.len(), a.last().map(|b| jv::s(b, "t")).unwrap_or_default());
+    if let Some(v) = PACES.with(|c| c.borrow().get(symbol).filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return v;
+    }
+    let v = pace(bars).map(std::rc::Rc::new);
+    PACES.with(|c| c.borrow_mut().insert(symbol.to_string(), (key, v.clone())));
+    v
 }
 
 /// ``stock_vol`` for ``symbol``'s bars, worked out once for the same bars.
 pub fn stock_vol_of(symbol: &str, bars: &Value) -> Option<(f64, f64)> {
-    let a = jv::arr(Some(bars));
-    let key = (a.len(), a.last().map(|b| jv::s(b, "t")).unwrap_or_default());
-    if let Some(v) = VOLS.with(|c| c.borrow().get(symbol).filter(|(k, _)| *k == key).map(|(_, v)| *v)) {
-        return v;
-    }
-    let v = stock_vol(bars);
-    VOLS.with(|c| c.borrow_mut().insert(symbol.to_string(), (key, v)));
-    v
+    pace_of(symbol, bars).map(|p| (p.vol, p.rel))
 }
 
 /// The particle filter's size, and its seed.
@@ -740,6 +882,17 @@ const SEED: u64 = 20_261_207;
 pub const JUMP_P: f64 = 0.01;
 pub const JUMP_P_OPEN: f64 = 0.08;
 pub const JUMP_SD: f64 = 1.0;
+/// The regime filter: the odds of switching between calm and volatile in a half hour and at a session's open, how
+/// far the volatile regime's log variance sits above the usual pace (twice the volatility), and how fast the log
+/// variance is pulled toward its regime's level each half hour.
+pub const SWITCH_P: f64 = 0.01;
+pub const SWITCH_P_OPEN: f64 = 0.05;
+pub const REGIME_GAP: f64 = 1.386;
+pub const KAPPA: f64 = 0.15;
+/// How fast a forecast's pace returns to the stock's usual pace, a trading day (a half-life of about a week).
+pub const REVERT: f64 = 0.13;
+/// How much the stock's moves lean against its pace's (the leverage effect: prices fall as volatility rises).
+pub const LEVERAGE: f64 = -0.5;
 
 // ------------------------------------------------------------------------------- the engine's run
 thread_local! {
@@ -807,6 +960,15 @@ pub fn run(m: &rp::Market, snapshots: &Value, bars: &Value, trades: &Value, want
     STATE.with(|s| update(&mut s.borrow_mut(), obs, want, &spots, now))
 }
 
+/// How each of ``syms``' quotes move, from its filter: its half spread (dollars) and the standard deviation of a
+/// quote's surprise (in volatility). Only contracts with a quote taken in.
+pub fn quoting(syms: &[String]) -> HashMap<String, (f64, f64)> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        syms.iter().filter_map(|k| s.get(k).filter(|e| e.tq > 0 && e.hs > 0.0).map(|e| (k.clone(), (e.hs, e.wv.max(0.0).sqrt())))).collect()
+    })
+}
+
 /// The Strategy explorer's request: {now: ms, spots: {underlying: price}, quotes: [[contract, bid, ask, time, stock
 /// price]], trades: [[contract, price, time, stock price then]], want: [contract], kf: saved filters}. The
 /// measurements go into the filters (this page's own, merged with ``kf``); the answer is {est: {contract: [iv,
@@ -863,7 +1025,7 @@ mod tests {
         let t0 = from_ny(date_ymd(2026, 12, 1), 10, 0, 0);
         let mut st = State::new();
         let s = sym(100.0, 'C');
-        let mk = |m: i64, iv: f64, sd: f64| Obs { sym: s.clone(), t: ms(&(t0 + Duration::minutes(m))), iv, r: sd * sd, kind: Kind::Quote };
+        let mk = |m: i64, iv: f64, sd: f64| Obs { sym: s.clone(), t: ms(&(t0 + Duration::minutes(m))), iv, r: sd * sd, half: 0.0, kind: Kind::Quote };
         apply(&mut st, vec![mk(0, 0.30, 0.005), mk(1, 0.50, 0.10), mk(2, 0.30, 0.005)]);
         let e = st[&s];
         assert!((e.iv - 0.30).abs() < 0.01, "{}", e.iv);
@@ -883,12 +1045,12 @@ mod tests {
         let mut obs = vec![];
         for d in 1..=4u32 {
             for h in 10..16 {
-                obs.push(Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 11, d + 1), h, 0, 0)), iv: 0.40, r: 0.05f64.powi(2), kind: Kind::Quote });
+                obs.push(Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 11, d + 1), h, 0, 0)), iv: 0.40, r: 0.05f64.powi(2), half: 0.0, kind: Kind::Quote });
             }
         }
         let mut st = State::new();
         apply(&mut st, obs);
-        let crush: Vec<Obs> = (0..3).map(|m| Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 11, 6), 9, 31 + m, 0)), iv: 0.25, r: 0.05f64.powi(2), kind: Kind::Quote }).collect();
+        let crush: Vec<Obs> = (0..3).map(|m| Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 11, 6), 9, 31 + m, 0)), iv: 0.25, r: 0.05f64.powi(2), half: 0.0, kind: Kind::Quote }).collect();
         apply(&mut st, crush.clone());
         let jumped = st[&s].iv;
         assert!(jumped < 0.31, "{}", jumped);
@@ -900,8 +1062,8 @@ mod tests {
         assert!(x.0 > jumped + 0.03, "{} vs {}", x.0, jumped);
         // ordinary noise around a level barely moves it
         let mut st2 = State::new();
-        apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 0, 0)), iv: 0.30, r: 1e-4, kind: Kind::Quote }]);
-        apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 1, 0)), iv: 0.33, r: 0.05f64.powi(2), kind: Kind::Quote }]);
+        apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 0, 0)), iv: 0.30, r: 1e-4, half: 0.0, kind: Kind::Quote }]);
+        apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 1, 0)), iv: 0.33, r: 0.05f64.powi(2), half: 0.0, kind: Kind::Quote }]);
         assert!((st2[&s].iv - 0.30).abs() < 0.005, "{}", st2[&s].iv);
     }
 
@@ -912,12 +1074,12 @@ mod tests {
         let syms: Vec<String> = ks.iter().map(|k| sym(*k, 'C')).collect();
         let spots: HashMap<String, f64> = [("XYZ".to_string(), 100.0)].into();
         let mut st = State::new();
-        let first: Vec<Obs> = syms.iter().map(|s| Obs { sym: s.clone(), t: ms(&t0), iv: 0.30, r: 0.01f64.powi(2), kind: Kind::Quote }).collect();
+        let first: Vec<Obs> = syms.iter().map(|s| Obs { sym: s.clone(), t: ms(&t0), iv: 0.30, r: 0.01f64.powi(2), half: 0.0, kind: Kind::Quote }).collect();
         let before = update(&mut st, first, &syms, &spots, &t0);
         assert!((before[&syms[1]].0 - 0.30).abs() < 0.02, "{:?}", before);
         // one tight quote at the middle strike, higher: its neighbors follow it part of the way, the far ones less
         let t1 = t0 + Duration::minutes(5);
-        let after = update(&mut st, vec![Obs { sym: syms[2].clone(), t: ms(&t1), iv: 0.36, r: 0.003f64.powi(2), kind: Kind::Quote }], &syms, &spots, &t1);
+        let after = update(&mut st, vec![Obs { sym: syms[2].clone(), t: ms(&t1), iv: 0.36, r: 0.003f64.powi(2), half: 0.0, kind: Kind::Quote }], &syms, &spots, &t1);
         let up = |i: usize| after[&syms[i]].0 - before[&syms[i]].0;
         assert!(up(2) > 0.03, "{:?}", after);
         assert!(up(1) > 0.01 && up(3) > 0.01, "{:?}", after);
@@ -925,6 +1087,52 @@ mod tests {
         // and they stay moved: asking again with nothing new gives the same
         let again = update(&mut st, vec![], &syms, &spots, &t1);
         assert!((again[&syms[1]].0 - after[&syms[1]].0).abs() < 1e-12);
+    }
+
+    /// 5-minute bars over the trading days of November 2026 from the 3rd, each day at ``vol(day index)``
+    fn bars_at(vol: impl Fn(usize, usize) -> f64, last_bars: usize) -> Value {
+        let mut bars = vec![];
+        let mut p = 100.0;
+        let mut sign = 1.0;
+        let days: Vec<_> = (1..=12u32).map(|d| date_ymd(2026, 11, d + 2)).filter(|d| rp::is_trading_day(*d)).collect();
+        for (k, day) in days.iter().enumerate() {
+            let n = if k + 1 == days.len() { last_bars } else { 78 };
+            for i in 0..n {
+                let sd = vol(k, days.len()) / (78.0 * 252.0f64).sqrt();
+                let t = from_ny(*day, 9, 30, 0) + Duration::minutes(5 * i as i64);
+                p *= (sign * sd).exp();
+                sign = -sign;
+                bars.push(json!({"t": t.to_rfc3339(), "c": p}));
+            }
+        }
+        Value::Array(bars)
+    }
+
+    #[test]
+    fn regime_tells_calm_from_volatile() {
+        let calm = pace(&bars_at(|_, _| 0.2, 78)).unwrap();
+        assert!(calm.volatile.unwrap() < 0.3, "{:?}", calm.volatile);
+        // the last two sessions at three times the pace
+        let wild = pace(&bars_at(|k, n| if k + 2 >= n { 0.6 } else { 0.2 }, 78)).unwrap();
+        assert!(wild.volatile.unwrap() > 0.7, "{:?}", wild.volatile);
+    }
+
+    #[test]
+    fn moves_are_fat_tailed() {
+        let p = pace(&bars_at(|_, _| 0.25, 78)).unwrap();
+        let m = p.moves(20.0, 20_000, 7);
+        let n = m.len() as f64;
+        let mean = m.iter().sum::<f64>() / n;
+        let sd = (m.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
+        let kurt = m.iter().map(|x| ((x - mean) / sd).powi(4)).sum::<f64>() / n;
+        let skew = m.iter().map(|x| ((x - mean) / sd).powi(3)).sum::<f64>() / n;
+        // about the filtered volatility over 20 sessions, with fatter tails than a normal's 3 and a lean down
+        assert!((sd / (0.25 * (20.0f64 / 252.0).sqrt()) - 1.0).abs() < 0.1, "{}", sd);
+        assert!(kurt > 3.2, "{}", kurt);
+        assert!(skew < 0.0, "{}", skew);
+        // without drift: the mean price is today's
+        assert!((m.iter().map(|x| x.exp()).sum::<f64>() / n - 1.0).abs() < 1e-9);
+        assert!(m.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]

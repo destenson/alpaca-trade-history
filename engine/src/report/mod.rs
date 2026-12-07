@@ -841,9 +841,11 @@ impl<'a> Report<'a> {
             let trades = serde_json::Value::Object(trades);
             m.trade_iv = rp::trade_ivs(&m, bars, &trades, &want);
             m.kf = crate::kalman::run(&m, &a.bundle.option_snapshots, bars, &trades, &want, &self.now);
+            m.kf_quote = crate::kalman::quoting(&want);
             m.kalman = self.kalman;
             for u in m.underlyings.values_mut() {
-                u.kf_vol = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::stock_vol_of(&u.symbol, b));
+                u.pace = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::pace_of(&u.symbol, b));
+                u.kf_vol = u.pace.as_ref().map(|p| (p.vol, p.rel));
                 if self.kalman {
                     u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);
                 }

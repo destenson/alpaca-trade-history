@@ -165,6 +165,8 @@ pub struct Underlying {
     pub realized_vol: Option<f64>,
     /// the stock's volatility from its bars through a Kalman filter (volatility, relative standard error)
     pub kf_vol: Option<(f64, f64)>,
+    /// the same filter's whole answer: its particles, for the fat-tailed moves (see ``kalman::Pace``)
+    pub pace: Option<std::rc::Rc<crate::kalman::Pace>>,
 }
 
 impl Underlying {
@@ -211,11 +213,15 @@ pub struct Market {
     /// the re-pricing legs while the market is closed
     pub trade_iv: HashMap<String, (f64, &'static str)>,
     /// the header's Model setting at Kalman filter: the model prices use each contract's filtered volatility
-    /// (``kf``) in place of its last trade's, and the chance of filling simulates the stock at its filtered
-    /// volatility (``Underlying::kf_vol``)
+    /// (``kf``) in place of its last trade's; the chance of filling simulates the stock at its filtered pace
+    /// (``Underlying::pace``), its fat-tailed moves, and fills when the order's natural price, as its quotes move
+    /// (``kf_quote``), reaches the limit; and the chance of profit takes the same fat-tailed moves
     pub kalman: bool,
     /// each contract's volatility from the Kalman filters (see ``kalman``) and its standard error
     pub kf: HashMap<String, (f64, f64)>,
+    /// how each contract's quotes move (see ``kalman::Track``): its half spread (dollars) and how far a quote's mid
+    /// strays from the filter (standard deviation, in volatility)
+    pub kf_quote: HashMap<String, (f64, f64)>,
 }
 
 impl Market {
@@ -313,7 +319,7 @@ pub fn market_state(
         }
         out.insert(sym, u);
     }
-    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new(), kalman: false, kf: HashMap::new() }
+    Market { is_open, pricing: Pricing::Auto, asof: now, valuation, underlyings: out, trade_iv: HashMap::new(), kalman: false, kf: HashMap::new(), kf_quote: HashMap::new() }
 }
 
 // --------------------------------------------------------------------------------------- legs

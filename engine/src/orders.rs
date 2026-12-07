@@ -253,12 +253,22 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
 }
 
 // --------------------------------------------------------------------------------- evaluation
-fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>) -> Option<f64> {
-    let iv = iv.filter(|v| *v != 0.0 && !v.is_nan())?;
+/// How many of the stock's fat-tailed moves the chance of profit counts over (at Model: Kalman filter).
+const POP_DRAWS: usize = 4000;
+/// The chance of profit at ``expiry``: lognormal at ``iv``, no drift; or with ``pace`` (Model: Kalman filter), the
+/// share of the stock's fat-tailed moves to then (``kalman::Pace::moves``) that end in profit.
+fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>) -> Option<f64> {
     let expiry = expiry?;
     if spot == 0.0 {
         return None;
     }
+    if let Some(p) = pace {
+        let days = crate::fillodds::sessions_until(&crate::util::from_ny(today, 12, 0, 0), expiry).saturating_sub(1) as f64 + 0.5;
+        let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * m.exp()).collect();
+        let y = payoff_curves(legs, spot, today, 0.0, 0.0, &xs).expiry;
+        return Some(y.iter().filter(|v| **v > 0.0).count() as f64 / xs.len() as f64);
+    }
+    let iv = iv.filter(|v| *v != 0.0 && !v.is_nan())?;
     let t = ((expiry - today).num_days().max(0)) as f64 / 365.0 + 0.5 / 365.0;
     let s = iv * t.sqrt();
     let xs: Vec<f64> = linspace(-6.0 * s, 6.0 * s, 2401).iter().map(|z| spot * z.exp()).collect();
@@ -502,7 +512,8 @@ pub fn evaluate(
             }
         }
         let iv = if ivs.is_empty() { mu.and_then(|u| u.realized_vol) } else { Some(util::mean(&ivs)) };
-        po.pop = pop(&legs_in(&ur), spot, today, po.expiry, iv);
+        let pace = market.filter(|m| m.kalman).and(mu).and_then(|u| u.pace.clone());
+        po.pop = pop(&legs_in(&ur), spot, today, po.expiry, iv, pace.as_deref());
         let mut curves = OrderCurves { x: g.curve_x.clone(), expiry: g.curve_expiry.clone(), today: g.curve_today.clone(), ..Default::default() };
         let mut models = HashMap::new();
         if let Some(m) = market.filter(|m| m.underlyings.contains_key(&po.underlying) && !po.unpriced()) {

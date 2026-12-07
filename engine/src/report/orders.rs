@@ -219,6 +219,9 @@ impl<'a> Report<'a> {
         }
         let priced: Vec<usize> = (0..opening.len()).filter(|&i| opening[i].curves.is_some()).collect();
         let w = when(&market);
+        // at Model: Kalman filter, how the chance of profit and of filling are worked out (see ``rp::Market::kalman``)
+        let kf_pop = if market.kalman { " At Model: Kalman filter, for an underlying with recent 5-minute prices, the chance of profit is instead the share of its simulated moves that end in profit: fat-tailed, from its filtered pace, which can drift and jump, with moves that lean against rises in volatility." } else { "" };
+        let kf_fill = if market.kalman { " At Model: Kalman filter the stock follows its filtered pace instead (each path its own, drifting and jumping, so moves are fat-tailed), and an order counts as filled when its natural price reaches your limit: the estimated value plus the legs' half spreads, with each check's quote surprise drawn from how far the legs' quotes have strayed from their filters." } else { "" };
 
         // ---- tiles
         let net: f64 = opening.iter().filter_map(|o| o.net.map(|n| n * o.units * o.mult())).sum();
@@ -317,7 +320,7 @@ impl<'a> Report<'a> {
                 "xaxis2": {"overlaying": "x", "side": "top", "range": [0, 1], "tickformat": ".0%", "showgrid": false, "title": {"text": "chance"}},
                 "legend": {"orientation": "h", "y": -0.12, "yanchor": "top"}, "showlegend": true}),
                 (34 * priced.len() as i64 + 120).max(280), "", "Risk and reward if each order fills",
-                "At your limit price, held to expiration, fees excluded. Undefined-risk sides are left off the bars (see the table). Top axis, market-implied estimates rather than forecasts: ◆ chance of profit at expiration (from the legs' implied vol, lognormal, no drift; at the model, their last trades' IV); ○ chance the order fills (before it expires; this session for DAY orders). ★ on the dollar axis: expected profit, a rough guide = chance of filling × chance of profit × max profit.", true));
+                &format!("At your limit price, held to expiration, fees excluded. Undefined-risk sides are left off the bars (see the table). Top axis, market-implied estimates rather than forecasts: ◆ chance of profit at expiration (from the legs' implied vol, lognormal, no drift; at the model, their last trades' IV); ○ chance the order fills (before it expires; this session for DAY orders). ★ on the dollar axis: expected profit, a rough guide = chance of filling × chance of profit × max profit.{}", kf_pop), true));
         }
 
         // ---- tables: what you pay (entry) and what you can make (if filled); a few columns in both
@@ -403,7 +406,8 @@ impl<'a> Report<'a> {
             table(&entry, "t_orders", &[edge_col.as_str(), "Edge vs est."])
         ));
         parts.push(format!(
-            "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (lognormal at the legs' IV, no drift; at the model, the IV of each leg's last trade, as the header's Pricing says). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide. {}{}</p>{}</figure>",
+            "<figure class=\"card wide\"><h3>If filled: payoff and odds</h3><p class=\"sub\">Each order held to expiration after filling at your limit, fees excluded. <b>Prob. profit</b> is the market-implied chance the underlying finishes past breakeven at the first expiry (lognormal at the legs' IV, no drift; at the model, the IV of each leg's last trade, as the header's Pricing says). <b>Fill</b> is the chance it fills, from the Chance of filling simulation (before the order expires; this session for DAY orders); <b>Exp. profit</b> = Fill × Prob. profit × Max profit, a rough guide.{} {}{}</p>{}</figure>",
+            kf_pop,
             if opening.iter().any(|o| o.no_market) { "A dotted underline on a strategy means a note: hover it. " } else { "" },
             legs_note,
             table(&payoff, "t_payoff", &[])
@@ -485,7 +489,8 @@ impl<'a> Report<'a> {
         }
         if !ft.rows.is_empty() {
             parts.push(format!(
-                "<figure class=\"card wide\" id=\"fillodds\"><h3>Chance of filling</h3><p class=\"sub\">Chance the estimated value of each order reaches your limit within the next 1, 2, 3, 5 and 8 trading sessions (DAY orders only have the session they live for). GTC orders also show the chance before they expire: the first option expiration, or Alpaca's 90-day GTC limit. Simulated from the re-pricing price at the legs' implied volatility, re-pricing the spread every half hour of trading; it measures the fair value touching your limit, so treat it as a guide: actual fills also depend on the bid/ask and market makers.</p>{}</figure>",
+                "<figure class=\"card wide\" id=\"fillodds\"><h3>Chance of filling</h3><p class=\"sub\">Chance the estimated value of each order reaches your limit within the next 1, 2, 3, 5 and 8 trading sessions (DAY orders only have the session they live for). GTC orders also show the chance before they expire: the first option expiration, or Alpaca's 90-day GTC limit. Simulated from the re-pricing price at the legs' implied volatility, re-pricing the spread every half hour of trading; it measures the fair value touching your limit, so treat it as a guide: actual fills also depend on the bid/ask and market makers.{}</p>{}</figure>",
+                kf_fill,
                 table(&ft, "t_fill", &[])
             ));
         }

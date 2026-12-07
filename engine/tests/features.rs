@@ -714,3 +714,26 @@ fn equity_stays_on_alpaca_without_unadjusted_closes() {
     let a = analyze(&fair_bundle(false), &[]);
     assert!(a.equity.as_ref().unwrap().equity.iter().all(|v| approx(*v, 9000.0)));
 }
+
+#[test]
+fn fill_odds_at_kalman_follow_the_quotes_and_the_pace() {
+    let lim = |o: &O::PendingOrder| (o.est_open.unwrap() * 0.85 * 100.0).round() / 100.0;
+    let (o0, _) = zs_order(&zs_bundle(1.0, "gtc"));
+    let (o, mut m) = zs_order(&zs_bundle(lim(&o0), "gtc"));
+    let plain = fill_odds(&o, &m, 0.0).unwrap().expiry.unwrap();
+    m.kalman = true;
+    // without the legs' quotes in the filters or bars for the stock, the same as before
+    assert_eq!(fill_odds(&o, &m, 0.0).unwrap().expiry.unwrap(), plain);
+    // wide spreads on the legs: the natural price has further to go, so it fills less often
+    for l in &o.legs {
+        m.kf_quote.insert(l.symbol.clone(), (0.4, 0.0));
+    }
+    let wide = fill_odds(&o, &m, 0.0).unwrap().expiry.unwrap();
+    assert!(wide < plain, "{wide} vs {plain}");
+    // and the stock's pace from its bars: still a probability, worked out the same way each time
+    m.underlyings.get_mut("ZS").unwrap().pace = alpaca_engine::kalman::pace(&zigzag_bars(&["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20"])).map(std::rc::Rc::new);
+    assert!(m.underlyings["ZS"].pace.is_some());
+    let a = fill_odds(&o, &m, 0.0).unwrap();
+    assert!((0.0..=1.0).contains(&a.expiry.unwrap()));
+    assert_eq!(fill_odds(&o, &m, 0.0).unwrap().expiry, a.expiry);
+}
