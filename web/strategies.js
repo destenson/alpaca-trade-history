@@ -1507,8 +1507,8 @@ export function initStrategies(loadScript, acct) {
   // the stock's price at expiration as a cloud across prices: stacked bands between the quantiles of its moves `qs`
   // (see moveCdf) that a bell curve has at 2, 1.75, … 0.25 standard deviations, each faint like the cloud's, so the
   // shading is densest where it most likely finishes; behind the curves, in the legend once
+  const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
   function xcloud(qs, spot, col) {
-    const phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2));
     return [2, 1.75, 1.5, 1.25, 1, 0.75, 0.5, 0.25].map((z, i) => {
       const lo = moveAt(qs, spot, phi(-z)), hi = moveAt(qs, spot, phi(z));
       return { type: 'rect', xref: 'x', yref: 'paper', x0: lo, x1: hi, y0: 0, y1: 1, layer: 'below', editable: false, fillcolor: col, opacity: 0.06, line: { width: 0 },
@@ -1544,6 +1544,13 @@ export function initStrategies(loadScript, acct) {
     let lo = Math.min(...pts), hi = Math.max(...pts);
     const pad = Math.max((hi - lo) * 0.6, (st.spot || hi) * 0.08);
     lo = Math.max(0, lo - pad); hi += pad;
+    // at Model: Kalman filter, where the stock is likely to finish by expiration (its fat-tailed moves, see kf.pace),
+    // shaded below: the view widens to take in all of it, out to the same reach as ±2σ
+    const mq = model.mode === 'kalman' && st.spot ? kf.pace[st.und]?.moves?.[st.exp] : null;
+    if (mq?.length > 1) {
+      const [a, b] = [moveAt(mq, st.spot, phi(-2)), moveAt(mq, st.spot, phi(2))], m = (b - a) * 0.03;
+      lo = Math.max(0, Math.min(lo, a - m)); hi = Math.max(hi, b + m);
+    }
     const xs = [];
     for (let i = 0; i <= 400; i++) xs.push(lo + (hi - lo) * i / 400);
     for (const k of ks) if (k > lo && k < hi) xs.push(k);
@@ -1574,9 +1581,7 @@ export function initStrategies(loadScript, acct) {
     }
     if (s0.be.length) data.push({ x: s0.be, y: s0.be.map(() => 0), mode: 'markers', name: 'Breakeven', marker: { color: c.ink, size: 10, line: { width: 2 }, symbol: 'circle-open' }, hovertemplate: 'breakeven $%{x:.2f}<extra></extra>' });
     const shapes = [];
-    // at Model: Kalman filter, where the stock is likely to finish by expiration: its fat-tailed moves (see
-    // kf.pace) shaded across prices as the model's cloud is (see cloud), out to the same reach as ±2σ
-    const mq = model.mode === 'kalman' && st.spot ? kf.pace[st.und]?.moves?.[st.exp] : null;
+    // ... shaded across prices as the model's cloud is (see cloud)
     if (mq?.length > 1) shapes.push(...xcloud(mq, st.spot, c.s3));
     // the current price is part of the day: an overnight print outside the range widens it
     if (st.range) shapes.push(rangeShape(st.spot > 0 ? [Math.min(st.range[0], st.spot), Math.max(st.range[1], st.spot)] : st.range, c.muted));
