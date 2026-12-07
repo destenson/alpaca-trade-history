@@ -797,13 +797,30 @@ export function initStrategies(loadScript, acct) {
     const ok = await Promise.all(syms.map(optionable));
     return syms.filter((_, i) => ok[i]);
   }
-  // The most active options underlyings (Cboe's list, saved with each deployment), top 50 by volume, those held left out.
-  let activeList;
+  // Whether Alpaca trades options on a symbol: its asset record (looked up once per page and shared with the name
+  // tooltips) is active and tradable and has options. Index option roots and other symbols Alpaca doesn't list fail it.
+  // Without an account to ask, every symbol passes.
+  function tradesOptions(sym) {
+    if (!acct.api()) return Promise.resolve(true);
+    return asset(sym).then((a) => a?.status === 'active' && a.tradable === true && Array.isArray(a.attributes) && a.attributes.includes('has_options'));
+  }
+  // The most active options underlyings (Cboe's list, saved with each deployment), top 50 by volume, those held and
+  // those whose options Alpaca can't trade left out.
+  let activeList, activeRun = 0;
   function fillActive(held) {
     activeList ||= fetch('active.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-    return activeList.then((a) => {
+    const run = ++activeRun;
+    return activeList.then(async (a) => {
       const skip = new Set(held);
-      const syms = (Array.isArray(a?.symbols) ? a.symbols : []).filter((x) => TICKER.test(x?.symbol || '') && !skip.has(x.symbol)).slice(0, 50);
+      const all = (Array.isArray(a?.symbols) ? a.symbols : []).filter((x) => TICKER.test(x?.symbol || '') && !skip.has(x.symbol));
+      const syms = [];
+      for (let i = 0; i < all.length && syms.length < 50;) {
+        const batch = all.slice(i, i + 50 - syms.length);
+        i += batch.length;
+        const ok = await Promise.all(batch.map((x) => tradesOptions(x.symbol)));
+        syms.push(...batch.filter((_, j) => ok[j]));
+      }
+      if (run !== activeRun) return;   // a newer fill started meanwhile
       const when = a?.date ? new Date(a.date).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
       $('sActive').replaceChildren(...syms.map(({ symbol: s, volume }) => {
         const b = el('button', { type: 'button', class: 'chip small', text: s });
