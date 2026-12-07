@@ -750,12 +750,7 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
     }
     tradesAt = now;
   }
-  // The bars are only read at the trades' minutes (the stock's price when each traded): after the first download
-  // they're downloaded again (at most once a minute) only while a trade's minute isn't final in them yet (the full
-  // feed's latest 16 minutes come from IEX or are missing).
-  const tradeTimes = [...Object.values(trades).map((x) => x.t), ...optSyms.map((x) => snaps?.[x]?.latestTrade?.t)];
-  const newest = Math.max(0, ...tradeTimes.map((t) => Date.parse(t || '') || 0));
-  const needBars = !same || (!p.complete && now - p.barsAt >= 60e3 && newest >= p.barsAt - SIP_DELAY_MS - 60e3);
+  const needBars = !same || (!p.complete && now - p.barsAt >= 60e3);
   if (!needBars && !needTrades) return p;
   if (!open && needBars && !needTrades) closedStep();
   let bars = same ? p.bars : {}, complete = same ? p.complete : false, barsAt = same ? p.barsAt : 0;
@@ -800,22 +795,27 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const orderUnds = [...orderOpts].map((s) => OCC.exec(s)[1]);
   const openOpts = [...new Set([...positions.filter((p) => p.asset_class === 'us_option').map((p) => p.symbol), ...orderOpts])];
   const rpUnds = [...new Set([...orderUnds, ...openOpts.map((s) => OCC.exec(s)[1])])].sort();
-  let clock = null;
-  try { clock = await api.clock(); } catch (_) { clock = rpUnds.length ? prev?.clock || null : null; }
-  // Option quotes don't change while the options market is closed: once the session's closing quotes are in
-  // (option_quotes_final names the next open they hold until), only contracts not seen before are downloaded.
-  const final = optionQuotesFinal(clock, prev);
-  let option_snapshots = {};
-  if (openOpts.length) {
-    const have = final ? prev.option_snapshots || {} : {};
-    const need = openOpts.filter((s) => !have[s]);
-    for (const s of openOpts) if (have[s]) option_snapshots[s] = have[s];
-    if (need.length) {
-      step(final ? `Market closed: loading quotes and Greeks for ${need.length} new option contracts…`
-        : `Loading quotes and Greeks for ${need.length} option contracts (positions + open orders)…`);
-      Object.assign(option_snapshots, await api.optionSnapshots(need));
+  // The clock and option quotes, and the stock prices and snapshots, don't depend on each other: both are downloaded
+  // at the same time, and so are the model prices' data and the day ranges after them.
+  const options = async () => {
+    let clock = null;
+    try { clock = await api.clock(); } catch (_) { clock = rpUnds.length ? prev?.clock || null : null; }
+    // Option quotes don't change while the options market is closed: once the session's closing quotes are in
+    // (option_quotes_final names the next open they hold until), only contracts not seen before are downloaded.
+    const final = optionQuotesFinal(clock, prev);
+    const option_snapshots = {};
+    if (openOpts.length) {
+      const have = final ? prev.option_snapshots || {} : {};
+      const need = openOpts.filter((s) => !have[s]);
+      for (const s of openOpts) if (have[s]) option_snapshots[s] = have[s];
+      if (need.length) {
+        step(final ? `Market closed: loading quotes and Greeks for ${need.length} new option contracts…`
+          : `Loading quotes and Greeks for ${need.length} option contracts (positions + open orders)…`);
+        Object.assign(option_snapshots, await api.optionSnapshots(need));
+      }
     }
-  }
+    return { clock, final, option_snapshots };
+  };
   // stock order symbols with no price history (never traded), for the Orders tab's Price now
   const orderStocks = orders.filter((o) => o.symbol && !OCC.test(o.symbol) && !(o.legs || []).some((l) => OCC.test(l.symbol || '')) && !bars[o.symbol]).map((o) => o.symbol);
   const missing = [...new Set([...unds.filter((s) => !bars[s]), ...orderUnds, ...orderStocks])];
@@ -823,36 +823,41 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   // begun (5 minutes in) are kept until it ends, and only symbols not seen yet are downloaded
   const now = Date.now();
   const quiet = !stockSessionLive(new Date(now)) && prev?.stocks_quiet_at && now - prev.stocks_quiet_at < 2 * 864e5 ? prev : null;
-  const havePx = quiet?.prices || {};
-  const needPx = missing.filter((s) => !(s in havePx));
-  const haveSnap = quiet?.stock_snapshots || {};
-  const needSnap = rpUnds.filter((u) => !haveSnap.default?.[u]);
-  // the prices and the underlyings' snapshots are the same kind of download: one request for both
-  if (needPx.length && needSnap.length) await api.stockSnapshots([...new Set([...needSnap, ...needPx])]);
-  const prices = { ...Object.fromEntries(missing.filter((s) => s in havePx).map((s) => [s, havePx[s]])),
-    ...(needPx.length ? await api.latestPrices(needPx) : {}) };
-  let stock_snapshots = {};
-  if (rpUnds.length) {
-    const pick = (book) => Object.fromEntries(rpUnds.filter((u) => book?.[u]).map((u) => [u, book[u]]));
-    stock_snapshots = { default: pick(haveSnap.default) };
-    if (haveSnap.overnight) stock_snapshots.overnight = pick(haveSnap.overnight);
-  }
-  if (needSnap.length) {
-    step('Checking after-hours and overnight prices for option underlyings…');
-    const [dflt, night] = await Promise.all([api.stockSnapshots(needSnap), api.stockSnapshots(needSnap, 'overnight')]);
-    Object.assign(stock_snapshots.default, dflt);
-    if (Object.keys(night).length) stock_snapshots.overnight = { ...(stock_snapshots.overnight || {}), ...night };
-  }
-  const last_trades = await lastTradeData(api, clock, openOpts, prev, option_snapshots);
-  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades, option_quotes_final: final || closingQuotesFrom(clock),
+  const stocks = async () => {
+    const havePx = quiet?.prices || {};
+    const needPx = missing.filter((s) => !(s in havePx));
+    const haveSnap = quiet?.stock_snapshots || {};
+    const needSnap = rpUnds.filter((u) => !haveSnap.default?.[u]);
+    // the prices and the underlyings' snapshots are the same kind of download: one request for both, and the
+    // overnight feed's beside it
+    const night = needSnap.length ? api.stockSnapshots(needSnap, 'overnight') : null;
+    if (needPx.length && needSnap.length) await api.stockSnapshots([...new Set([...needSnap, ...needPx])]);
+    const prices = { ...Object.fromEntries(missing.filter((s) => s in havePx).map((s) => [s, havePx[s]])),
+      ...(needPx.length ? await api.latestPrices(needPx) : {}) };
+    let stock_snapshots = {};
+    if (rpUnds.length) {
+      const pick = (book) => Object.fromEntries(rpUnds.filter((u) => book?.[u]).map((u) => [u, book[u]]));
+      stock_snapshots = { default: pick(haveSnap.default) };
+      if (haveSnap.overnight) stock_snapshots.overnight = pick(haveSnap.overnight);
+    }
+    if (needSnap.length) {
+      step('Checking after-hours and overnight prices for option underlyings…');
+      const [dflt, nightSnaps] = await Promise.all([api.stockSnapshots(needSnap), night]);
+      Object.assign(stock_snapshots.default, dflt);
+      if (Object.keys(nightSnaps).length) stock_snapshots.overnight = { ...(stock_snapshots.overnight || {}), ...nightSnaps };
+    }
+    return { prices, stock_snapshots };
+  };
+  const [{ clock, final, option_snapshots }, { prices, stock_snapshots }] = await Promise.all([options(), stocks()]);
+  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades: null, option_quotes_final: final || closingQuotesFrom(clock),
     stocks_quiet_at: quiet ? quiet.stocks_quiet_at : !stockSessionLive(new Date(now - 5 * 6e4)) && !stockSessionLive(new Date(now)) ? now : null };
-  await addDayRanges(api, out, prev, rpUnds);
+  [out.last_trades] = await Promise.all([lastTradeData(api, clock, openOpts, prev, option_snapshots), addDayRanges(api, out, prev, rpUnds)]);
   return out;
 }
 
 // The option underlyings' range over the last day (the latest trading day's sessions, overnight from 20:00 the
 // evening before included, plus the current one while it trades), shaded on the P&L charts: b.day_range = {underlying: [low, high]}. The sessions' 5-minute
-// bars (b.session_days) are downloaded again once a new 5-minute bar has begun, and only while they can still change.
+// bars (b.session_days) are downloaded again at most once a minute, and only while they can still change.
 async function addDayRanges(api, b, prev, unds) {
   const key = JSON.stringify(unds);
   // (session_days: trading days with the overnight session; the older session_hilo, 4:00 to 20:00 days, is left to
@@ -861,9 +866,7 @@ async function addDayRanges(api, b, prev, unds) {
   // bars fetched once no stock session trades (Friday 20:00 to Sunday 20:00, holidays) are complete until one does
   const settled = p && data.stocksSettled(p.at, now);
   let hl = p;
-  // a new download only once a new 5-minute bar has begun (the snapshots' prints and minute bars cover the current one)
-  const sameBar = p && Math.floor(now / 3e5) === Math.floor(p.at / 3e5);
-  if (unds.length && !(p && p.key === key && (settled || sameBar))) {
+    if (unds.length && !(p && p.key === key && (settled || now - p.at < 60e3))) {
     try {
       // after the first download, only the bars since the last one (less the 16 minutes free plans can't see yet),
       // widening each day's saved range
@@ -1246,9 +1249,7 @@ let lastFocusCheck = 0;
 window.addEventListener('focus', () => {
   if ($('result').hidden || Date.now() - lastFocusCheck < 30e3) return;
   lastFocusCheck = Date.now();
-  // the page stayed visible behind the other window: its live updates kept running, so they already have what a
-  // refresh would bring (positions, orders and quotes)
-  checkForUpdate().then((upd) => { if (!upd && !(Date.now() - lastLiveAt < 2 * LIVE_EVERY)) autoRefresh(); });
+  checkForUpdate().then((upd) => { if (!upd) autoRefresh(); });
 });
 let refreshing = false;
 // The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh
