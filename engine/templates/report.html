@@ -246,6 +246,17 @@ function draw(id) {
   Plotly.react(el, resolve(spec.data), layoutFor(spec), { displaylogo: false, responsive: true,
     modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'] });
   drawn.add(id);
+  if (!el.aaShade && el.on) { el.aaShade = true; el.on('plotly_afterplot', () => syncShade(el)); }
+}
+// after each redraw (a legend click among them): Plotly shows or hides only the price shading's band that is in the
+// legend, so the rest of its bands (see xcloud_shapes) follow it, as in the Strategy explorer
+function syncShade(el) {
+  const sh = el.layout?.shapes || [], upd = {};
+  for (const lead of sh.filter((s) => /^xcloud/.test(s.legendgroup || '') && s.showlegend)) {
+    const v = lead.visible ?? true;
+    sh.forEach((s, j) => { if (s.legendgroup === lead.legendgroup && s !== lead && (s.visible ?? true) !== v) upd[`shapes[${j}].visible`] = v; });
+  }
+  if (Object.keys(upd).length) Plotly.relayout(el, upd);
 }
 // the forecasts' "Include open trades" checkbox: the account's forecast with its open trades (traces tagged
 // fc:open) or from its own past returns (fc:hist); one setting for every chart, kept on this device
@@ -474,6 +485,12 @@ on(window, 'popstate', (e) => {
       const at = pnl(v.order, S, shift);
       if (v.t_mark !== null) { spec.data[v.t_mark].x = [S]; spec.data[v.t_mark].y = [r2(at)]; }
       spec.layout.shapes[0].x0 = spec.layout.shapes[0].x1 = S;
+      // the stock's price at expiration (Model: Kalman filter, see xcloud_shapes) moves with the price it starts from
+      if (v.t_xc != null) {
+        const sh = spec.layout.shapes.slice(v.t_xc);
+        v.xc0 ??= sh.map((s) => [s.x0, s.x1]);
+        sh.forEach((s, i) => { s.x0 = v.xc0[i][0] * S / v.sp; s.x1 = v.xc0[i][1] * S / v.sp; });
+      }
       spec.layout.annotations[0].x = S;
       spec.layout.annotations[0].text = (Math.abs(move) >= 0.02 ? 'estimate at $' : 'spot $') + S.toFixed(2);
       const estTotal = at + v.order.cost;            // model value of the legs, $ (+ debit)

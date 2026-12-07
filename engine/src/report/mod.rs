@@ -648,6 +648,35 @@ pub fn day_range_shape(a: &Analysis, und: &str, spot: f64) -> Option<Value> {
         "name": format!("Last day's range ${}–${}", crate::util::commas(lo, 2), crate::util::commas(hi, 2))}))
 }
 
+/// The stock's price at expiration as a cloud across prices, like the Strategy explorer's (``xcloud`` in
+/// strategies.js): a band between the quantiles of its sorted log ``moves`` (``kalman::Pace::moves``) that a bell
+/// curve has at each of ``CLOUD_Z`` standard deviations, each faint, so the shading is densest where it most likely
+/// finishes; behind the curves, in the legend once (the report's script shows and hides the rest with it).
+/// ``when``: the time it shows, as the legend says it (e.g. "at expiration"); ``group``: its legend group, starting
+/// with ``xcloud``.
+pub fn xcloud_shapes(und: &str, when: &str, spot: f64, moves: &[f64], color: &str, group: &str) -> Vec<Value> {
+    let n = moves.len();
+    if n < 2 || !(spot > 0.0) {
+        return vec![];
+    }
+    let at = |p: f64| {
+        let u = (p * n as f64 - 0.5).clamp(0.0, (n - 1) as f64);
+        let (i, j) = (u.floor() as usize, (u.floor() as usize + 1).min(n - 1));
+        spot * (moves[i] + (moves[j] - moves[i]) * (u - i as f64)).exp()
+    };
+    let phi = |z: f64| 0.5 * (1.0 + util::erf(z / std::f64::consts::SQRT_2));
+    CLOUD_Z
+        .iter()
+        .enumerate()
+        .map(|(i, z)| {
+            let (lo, hi) = (at(phi(-z)), at(phi(*z)));
+            json!({"type": "rect", "xref": "x", "yref": "paper", "x0": jr(lo, 4), "x1": jr(hi, 4), "y0": 0, "y1": 1, "layer": "below",
+                "fillcolor": color, "opacity": 0.06, "line": {"width": 0}, "showlegend": i == 0, "legendgroup": group,
+                "name": format!("{} {}, model (±2σ ${}–${} shaded)", und, when, util::commas(lo, 2), util::commas(hi, 2))})
+        })
+        .collect()
+}
+
 pub fn dur(days: f64) -> String {
     if days.is_nan() {
         return "–".into();

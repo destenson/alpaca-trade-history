@@ -268,7 +268,7 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
 
 // --------------------------------------------------------------------------------- evaluation
 /// How many of the stock's fat-tailed moves the chance of profit counts over (at Model: Kalman filter).
-const POP_DRAWS: usize = 4000;
+pub const POP_DRAWS: usize = 4000;
 /// The chance of profit at ``expiry``: lognormal at ``iv``, no drift; or with ``pace`` (Model: Kalman filter), the
 /// share of the stock's fat-tailed moves to then (``kalman::Pace::moves``) that end in profit.
 fn pop(legs: &[LegIn], spot: f64, today: NaiveDate, expiry: Option<NaiveDate>, iv: Option<f64>, pace: Option<&crate::kalman::Pace>) -> Option<f64> {

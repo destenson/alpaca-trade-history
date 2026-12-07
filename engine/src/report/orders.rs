@@ -889,6 +889,25 @@ impl<'a> Report<'a> {
         if let Some(r) = super::day_range_shape(a, und, sp) {
             shapes.as_array_mut().unwrap().push(r);
         }
+        // at Model: Kalman filter, where the stock may be at the first expiration, shaded across prices from its
+        // fat-tailed moves (as the chance of profit takes them), like the Strategy explorer's; and while the market is
+        // closed, where it may open at the next open (the estimate's curve), from its moves over the first half hour
+        // of a session, which carries the gap since the last close in its filter (see ``kalman::half_hours``)
+        let mut t_xc = Value::Null;
+        if let Some(p) = market.underlyings.get(und).and_then(|u| u.pace.clone()).filter(|_| market.kalman) {
+            let mut xc = vec![];
+            if let Some(e) = exp_lbl {
+                let days = crate::fillodds::sessions_until(&util::from_ny(today, 12, 0, 0), e).saturating_sub(1) as f64 + 0.5;
+                xc.extend(super::xcloud_shapes(und, "at expiration", sp, &p.moves(days, O::POP_DRAWS, 1), "var:series-3", "xcloud"));
+            }
+            if !market.is_open && !no_market {
+                xc.extend(super::xcloud_shapes(und, "at next open", sp, &p.moves(1.0 / 13.0, O::POP_DRAWS, 2), S[0], "xcloud-open"));
+            }
+            if !xc.is_empty() {
+                t_xc = json!(shapes.as_array().unwrap().len());
+                shapes.as_array_mut().unwrap().extend(xc);
+            }
+        }
         let mu = market.underlyings.get(und);
         let spot_lbl = if mu.map(|u| u.stale()).unwrap_or(false) { "latest" } else { "spot" };
         let fid = if *all {
@@ -907,7 +926,7 @@ impl<'a> Report<'a> {
         if let Some(m) = &model {
             self.rp_views.push(json!({"kind": "order", "fid": fid, "und": und, "x": super::jraw(&cur.x), "order": m.order.to_json(),
                 "pos": if t_comb.is_null() { Value::Null } else { m.pos.as_ref().map(|p| p.to_json()).unwrap_or(Value::Null) },
-                "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "t_open": t_open, "t_cloud": t_cloud, "t_mark": t_mark, "t_comb": t_comb,
+                "net": jf(net_total), "um": um.map(jf).unwrap_or(Value::Null), "t_open": t_open, "t_cloud": t_cloud, "t_xc": t_xc, "sp": jf(sp), "t_mark": t_mark, "t_comb": t_comb,
                 "est": format!("est_{}", vid), "rows": rows_k}));
         }
         // one order: its Edit / Cancel buttons at the right, like the Strategy explorer's open-order rows
