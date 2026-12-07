@@ -67,54 +67,6 @@ pub fn sessions_until(start: &util::Ts, end_day: NaiveDate) -> usize {
     n
 }
 
-/// xoshiro256** seeded through splitmix64; normals by the polar method.
-struct Rng {
-    s: [u64; 4],
-    spare: Option<f64>,
-}
-
-impl Rng {
-    fn new(seed: u64) -> Rng {
-        let mut x = seed;
-        let mut next = || {
-            x = x.wrapping_add(0x9E3779B97F4A7C15);
-            let mut z = x;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-            z ^ (z >> 31)
-        };
-        Rng { s: [next(), next(), next(), next()], spare: None }
-    }
-    fn u64(&mut self) -> u64 {
-        let r = self.s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
-        let t = self.s[1] << 17;
-        self.s[2] ^= self.s[0];
-        self.s[3] ^= self.s[1];
-        self.s[1] ^= self.s[2];
-        self.s[0] ^= self.s[3];
-        self.s[2] ^= t;
-        self.s[3] = self.s[3].rotate_left(45);
-        r
-    }
-    fn uniform(&mut self) -> f64 {
-        (self.u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64) * 2.0 - 1.0
-    }
-    fn normal(&mut self) -> f64 {
-        if let Some(s) = self.spare.take() {
-            return s;
-        }
-        loop {
-            let (u, v) = (self.uniform(), self.uniform());
-            let s = u * u + v * v;
-            if s > 0.0 && s < 1.0 {
-                let m = (-2.0 * s.ln() / s).sqrt();
-                self.spare = Some(v * m);
-                return u * m;
-            }
-        }
-    }
-}
-
 pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<FillOdds> {
     let legs: Vec<_> = po.legs.iter().filter(|l| l.is_option() && l.model.is_some()).collect();
     if po.net.is_none() || po.spot.map(|s| s == 0.0).unwrap_or(true) || legs.is_empty() || legs.len() != po.legs.len() {
@@ -143,7 +95,7 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
 
     let key = if po.id.is_empty() { po.legs_label() } else { po.id.clone() };
     let seed = u64::from_str_radix(&util::sha1_hex(&key)[..8], 16).unwrap_or(0);
-    let mut rng = Rng::new(seed);
+    let mut rng = util::Rng::new(seed);
     let half = PATHS / 2;
     let np = 2 * half;
     let mut log_s = vec![s0.ln(); np];
@@ -160,7 +112,7 @@ pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<Fi
         models.iter().map(|(ratio, k, t, right, iv)| ratio * bs(s, *k, (t - elapsed / rp::TRADING_DAYS).max(0.0), *iv, *right)).sum()
     };
     let mut z = vec![0.0; half];
-    let mut step = |log_s: &mut Vec<f64>, dt: f64, rng: &mut Rng| {
+    let mut step = |log_s: &mut Vec<f64>, dt: f64, rng: &mut util::Rng| {
         for zi in z.iter_mut() {
             *zi = rng.normal();
         }

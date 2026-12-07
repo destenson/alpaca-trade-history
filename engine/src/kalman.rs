@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use crate::jv;
 use crate::occ::parse_occ;
 use crate::reprice::{self as rp, bs, expiry_time, implied_vol, years};
-use crate::util::{ny_date, to_ny, Ts};
+use crate::util::{ny_date, to_ny, Rng, Ts};
 
 /// How fast a contract's volatility drifts on its own: relative, per square root of a trading year (about 6% of
 /// its level a day).
@@ -34,6 +34,11 @@ pub const TRADE_SD: f64 = 0.02;
 pub const SMILE_Q: f64 = 2.0;
 /// The stock volatility filter's drift: variance of the log variance's change per half hour (besides its jumps).
 pub const VOL_Q: f64 = 0.007;
+/// The odds that a contract's volatility jumps (beyond its drift) in a trading day, and when a session opens (news
+/// such as earnings lands overnight), and the jump's size (standard deviation, relative to the volatility).
+pub const IV_JUMP_P: f64 = 0.02;
+pub const IV_JUMP_P_OPEN: f64 = 0.1;
+pub const IV_JUMP_SD: f64 = 0.3;
 /// Contracts with no measurement for this long are dropped from the saved state.
 pub const KEEP_DAYS: i64 = 10;
 
@@ -140,6 +145,46 @@ fn step1(x: f64, p: f64, q: f64, z: f64, r: f64) -> Option<(f64, f64)> {
     (x.is_finite() && p.is_finite() && p > 0.0).then_some((x, p))
 }
 
+/// The predict-and-update step with a possible jump: the volatility either drifts (variance ``q``) or also jumps
+/// (variance ``q + jv``, with odds ``pj``). Each hypothesis is one ``step1``; they are weighed by how likely each
+/// makes the measurement, and the mixture is collapsed back to one mean and variance. A measurement far from the
+/// filter's volatility then moves it most of the way at once (an IV crush after earnings), while ordinary noise
+/// moves it as before.
+fn jump_step(x: f64, p: f64, q: f64, z: f64, r: f64, pj: f64, jv: f64) -> Option<(f64, f64)> {
+    let a = step1(x, p, q, z, r)?;
+    if !(pj > 0.0 && jv > 0.0) {
+        return Some(a);
+    }
+    let b = step1(x, p, q + jv, z, r)?;
+    let d = z - x;
+    let like = |s: f64| (-d * d / (2.0 * s)).exp() / s.sqrt();
+    let (l0, l1) = ((1.0 - pj) * like(p + q + r), pj * like(p + q + jv + r));
+    let w = if l0 + l1 > 0.0 { l1 / (l0 + l1) } else { 1.0 };
+    let m = (1.0 - w) * a.0 + w * b.0;
+    let v = (1.0 - w) * (a.1 + (a.0 - m).powi(2)) + w * (b.1 + (b.0 - m).powi(2));
+    (m.is_finite() && v.is_finite() && v > 0.0).then_some((m, v))
+}
+
+/// The odds that a contract's volatility jumped between two measurements (ms): ``IV_JUMP_P_OPEN`` when a session
+/// opened in between (where earnings and other news land), else ``IV_JUMP_P`` a trading day, pro rata.
+fn iv_jump_p(t0: i64, t1: i64) -> f64 {
+    if t1 <= t0 {
+        return 0.0;
+    }
+    let (a, b) = (from_ms(t0), from_ms(t1));
+    let open = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+    let opened = {
+        let (da, db) = (ny_date(&a), ny_date(&b));
+        let after_open = |t: &Ts| to_ny(t).time() >= open;
+        (da != db && after_open(&b)) || (da == db && !after_open(&a) && after_open(&b)) || (db - da).num_days() > 1
+    };
+    if opened {
+        IV_JUMP_P_OPEN
+    } else {
+        (IV_JUMP_P * rp::trading_days(&a, &b)).min(IV_JUMP_P_OPEN)
+    }
+}
+
 /// Takes in new measurements, oldest first; one already taken in (by its time) is skipped. A measurement older
 /// than the filter's latest is still used, without drift.
 pub fn apply(state: &mut State, mut obs: Vec<Obs>) {
@@ -159,7 +204,8 @@ pub fn apply(state: &mut State, mut obs: Vec<Obs>) {
                     continue;
                 }
                 let q = drift(e.iv, e.t, o.t);
-                if let Some((x, p)) = step1(e.iv, e.var, q, o.iv, o.r) {
+                let jv = (IV_JUMP_SD * e.iv).powi(2);
+                if let Some((x, p)) = jump_step(e.iv, e.var, q, o.iv, o.r, iv_jump_p(e.t, o.t), jv) {
                     e.iv = x.max(1e-3);
                     e.var = p;
                 }
@@ -389,23 +435,14 @@ pub fn stock_vol(bars: &Value) -> Option<(f64, f64)> {
         .build()
         .ok()?;
     // the jumps' own draws (the crate's process noise is Gaussian only): a fixed sequence, like the filter's seed
-    let rng = std::cell::Cell::new(SEED ^ 0x9e37_79b9_7f4a_7c15);
-    let next = || {
-        let mut x = rng.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        rng.set(x);
-        (x >> 11) as f64 / (1u64 << 53) as f64
-    };
+    let rng = std::cell::RefCell::new(Rng::new(SEED ^ 0x9e37_79b9_7f4a_7c15));
     for (i, &(new_day, m, n)) in obs.iter().enumerate() {
         if i > 0 {
             let p = if new_day { JUMP_P_OPEN } else { JUMP_P };
             pf.predict(|x, _| {
-                if next() < p {
-                    // a normal draw (Box-Muller) for the jump's size
-                    let (u, v) = (next().max(1e-300), next());
-                    vec![x[0] + JUMP_SD * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()]
+                let mut r = rng.borrow_mut();
+                if r.u01() < p {
+                    vec![x[0] + JUMP_SD * r.normal()]
                 } else {
                     x.to_vec()
                 }
@@ -596,6 +633,36 @@ mod tests {
         assert_eq!(st[&s], before);
         // the state round-trips
         assert_eq!(state_from_json(Some(&state_json(&st)))[&s], st[&s]);
+    }
+
+    #[test]
+    fn iv_follows_a_crush_at_the_open() {
+        // days of wide quotes at 40%, then the next session's first quotes at 25% (after earnings): the jump-aware
+        // filter is most of the way there after a few, where drift alone would still be far off
+        let s = sym(100.0, 'C');
+        let mut obs = vec![];
+        for d in 1..=4u32 {
+            for h in 10..16 {
+                obs.push(Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 11, d + 1), h, 0, 0)), iv: 0.40, r: 0.05f64.powi(2), kind: Kind::Quote });
+            }
+        }
+        let mut st = State::new();
+        apply(&mut st, obs);
+        let crush: Vec<Obs> = (0..3).map(|m| Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 11, 6), 9, 31 + m, 0)), iv: 0.25, r: 0.05f64.powi(2), kind: Kind::Quote }).collect();
+        apply(&mut st, crush.clone());
+        let jumped = st[&s].iv;
+        assert!(jumped < 0.31, "{}", jumped);
+        // the same quotes without jumps: a plain Kalman filter lags well behind
+        let mut x = (0.40, 0.0004);
+        for o in &crush {
+            x = step1(x.0, x.1, drift(x.0, 0, 3_600_000 * 17), o.iv, o.r).unwrap();
+        }
+        assert!(x.0 > jumped + 0.03, "{} vs {}", x.0, jumped);
+        // ordinary noise around a level barely moves it
+        let mut st2 = State::new();
+        apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 0, 0)), iv: 0.30, r: 1e-4, kind: Kind::Quote }]);
+        apply(&mut st2, vec![Obs { sym: s.clone(), t: ms(&from_ny(date_ymd(2026, 12, 1), 10, 1, 0)), iv: 0.33, r: 0.05f64.powi(2), kind: Kind::Quote }]);
+        assert!((st2[&s].iv - 0.30).abs() < 0.005, "{}", st2[&s].iv);
     }
 
     #[test]
