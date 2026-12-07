@@ -152,6 +152,19 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
         e.from = startMs;
       }
     }
+    // today's daily bar is the same adjusted or not (adjustments rewrite only earlier bars): a symbol whose other
+    // adjustment was downloaded moments ago from no later than this one's tail takes today's bars from it
+    if (timeframe === '1Day') {
+      const today = nyAt(nyDay(now), 0), other = adj === 'all' ? 'raw' : adj === 'raw' ? 'all' : null;
+      for (const [sym, from] of [...tails]) {
+        const o = other && s.bars.get(`${sym}|${timeframe}|${feedMode}|${other}`), e = s.bars.get(key(sym));
+        if (!o || from < today || now - o.at >= FRESH_MS || o.from > from || s.busy.has(`${sym}|${timeframe}|${feedMode}|${other}`)) continue;
+        e.list = [...e.list.filter((b) => Date.parse(b.t) < from), ...o.list.filter((b) => Date.parse(b.t) >= from)];
+        e.at = o.at; e.end = o.end;
+        tails.delete(sym);
+        count(`bars ${timeframe}`, true);
+      }
+    }
     const redo = [];
     for (const [from, list] of group(tails)) {
       const r = await got(list, from);

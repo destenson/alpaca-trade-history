@@ -5,7 +5,7 @@
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
 import * as stream from './stream.js';
-import { nyDay as nyDayOf, nyMin as nyMinOf, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
+import { nyDay as nyDayOf, nyMin as nyMinOf, regularOpen, stockLive, inRegularHours, justClosed, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -242,6 +242,7 @@ function note(text) {
 }
 
 // ----------------------------------------------------------------------- Alpaca client
+const closedSeen = new Map();   // dataKey -> the last closed-orders download {at, from, list}
 class Alpaca {
   constructor({ key, secret, env }) {
     this.base = TRADING[env] || TRADING.live;
@@ -282,6 +283,7 @@ class Alpaca {
   // Order changes. Never retried: a repeat could act twice. Errors carry Alpaca's message.
   async send(method, path, body) {
     this.calls++;
+    closedSeen.clear();      // an order change: the closed orders are downloaded again
     let r;
     try {
       r = await fetch(`${this.base}${path}`, { method, referrerPolicy: 'no-referrer', cache: 'no-store',
@@ -307,8 +309,18 @@ class Alpaca {
   placeOrder(body) { return this.send('POST', '/v2/orders', body); }
   // the latest closed orders, newest submitted first, or only those submitted after `after` (Alpaca's "after"
   // filters on when an order was submitted, not when it was cancelled)
-  closedOrders(after) {
-    return this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc', after });
+  // (one download serves the calls of the next 30 seconds that ask for the same or a later `after`: a refresh asks
+  // twice, for the multi-leg orders' leg ids and for recent cancels)
+  async closedOrders(after) {
+    const k = this.dataKey, c = closedSeen.get(k), now = Date.now(), from = after ? Date.parse(after) : -Infinity;
+    if (c && now - c.at < 30e3 && from >= c.from && (c.list.length < 500 || from > c.from)) {
+      const last = c.list.length ? Date.parse(c.list[c.list.length - 1].submitted_at) : Infinity;
+      // the kept list holds every order submitted after `after` unless it was cut at 500 before reaching it
+      if (c.list.length < 500 || from >= last) return c.list.filter((o) => !after || Date.parse(o.submitted_at) > from);
+    }
+    const list = await this.get(`${this.base}/v2/orders`, { status: 'closed', nested: true, limit: 500, direction: 'desc', after });
+    closedSeen.set(k, { at: now, from, list: Array.isArray(list) ? list : [] });
+    return list;
   }
   positions() { return this.get(`${this.base}/v2/positions`); }
   clock() { return data.clock(this, () => this.get(`${this.base}/v2/clock`)); }
@@ -379,8 +391,8 @@ class Alpaca {
           params.page_token = r.next_page_token;
         }
       };
-      for (let i = 0; i < syms.length; i += 50) {
-        const list = syms.slice(i, i + 50);
+      for (let i = 0; i < syms.length; i += 100) {
+        const list = syms.slice(i, i + 100);
         const st0 = list.map(startOf).sort()[0];
         try { await chunk(list, st0); }
         catch (e) {
@@ -661,11 +673,14 @@ async function addFairValueData(api, b, prev, barStart) {
   const opt = { ...(prev?.raw_bars ? prev.option_bars || {} : {}) };
   const done = new Set(prev?.raw_bars ? prev.optDone || [] : []);
   const held = new Set((b.positions || []).map((p) => p.symbol));
+  // while the market is open, a download since this session opened already holds every final bar of the contracts
+  // held (today's isn't: the last day is valued at the live quote mids), so only new contracts are downloaded
+  const sessionHas = !!(b.clock?.is_open && prev?.raw_bars && prev?.opt_at >= regularOpen(nyDayOf(Date.now())));
   const starts = {};
   for (const [sym, d] of Object.entries(first)) {
     if (done.has(sym) && !held.has(sym)) continue;
     const last = opt[sym]?.at(-1)?.t;
-    if (settled && opt[sym]) continue;
+    if ((settled || sessionHas) && opt[sym]) continue;
     starts[sym] = last ? back5(last) : `${d}T00:00:00Z`;
   }
   const n = Object.keys(starts).length;
@@ -682,7 +697,7 @@ async function addFairValueData(api, b, prev, barStart) {
   }
   b.raw_bars = raw;
   b.option_bars = opt;
-  return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done],
+  return { rawTried: [...new Set([...rawTried, ...stocks])], optDone: [...done], opt_at: n ? Date.now() : prev?.opt_at,
     fv_until: settled ? prev.fv_until : closingQuotesFrom(b.clock, Date.now(), 30) };
 }
 
