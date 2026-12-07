@@ -22,6 +22,9 @@ const DATA_WS = 'wss://stream.data.alpaca.markets';
 const TRADING_WS = { live: 'wss://api.alpaca.markets/stream', paper: 'wss://paper-api.alpaca.markets/stream' };
 const WANT_EVERY = 30e3, WANT_TTL = 3 * 60e3;   // tabs repeat what they want; a tab silent for WANT_TTL is gone
 const NAME = 'alpaca-analyzer.stream.v1';
+// what the streams accept: one symbol of another form (a position held under its CUSIP) fails the whole subscription
+// ("400 invalid syntax")
+const TICKER = /^[A-Z][A-Z.]{0,9}$/, OCC = /^[A-Z][A-Z0-9.]{0,5}\d{6}[CP]\d{8}$/;
 
 const tab = Math.random().toString(36).slice(2);
 const mine = {};        // what this tab wants, by tag ('report', 'explorer'): {stocks: [...], options: [...]}
@@ -138,7 +141,8 @@ function resubscribe(c) {
   const all = [c.wants.get(tab), ...[...c.wants].filter(([t]) => t !== tab).map(([, x]) => x)].filter(Boolean).map((x) => x.w || {});
   const pick = (field) => [...new Set([...all.flatMap((w) => w.report?.[field] || []),
     ...all.flatMap((w) => Object.entries(w).filter(([tag]) => tag !== 'report').flatMap(([, x]) => x[field] || []))])];
-  const stocks = pick('stocks').slice(0, c.socks.stocks.cap), options = pick('options').slice(0, c.socks.options.cap);
+  const stocks = pick('stocks').filter((x) => TICKER.test(x)).slice(0, c.socks.stocks.cap);
+  const options = pick('options').filter((x) => OCC.test(x)).slice(0, c.socks.options.cap);
   c.socks.stocks.set({ trades: stocks });
   c.socks.options.set({ quotes: options, trades: options });
 }
@@ -180,11 +184,12 @@ function marketSocket(c, kind, urls, binary, cap, items, publish) {
           if (typeof v.t !== 'string') v.t = new Date(+v.t || Date.now()).toISOString();
           out.push({ k: kind, S, f: T === 't' ? 'latestTrade' : 'latestQuote', v });
         } else if (m.T === 'error') {
+          // the plan doesn't include this feed (OPRA, the full feed): on to the next one, quietly
+          if (!s.live && (m.code === 409 || m.code === 410) && s.at < urls.length - 1) { s.at++; s.delay = 0; s.ws.close(); continue; }
           console.warn(`Alpaca ${kind} stream (${urls[s.at]}): ${m.code} ${m.msg}`);
           if (m.code === 402) s.dead = true;                                   // the keys were refused
           else if (m.code === 406) s.delay = Math.max(s.delay, 60e3);          // another connection holds it
           else if (m.code === 405) { s.cap = Math.max(1, Math.floor(s.cap * 0.8)); resubscribe(c); }   // a lower cap
-          else if (!s.live && s.at < urls.length - 1) { s.at++; s.delay = 0; } // the plan doesn't include this feed
         }
       }
       items(out);
