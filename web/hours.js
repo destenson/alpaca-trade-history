@@ -127,6 +127,14 @@ export function nextStockOpen(ms = Date.now()) {
   while (!isTradingDay(day)) day = addDays(day, 1);
   return nyAt(addDays(day, -1), AFTER_CLOSE);
 }
+/** The next instant at or after `ms` at which the overnight session trades (`ms` itself while it does): 20:00 the
+ *  evening before a trading day. */
+export function nextOvernightOpen(ms = Date.now()) {
+  if (stockSession(ms) === 'overnight') return ms;
+  let day = nyDay(ms);
+  while (!(nyAt(day, AFTER_CLOSE) > ms && isTradingDay(addDays(day, 1)))) day = addDays(day, 1);
+  return nyAt(day, AFTER_CLOSE);
+}
 /** Whether no stock traded at any time from `from` to `to` (ms): bars and prices downloaded at `from` (complete to
  *  `from`) are still complete at `to`. */
 export const stocksQuietBetween = (from, to) => !stockLive(from) && nextStockOpen(from) > to;

@@ -260,7 +260,9 @@ class Alpaca {
       let r;
       this.calls++;
       try {
-        r = await fetch(u, { headers: this.headers, referrerPolicy: 'no-referrer', cache: 'no-store' });
+        // the browser's default cache mode: 'no-store' (or 'no-cache') makes Chrome repeat the CORS preflight before every
+        // request; Alpaca's answers carry no caching headers, so the browser never answers one from its cache
+        r = await fetch(u, { headers: this.headers, referrerPolicy: 'no-referrer' });
       } catch (e) {
         throw new Error(`Network error calling ${u.host}${u.pathname}. Check your connection or ad-blocker.`);
       }
@@ -286,7 +288,7 @@ class Alpaca {
     closedSeen.clear();      // an order change: the closed orders are downloaded again
     let r;
     try {
-      r = await fetch(`${this.base}${path}`, { method, referrerPolicy: 'no-referrer', cache: 'no-store',
+      r = await fetch(`${this.base}${path}`, { method, referrerPolicy: 'no-referrer',
         headers: body ? { ...this.headers, 'Content-Type': 'application/json' } : this.headers, body: body ? JSON.stringify(body) : undefined });
     } catch (e) {
       const err = new Error('network error: the request may or may not have reached Alpaca');
@@ -490,7 +492,7 @@ class Alpaca {
   // (through the shared cache, data.js: unchanged while no stock session trades)
   stockSnapshots(symbols, feed) {
     const book = feed || (FEED.mode === 'iex' ? 'iex' : 'default');
-    return data.snapshots(this, `stock ${book}`, symbols, (list) => this.fetchStockSnapshots(list, feed), data.stocksSettled);
+    return data.snapshots(this, `stock ${book}`, symbols, (list) => this.fetchStockSnapshots(list, feed), feed === 'overnight' ? data.overnightSettled : data.stocksSettled);
   }
   async fetchStockSnapshots(symbols, feed) {
     const out = {};
@@ -726,12 +728,36 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
   if (!unds.length) return null;
   const key = (open ? `open ${today} ` : `closed ${clock.next_open} `) + JSON.stringify(unds.map((u) => [u, [...exps[u]].sort()]));
   const same = p && p.key === key;
-  const needBars = !same || (!p.complete && now - p.barsAt >= 60e3);
   // while open: the legs with no trade today (by their quotes' last trade), and whether that set changed
   const untraded = open ? optSyms.filter((x) => { const t = Date.parse(snaps?.[x]?.latestTrade?.t || ''); return !(Number.isFinite(t) && nyDayOf(t) === today); }).sort() : [];
   const needTrades = !same || (open && (untraded.join() !== (p.untraded || []).join() || (untraded.length && now - p.tradesAt >= 300e3)));
+  const closedStep = () => step('Market closed: loading the options\' last trades and the stock prices at those times…');
+  if (!open && needTrades) closedStep();
+  let trades = same ? p.trades : {}, tradesAt = same ? p.tradesAt : 0;
+  if (needTrades) {
+    trades = {};
+    // closed: every strike of each expiration; open: the strikes within 5% of each untraded leg's
+    const jobs = [];
+    if (open) for (const x of untraded) { const m = OCC.exec(x), k = +m[4] / 1000; jobs.push([m[1], `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, k * 0.95, k * 1.05]); }
+    else for (const und of unds) for (const exp of exps[und]) jobs.push([und, exp]);
+    for (const [und, exp, lo, hi] of jobs) {
+      let rows = {};
+      try { rows = (await api.optionChain(und, exp, lo == null ? null : { gte: lo.toFixed(2), lte: hi.toFixed(2) })).rows; }
+      catch (_) { /* neither feed answered: leave these strikes out */ }
+      for (const [sym, sn] of Object.entries(rows)) {
+        if (sn?.latestTrade?.p > 0 && sn.latestTrade.t) trades[sym] = { p: +sn.latestTrade.p, t: sn.latestTrade.t };
+      }
+    }
+    tradesAt = now;
+  }
+  // The bars are only read at the trades' minutes (the stock's price when each traded): after the first download
+  // they're downloaded again (at most once a minute) only while a trade's minute isn't final in them yet (the full
+  // feed's latest 16 minutes come from IEX or are missing).
+  const tradeTimes = [...Object.values(trades).map((x) => x.t), ...optSyms.map((x) => snaps?.[x]?.latestTrade?.t)];
+  const newest = Math.max(0, ...tradeTimes.map((t) => Date.parse(t || '') || 0));
+  const needBars = !same || (!p.complete && now - p.barsAt >= 60e3 && newest >= p.barsAt - SIP_DELAY_MS - 60e3);
   if (!needBars && !needTrades) return p;
-  if (!open) step('Market closed: loading the options\' last trades and the stock prices at those times…');
+  if (!open && needBars && !needTrades) closedStep();
   let bars = same ? p.bars : {}, complete = same ? p.complete : false, barsAt = same ? p.barsAt : 0;
   if (needBars) {
     // after the first download, only the minutes since the last one (less the 16 minutes free plans can't see yet)
@@ -751,23 +777,6 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
       if (nyDayOf(end.getTime()) === session && nyMinOf(end.getTime()) < REGULAR_CLOSE) complete = false;
     }
     barsAt = now;
-  }
-  let trades = same ? p.trades : {}, tradesAt = same ? p.tradesAt : 0;
-  if (needTrades) {
-    trades = {};
-    // closed: every strike of each expiration; open: the strikes within 5% of each untraded leg's
-    const jobs = [];
-    if (open) for (const x of untraded) { const m = OCC.exec(x), k = +m[4] / 1000; jobs.push([m[1], `20${m[2].slice(0, 2)}-${m[2].slice(2, 4)}-${m[2].slice(4, 6)}`, k * 0.95, k * 1.05]); }
-    else for (const und of unds) for (const exp of exps[und]) jobs.push([und, exp]);
-    for (const [und, exp, lo, hi] of jobs) {
-      let rows = {};
-      try { rows = (await api.optionChain(und, exp, lo == null ? null : { gte: lo.toFixed(2), lte: hi.toFixed(2) })).rows; }
-      catch (_) { /* neither feed answered: leave these strikes out */ }
-      for (const [sym, sn] of Object.entries(rows)) {
-        if (sn?.latestTrade?.p > 0 && sn.latestTrade.t) trades[sym] = { p: +sn.latestTrade.p, t: sn.latestTrade.t };
-      }
-    }
-    tradesAt = now;
   }
   return { key, until: open ? null : clock.next_open, at: now, barsAt, complete, bars, tradesAt, untraded, trades };
 }
@@ -816,11 +825,13 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
   const quiet = !stockSessionLive(new Date(now)) && prev?.stocks_quiet_at && now - prev.stocks_quiet_at < 2 * 864e5 ? prev : null;
   const havePx = quiet?.prices || {};
   const needPx = missing.filter((s) => !(s in havePx));
+  const haveSnap = quiet?.stock_snapshots || {};
+  const needSnap = rpUnds.filter((u) => !haveSnap.default?.[u]);
+  // the prices and the underlyings' snapshots are the same kind of download: one request for both
+  if (needPx.length && needSnap.length) await api.stockSnapshots([...new Set([...needSnap, ...needPx])]);
   const prices = { ...Object.fromEntries(missing.filter((s) => s in havePx).map((s) => [s, havePx[s]])),
     ...(needPx.length ? await api.latestPrices(needPx) : {}) };
   let stock_snapshots = {};
-  const haveSnap = quiet?.stock_snapshots || {};
-  const needSnap = rpUnds.filter((u) => !haveSnap.default?.[u]);
   if (rpUnds.length) {
     const pick = (book) => Object.fromEntries(rpUnds.filter((u) => book?.[u]).map((u) => [u, book[u]]));
     stock_snapshots = { default: pick(haveSnap.default) };
@@ -841,7 +852,7 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
 
 // The option underlyings' range over the last day (the latest trading day's sessions, overnight from 20:00 the
 // evening before included, plus the current one while it trades), shaded on the P&L charts: b.day_range = {underlying: [low, high]}. The sessions' 5-minute
-// bars (b.session_days) are downloaded again at most once a minute, and only while they can still change.
+// bars (b.session_days) are downloaded again once a new 5-minute bar has begun, and only while they can still change.
 async function addDayRanges(api, b, prev, unds) {
   const key = JSON.stringify(unds);
   // (session_days: trading days with the overnight session; the older session_hilo, 4:00 to 20:00 days, is left to
@@ -850,7 +861,9 @@ async function addDayRanges(api, b, prev, unds) {
   // bars fetched once no stock session trades (Friday 20:00 to Sunday 20:00, holidays) are complete until one does
   const settled = p && data.stocksSettled(p.at, now);
   let hl = p;
-  if (unds.length && !(p && p.key === key && (settled || now - p.at < 60e3))) {
+  // a new download only once a new 5-minute bar has begun (the snapshots' prints and minute bars cover the current one)
+  const sameBar = p && Math.floor(now / 3e5) === Math.floor(p.at / 3e5);
+  if (unds.length && !(p && p.key === key && (settled || sameBar))) {
     try {
       // after the first download, only the bars since the last one (less the 16 minutes free plans can't see yet),
       // widening each day's saved range
@@ -1233,7 +1246,9 @@ let lastFocusCheck = 0;
 window.addEventListener('focus', () => {
   if ($('result').hidden || Date.now() - lastFocusCheck < 30e3) return;
   lastFocusCheck = Date.now();
-  checkForUpdate().then((upd) => { if (!upd) autoRefresh(); });
+  // the page stayed visible behind the other window: its live updates kept running, so they already have what a
+  // refresh would bring (positions, orders and quotes)
+  checkForUpdate().then((upd) => { if (!upd && !(Date.now() - lastLiveAt < 2 * LIVE_EVERY)) autoRefresh(); });
 });
 let refreshing = false;
 // The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh

@@ -12,16 +12,17 @@
 //    its weekly full download); when a downloaded bar disagrees with a final one kept, the symbol's whole history is
 //    downloaded again.
 //    Earlier bars than kept are downloaded on their own and joined on (daily adjusted bars: all again).
-//  - stock snapshots: kept for SNAP_MS, or while no stock session has traded since.
+//  - stock snapshots: kept for SNAP_MS, or while no stock session has traded since (the overnight feed's: while the
+//    overnight session hasn't traded since).
 //  - option snapshots and chains: kept for SNAP_MS, or while the options market has stayed closed since (from 15
 //    minutes after a close to the next open: options don't trade overnight).
 //  - the clock: kept until the market next opens or closes, at most CLOCK_MS.
 //  - streamed symbols (stream.js): their prints and quotes are written into the kept snapshots as they arrive
 //    (streamPatch), and the snapshots are kept for STREAM_SNAP_MS while they stream (for the Greeks, IV and daily bar
 //    the stream doesn't carry). A download never puts back an older print or quote than a streamed one.
-import { stockLive, nextStockOpen, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
+import { stockLive, nextStockOpen, nextOvernightOpen, stockSession, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
 
-export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 15e3, STREAM_SNAP_MS = 5 * 60e3;
+export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 10 * 60e3, STREAM_SNAP_MS = 5 * 60e3;
 const TF_MS = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5, '1Day': 864e5 };
 const tfMs = (tf) => TF_MS[tf] ?? 6e4;
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -33,6 +34,9 @@ const count = (kind, hit) => { const m = hit ? stats.hit : stats.net; m[kind] = 
 /** Whether nothing a stock session trades could have changed data downloaded at `at` (complete to `at` less the
  *  full feed's delay) by `now`. */
 export const stocksSettled = (at, now = Date.now()) => !stockLive(at - SIP_DELAY_MS) && !stockLive(at) && nextStockOpen(at) > now;
+/** The same for the overnight feed's snapshots, which only change while the overnight session (20:00 to 4:00) trades:
+ *  downloaded outside it (a minute past its end, for the last prints to arrive), and it hasn't started again since. */
+export const overnightSettled = (at, now = Date.now()) => stockSession(at) !== 'overnight' && stockSession(at - 60e3) !== 'overnight' && nextOvernightOpen(at) > now;
 /** The same for option quotes: downloaded while the options market was closed (and not in the 15 minutes after a
  *  close), and it hasn't opened since. */
 export function optionsSettled(at, now = Date.now()) {
@@ -215,14 +219,16 @@ function rescaled(old, fresh) {
 // --------------------------------------------------------------------------------------- snapshots
 /** Per-symbol snapshots through the cache: `kind` names the book (e.g. 'stock default', 'stock overnight',
  *  'option'), `net(symbols)` downloads {symbol: snapshot}, `settled(at, now)` says whether a snapshot downloaded at
- *  `at` still holds. Symbols the download had nothing for are asked for again after SNAP_MS. */
+ *  `at` still holds. Symbols the download had nothing for are asked for again after SNAP_MS (in the overnight feed: once it
+ *  could have them). */
 export async function snapshots(api, kind, symbols, net, settled) {
   const s = store(api), now = Date.now(), map = kind.startsWith('option') ? s.opts : s.snaps;
   const key = (sym) => `${kind}|${sym}`;
   const syms = [...new Set(symbols)];
   return serial(s, syms.map(key), async () => {
     // a miss isn't kept long; a streamed symbol's snapshot is kept while it streams
-    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || (e.v && settled(e.at, now)));
+    // (the overnight feed has nothing for a symbol that hasn't traded in it: that holds as long as a snapshot would)
+    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || ((e.v || kind === 'stock overnight') && settled(e.at, now)));
     const need = syms.filter((sym) => !ok(sym, map.get(key(sym))));
     if (need.length) {
       count(`snapshots ${kind}`, false);
