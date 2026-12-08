@@ -162,7 +162,9 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
 * **Returns** are time-weighted (Modified Dietz, daily, flows at the start of the day), so deposits never
   count as performance. Benchmarks are simulated with your exact deposits.
 * **Buy & hold per symbol** (Trades tab): your peak capital committed to that name up to your last
-  closed lot, invested in the underlying on your first trade date and sold on that last close.
+  closed lot, invested in the underlying on your first trade date and sold on that last close. Capital is the
+  net cash paid for everything open in that name at once (a spread counts its net debit, a net credit counts as
+  nothing), measured after all fills that share a timestamp, such as an assignment and an exercise.
 * **Reconciliation**: the ledger's open quantities are compared to Alpaca's positions; any mismatch
   (e.g. history that starts mid-position) is listed on the notes tab.
 

@@ -266,3 +266,33 @@ fn open_option_valued_at_pricing_price() {
     assert!(approx(a.unrealized(), -50.0), "{}", a.unrealized());
     assert!(approx(a.combos.iter().find(|r| r.is_open).unwrap().unrealized_pnl, -50.0));
 }
+
+#[test]
+fn peak_capital_is_net_cash_paid() {
+    use alpaca_engine::analysis::peak_capital;
+    // a debit put spread: 2.00 paid, 1.20 received, so 0.80 x 100 at risk
+    let l = ledger_of(vec![
+        fill("2025-01-06T15:00:00Z", "XYZ250117P00050000", "buy", 1.0, 2.0, Some("a")),
+        fill("2025-01-06T15:00:00Z", "XYZ250117P00045000", "sell", 1.0, 1.2, Some("a")),
+    ]);
+    assert!(approx(peak_capital(&l, None)["XYZ"], 80.0));
+    // a credit call spread: a net credit counts as nothing paid
+    let l = ledger_of(vec![
+        fill("2025-01-06T15:00:00Z", "XYZ250117C00050000", "sell", 1.0, 2.5, Some("a")),
+        fill("2025-01-06T15:00:00Z", "XYZ250117C00055000", "buy", 1.0, 1.0, Some("a")),
+    ]);
+    assert!(approx(peak_capital(&l, None).get("XYZ").copied().unwrap_or(0.0), 0.0));
+    // a covered call opened at once: share cost less the premium
+    let l = ledger_of(vec![
+        fill("2025-01-06T15:00:00Z", "XYZ", "buy", 100.0, 40.0, Some("a")),
+        fill("2025-01-06T15:00:00Z", "XYZ250117C00045000", "sell", 1.0, 1.0, Some("b")),
+    ]);
+    assert!(approx(peak_capital(&l, None)["XYZ"], 3900.0));
+    // shares bought and sold in the same instant never count as held at once
+    let l = ledger_of(vec![
+        fill("2025-01-06T15:00:00Z", "XYZ", "buy", 10.0, 40.0, Some("a")),
+        fill("2025-01-07T15:00:00Z", "XYZ", "buy", 10.0, 41.0, Some("b")),
+        fill("2025-01-07T15:00:00Z", "XYZ", "sell", 20.0, 41.0, Some("c")),
+    ]);
+    assert!(approx(peak_capital(&l, None)["XYZ"], 400.0));
+}

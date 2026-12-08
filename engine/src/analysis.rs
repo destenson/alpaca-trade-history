@@ -854,12 +854,24 @@ fn symbol_scorecard(a: &Analysis) -> Vec<SymRow> {
     out
 }
 
-/// Peak gross capital simultaneously committed per underlying (stock cost + option premium).
+/// Peak capital committed per underlying: the most net cash you had paid, at once, for everything you held in that
+/// name (see `net_cash_paid`). Fills that share a timestamp (an assignment and an exercise delivered
+/// together) are applied together before the position is measured.
 pub fn peak_capital(ledger: &Ledger, until: Option<&HashMap<String, NaiveDate>>) -> HashMap<String, f64> {
     let mut peak: HashMap<String, f64> = HashMap::new();
-    let mut pos: IndexMap<String, Vec<(f64, f64)>> = IndexMap::new();
-    let mut mults: HashMap<String, f64> = HashMap::new();
-    let mut held: HashMap<String, f64> = HashMap::new();
+    // open lots per underlying, per symbol: (signed qty, price per share)
+    let mut books: HashMap<String, IndexMap<String, Vec<(f64, f64)>>> = HashMap::new();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut at: Option<&util::Ts> = None;
+    let flush = |touched: &mut BTreeSet<String>, books: &HashMap<String, IndexMap<String, Vec<(f64, f64)>>>, peak: &mut HashMap<String, f64>| {
+        for u in std::mem::take(touched) {
+            let cap = books.get(&u).map(net_cash_paid).unwrap_or(0.0);
+            let p = peak.entry(u).or_insert(0.0);
+            if cap > *p {
+                *p = cap;
+            }
+        }
+    };
     for e in &ledger.events {
         if !e.kind.is_position() {
             continue;
@@ -870,9 +882,11 @@ pub fn peak_capital(ledger: &Ledger, until: Option<&HashMap<String, NaiveDate>>)
                 _ => continue,
             }
         }
-        let mult = *mults.entry(e.symbol.clone()).or_insert_with(|| if parse_occ(&e.symbol).is_some() { 100.0 } else { 1.0 });
-        let book = pos.entry(e.symbol.clone()).or_default();
-        let before: f64 = book.iter().map(|x| x.0.abs() * x.1 * mult).sum();
+        if at != Some(&e.time) {
+            flush(&mut touched, &books, &mut peak);
+            at = Some(&e.time);
+        }
+        let book = books.entry(e.underlying.clone()).or_default().entry(e.symbol.clone()).or_default();
         let mut q = e.qty;
         while q.abs() > 1e-9 && !book.is_empty() && (book[0].0 > 0.0) != (q > 0.0) {
             let take = q.abs().min(book[0].0.abs());
@@ -893,17 +907,24 @@ pub fn peak_capital(ledger: &Ledger, until: Option<&HashMap<String, NaiveDate>>)
         if q.abs() > 1e-9 {
             book.push((q, e.price));
         }
-        // capital in this underlying: a running total, adjusted by the one symbol that changed
-        let after: f64 = book.iter().map(|x| x.0.abs() * x.1 * mult).sum();
-        let t = held.entry(underlying_of(&e.symbol)).or_insert(0.0);
-        *t += after - before;
-        let tot = held.get(&e.underlying).copied().unwrap_or(0.0);
-        let p = peak.entry(e.underlying.clone()).or_insert(0.0);
-        if tot > *p {
-            *p = tot;
-        }
+        touched.insert(e.underlying.clone());
     }
+    flush(&mut touched, &books, &mut peak);
     peak
+}
+
+/// Net cash paid for one underlying's open lots: what the stock and option legs cost, less the premium or proceeds
+/// received on the short ones, and never below zero. A debit spread counts its net debit; a credit spread or a short
+/// put on its own counts nothing; a covered call counts the shares' cost less the call's premium.
+pub fn net_cash_paid(book: &IndexMap<String, Vec<(f64, f64)>>) -> f64 {
+    let net: f64 = book
+        .iter()
+        .map(|(sym, lots)| {
+            let mult = if parse_occ(sym).is_some() { 100.0 } else { 1.0 };
+            lots.iter().map(|(q, px)| q * px * mult).sum::<f64>()
+        })
+        .sum();
+    net.max(0.0)
 }
 
 fn reconcile(ledger: &Ledger, b: &Bundle) -> Option<Recon> {
