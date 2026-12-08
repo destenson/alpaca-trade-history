@@ -86,8 +86,6 @@ impl<'a> Report<'a> {
         let td: Vec<&&Trade> = t.iter().filter(|x| util::ny_date(&x.close_time) == today).collect();
         let td_fees: f64 = td.iter().map(|x| x.fees).sum();
         let mut parts = vec![Self::tiles(&[
-            ("Realized today".into(), money(td.iter().map(|x| x.pnl).sum(), true, 0),
-                format!("{} closed lots{}", td.len(), if self.share { String::new() } else { format!(" · fees {}", money(td_fees, false, 2)) })),
             ("Realized P&L".into(), money(pnl.iter().sum(), true, 0), format!("{} closed lots{}", n, if self.share { String::new() } else { format!(" · fees {}", money(fees, false, 2)) })),
             ("Win rate".into(), pct(w.len() as f64 / n as f64, false, 0), format!("{} wins / {} losses", w.len(), l.len())),
             ("Avg win / loss".into(), format!("{} / {}", money(wm, false, 0), money(lm, false, 0)),
@@ -95,6 +93,8 @@ impl<'a> Report<'a> {
             ("Profit factor".into(), num(profit_factor(&pnl), 2), format!("expectancy {} per lot", money(util::mean(&pnl), true, 2))),
             ("Largest win / loss".into(), format!("{} / {}", money(util::vmax(&pnl), false, 0), money(util::vmin(&pnl), false, 0)), format!("streaks: {} wins · {} losses", sw, sl)),
             ("Median hold".into(), dur(util::median(&t.iter().map(|x| x.hold_days).collect::<Vec<_>>())), format!("mean {}", dur(util::mean(&t.iter().map(|x| x.hold_days).collect::<Vec<_>>())))),
+            ("Realized today".into(), money(td.iter().map(|x| x.pnl).sum(), true, 0),
+                format!("{} closed lots{}", td.len(), if self.share { String::new() } else { format!(" · fees {}", money(td_fees, false, 2)) })),
         ])];
 
         let mut data = Vec::new();
