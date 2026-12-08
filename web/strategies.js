@@ -7,7 +7,8 @@
 import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
-import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsOpen, nextOptionsOpen } from './hours.js';
+import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
+import { INTRADAY_DAYS } from './data.js';
 export { expClose };
 
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
@@ -147,12 +148,14 @@ const sessionDay = (ms) => (stockLive(ms) ? tradingDayOf(ms) : null);
 export async function sessionHiLo(api, data, symbols, since = null) {
   const out = {};
   if (!symbols.length) return out;
-  const start = new Date(since ?? Date.now() - 7 * 864e5).toISOString();
+  // (from as far back as the other 5-minute bars, so the shared cache serves both from one download; only the last week is used)
+  const from = since ?? Date.now() - 7 * 864e5;
+  const start = new Date(since ?? Date.now() - INTRADAY_DAYS * 864e5).toISOString();
   const raw = (await api.stockBars(symbols, '5Min', start).catch(() => ({ bars: {} }))).bars;
   for (const [sym, bars] of Object.entries(raw)) {
     const days = {};
     for (const b of bars) {
-      const t = Date.parse(b.t), d = Number.isFinite(t) ? sessionDay(t) : null;
+      const t = Date.parse(b.t), d = Number.isFinite(t) && t >= from ? sessionDay(t) : null;
       if (!d || !(b.l > 0) || !(b.h > 0)) continue;
       const r = days[d];
       days[d] = r ? [Math.min(r[0], b.l), Math.max(r[1], b.h)] : [b.l, b.h];
@@ -775,8 +778,13 @@ export function initStrategies(loadScript, acct) {
     if (c && c.und === und && until && c.until === until) return c;
     const more = c && c.und === und && c.bars.length;
     const api = acct.api();
-    const start = new Date(more ? c.at - 20 * 6e4 : Date.now() - 6 * 864e5).toISOString();
-    const raw = (await api.stockBars([und], '1Min', start, { alone: true }).catch(() => ({ bars: {} }))).bars[und] || [];
+    // (the first time, from the latest session's open, as the report's model prices ask (only that session is used), or
+    // from where the 1m MA's bars start (loadBands), so one download serves both; over the last 6 days when there's no
+    // regular-hours bar in them, a halt)
+    const m1 = TIMEFRAMES.find((t) => t.src === '1Min'), first = m1 ? (await intraSessions(m1))[0]?.open : null;
+    const start = new Date(more ? c.at - 20 * 6e4 : Math.min(latestSessionOpen(), first ?? Infinity)).toISOString();
+    let raw = (await api.stockBars([und], '1Min', start).catch(() => ({ bars: {} }))).bars[und] || [];
+    if (!more && !raw.some((b) => inRegularHours(Date.parse(b.t)))) raw = (await api.stockBars([und], '1Min', new Date(Date.now() - 6 * 864e5).toISOString()).catch(() => ({ bars: {} }))).bars[und] || [];
     const fresh = raw.map((b) => [Date.parse(b.t), +b.c]).filter(([t, v]) => Number.isFinite(t) && v > 0 && inRegularHours(t));
     const bars = [...new Map([...(more ? c.bars : []), ...fresh]).entries()].sort((a, b) => a[0] - b[0]);
     const session = bars.length ? nyDay(bars[bars.length - 1][0]) : null;
@@ -792,8 +800,8 @@ export function initStrategies(loadScript, acct) {
   async function loadPaceBars(und) {
     if (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3) return;
     st.pbars = { und, at: Date.now() };
-    try { const b = (await acct.api().intradayBars([und], { alone: true }))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
-    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString(), 'all', { alone: true }))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
+    try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
+    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
   }
   // ---- the 72-bar MA and Bollinger bands on each timeframe (bbCore): the closes behind them, by symbol
   const bbCl = new Map();    // symbol -> {day: closes, '1h': [[start, close]], ...}
@@ -803,7 +811,7 @@ export function initStrategies(loadScript, acct) {
   async function loadDaily(syms) {
     const need = syms.filter((s) => !(Date.now() - (dbars.get(s)?.at || 0) < 3600e3));
     if (need.length) {
-      const got = await acct.api().dailyBars(need, new Date(Date.now() - 500 * 864e5).toISOString(), 'all', { alone: syms.length === 1 });
+      const got = await acct.api().dailyBars(need, new Date(Date.now() - 500 * 864e5).toISOString());
       for (const s of need) dbars.set(s, { at: Date.now(), bars: got[s] || [] });
     }
     for (const s of syms) clOf(s).dayBars = dbars.get(s)?.bars || [];
@@ -821,10 +829,13 @@ export function initStrategies(loadScript, acct) {
   // asks only for the bars from the last one kept on
   const ibars = new Map();   // `${tf}|${feed}|${symbol}` -> [{t, c}] in order
   const iso = (ms) => new Date(ms).toISOString();
-  async function loadIntra(syms, tf) {
+  // the sessions a timeframe's MA and bands are computed over (those that have opened)
+  async function intraSessions(tf) {
     const ss = await sessions();
-    const k = Math.min(ss.length, Math.ceil((BB_N + BB_RANK + 1) / Math.ceil(390 / tf.min)) + 1);
-    const sess = ss.slice(-k);
+    return ss.slice(-Math.min(ss.length, Math.ceil((BB_N + BB_RANK + 1) / Math.ceil(390 / tf.min)) + 1));
+  }
+  async function loadIntra(syms, tf) {
+    const sess = await intraSessions(tf);
     if (!sess.length) return;
     const key = (s) => `${tf.id}|${feed.mode}|${s}`;
     const kept = (s) => ibars.get(key(s)) || [];
@@ -834,7 +845,7 @@ export function initStrategies(loadScript, acct) {
     let end = Date.now();
     for (const list of [syms.filter((s) => ibars.has(key(s))), syms.filter((s) => !ibars.has(key(s)))]) {
       if (!list.length) continue;
-      const r = await acct.api().stockBars(list, tf.src, iso(Math.min(...list.map(from))), { alone: syms.length === 1 });
+      const r = await acct.api().stockBars(list, tf.src, iso(Math.min(...list.map(from))));
       Object.assign(bars, r.bars);
       end = Math.min(end, r.end);
     }

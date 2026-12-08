@@ -5,7 +5,7 @@
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
 import * as stream from './stream.js';
-import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS } from './hours.js';
+import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS, latestSessionOpen } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
 const TRADING = { live: 'https://api.alpaca.markets', paper: 'https://paper-api.alpaca.markets' };
@@ -154,6 +154,10 @@ async function loadCache(creds) {
     console.warn('Ignoring unreadable data cache:', e);
     return null;
   }
+}
+// whether history is saved for these keys (and still readable)
+async function hasCache(creds) {
+  try { const id = await cacheId(creds); return !!(await idbDo('readonly', (st) => st.get(id))) && !!(await cacheKey(false)); } catch (_) { return false; }
 }
 async function saveCache(creds, data) {
   try {
@@ -456,15 +460,15 @@ class Alpaca {
 
   // Daily bars, split/dividend adjusted, as {t, c}. `adjustment` 'raw': the prices that actually traded (for valuing
   // what was held on each day).
-  async dailyBars(symbols, startISO, adjustment = 'all', opts = {}) {
-    const { bars } = await this.stockBars(symbols, '1Day', startISO, { ...opts, adjustment });
+  async dailyBars(symbols, startISO, adjustment = 'all') {
+    const { bars } = await this.stockBars(symbols, '1Day', startISO, { adjustment });
     return Object.fromEntries(Object.entries(bars).map(([s, list]) => [s, list.map((b) => ({ t: b.t, c: b.c }))]));
   }
 
   // 5-minute closes over the last two weeks (regular and extended hours; the engine keeps the regular session)
-  async intradayBars(symbols, opts = {}) {
+  async intradayBars(symbols) {
     try {
-      const { bars } = await this.stockBars(symbols, '5Min', iso(new Date(Date.now() - 14 * 864e5)), opts);
+      const { bars } = await this.stockBars(symbols, '5Min', iso(new Date(Date.now() - data.INTRADAY_DAYS * 864e5)));
       return Object.fromEntries(Object.entries(bars).map(([s, list]) => [s, list.map((b) => ({ t: b.t, c: b.c }))]));
     } catch (_) { return {}; }
   }
@@ -809,9 +813,13 @@ async function lastTradeData(api, clock, optSyms, prev, snaps) {
   let bars = same ? p.bars : {}, complete = same ? p.complete : false, barsAt = same ? p.barsAt : 0;
   if (needBars) {
     // after the first download, only the minutes since the last one (less the 16 minutes free plans can't see yet)
-    const start = iso(new Date(same && barsAt ? barsAt - 20 * 6e4 : now - (open ? 1 : 6) * 864e5));
+    // (the first time, from the latest session's open: only that session is used; a symbol with no regular-hours bar
+    // in it (a halt) is looked for over the last 6 days)
+    const start = iso(new Date(same && barsAt ? barsAt - 20 * 6e4 : latestSessionOpen(now)));
     let raw = {}, end = new Date(now - SIP_DELAY_MS);
     try { const r = await api.stockBars(unds, '1Min', start); raw = r.bars; end = new Date(r.end); } catch (_) { raw = {}; }
+    const none = same && barsAt ? [] : unds.filter((u) => !(raw[u] || []).some((b) => inRegularHours(Date.parse(b.t))));
+    if (none.length) try { Object.assign(raw, (await api.stockBars(none, '1Min', iso(new Date(now - 6 * 864e5)))).bars); } catch (_) { /* as before */ }
     const had = bars;
     bars = {};
     complete = !open;
@@ -1098,6 +1106,9 @@ async function legParents(api, cache, openOrders) {
   let at = prev?.mleg_parents_at || 0;
   try {
     const now = Date.now();
+    // a page's first look at the cancelled orders (recentCancels, right after) needs the latest 500 closed orders: the
+    // same download answers this one too (closedOrders keeps it for 30 seconds)
+    if (prev && !cancelSeen) await api.closedOrders();
     add(await api.closedOrders(prev ? new Date(prev.mleg_parents_at - 5 * 6e4).toISOString() : undefined));
     at = now;
   } catch (_) { /* keep what we had */ }
@@ -1796,7 +1807,10 @@ $('form').addEventListener('submit', async (e) => {
   const creds = { key: $('key').value.trim(), secret: $('secret').value.trim(),
     env: document.querySelector('input[name=env]:checked').value };
   const pass = $('pass').value;
-  await lockDevice();                       // new keys replace any previous unlock
+  // new keys replace any previous unlock and saved history; the keys whose history is saved here (saved keys that
+  // prefill the form, or the same ones typed again) keep it, so it isn't all downloaded again
+  if (await hasCache(creds)) { try { await idbDo('readwrite', (st) => st.delete(UNLOCK_ID)); } catch (_) { /* IndexedDB unavailable */ } }
+  else await lockDevice();
   if ($('remember').checked) {
     const ok = await saveCreds(creds, pass);
     if (!ok) alert('This browser blocked local storage, so the keys were not saved.');

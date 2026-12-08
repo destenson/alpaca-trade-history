@@ -83,6 +83,12 @@ export function nextTradingDay(day) {
   while (!isTradingDay(d)) d = addDays(d, 1);
   return d;
 }
+/** The trading day before `day`. */
+export function prevTradingDay(day) {
+  let d = addDays(day, -1);
+  while (!isTradingDay(d)) d = addDays(d, -1);
+  return d;
+}
 /** Trading days after `from` up to and including `to` (0 when `to` <= `from`). */
 export function tradingDaysBetween(from, to) {
   let n = 0;
@@ -94,6 +100,13 @@ export const regularOpen = (day) => nyAt(day, REGULAR_OPEN);
 export const regularClose = (day) => nyAt(day, REGULAR_CLOSE);
 /** The regular session's actual close on `day`: 13:00 on early-close days. */
 export const sessionClose = (day) => nyAt(day, isEarlyClose(day) ? EARLY_CLOSE : REGULAR_CLOSE);
+/** The open (9:30) of the latest regular session whose first minutes can be had on any feed at `ms` (the full feed's
+ *  come 16 minutes late, plus a few minutes' margin): where that session's 1-minute bars start. */
+export function latestSessionOpen(ms = Date.now()) {
+  let day = nyDay(ms);
+  while (!isTradingDay(day) || ms < regularOpen(day) + SIP_DELAY_MS + 5 * 6e4) day = prevTradingDay(day);
+  return regularOpen(day);
+}
 /** When an option expiring on `exp` stops trading: the regular close, 16:00 New York (early closes aren't applied,
  *  so every price stays as it was). */
 export const expClose = (exp) => regularClose(exp);

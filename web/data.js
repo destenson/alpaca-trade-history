@@ -23,6 +23,8 @@
 import { stockLive, nextStockOpen, nextOvernightOpen, nextOptionsOpen, stockSession, optionsOpen, justClosed, nyDay, nyAt, regularOpen, isTradingDay, SIP_DELAY_MS } from './hours.js';
 
 export const FRESH_MS = 30e3, SNAP_MS = 4e3, CLOCK_MS = 10 * 60e3, STREAM_SNAP_MS = 5 * 60e3;
+// how far back the 5-minute bars go (the report's and the explorer's pace bars, and the day ranges), so they share one download
+export const INTRADAY_DAYS = 14;
 const TF_MS = { '1Min': 6e4, '5Min': 3e5, '15Min': 9e5, '30Min': 18e5, '1Hour': 36e5, '1Day': 864e5 };
 const tfMs = (tf) => TF_MS[tf] ?? 6e4;
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -106,17 +108,14 @@ function saveLater(s, api, k, timeframe, now, grew = false) {
 /** Stock bars through the cache. `net(symbols, timeframe, start, {adjustment, end})` downloads (Alpaca.fetchBars:
  *  {bars, end}); `feedMode` is the header's Feed. Returns what `net` would: {bars: {symbol: [raw bar]} from `start`,
  *  in time order, end: the time (ms) they reach}. A request with an `end` goes straight to the network. */
-export async function stockBars(api, net, feedMode, symbols, timeframe, start, { adjustment, end: until, alone = false } = {}) {
+export async function stockBars(api, net, feedMode, symbols, timeframe, start, { adjustment, end: until } = {}) {
   if (until != null) { count(`bars ${timeframe}`, false); return net(symbols, timeframe, start, { adjustment, end: until }); }
   const s = store(api), adj = adjustment || 'raw', startMs = Date.parse(start);
   const key = (sym) => `${sym}|${timeframe}|${feedMode}|${adj}`;
   const syms = [...new Set(symbols)];
-  // the other symbols kept for this timeframe, feed and adjustment (not being downloaded now): when this request has
-  // to download the latest bars, theirs come in the same download, so the next request finds them fresh (`alone`: not,
-  // for a request that must not wait on or download for other symbols, such as the explorer's for the symbol it shows)
-  const suffix = `|${timeframe}|${feedMode}|${adj}`, asked = new Set(syms);
-  const others = alone ? [] : [...s.bars.keys()].filter((k) => k.endsWith(suffix) && !s.busy.has(k)).map((k) => k.slice(0, -suffix.length)).filter((x) => !asked.has(x));
-  return serial(s, [...syms, ...others].map(key), async () => {
+  // only the symbols asked for: another kept symbol's latest bars are downloaded when it's asked for itself (riding
+  // along here, they were downloaded for nothing whenever nobody asked for them within FRESH_MS)
+  return serial(s, syms.map(key), async () => {
     await loadSaved(s, api, syms.map(key));
     const now = Date.now();
     const fresh = (e) => e && now - e.at < FRESH_MS || (e && stocksSettled(e.at, now));
@@ -127,13 +126,13 @@ export async function stockBars(api, net, feedMode, symbols, timeframe, start, {
       if (!e) { full.push(sym); continue; }
       // adjusted daily history: all of it again every FULL_DAYS
       if (timeframe === '1Day' && adj === 'all' && !(now - (e.fullAt ?? e.at) < FULL_DAYS * 864e5)) { full.push(sym); continue; }
-      if (e.from > startMs) {
+      // (only when a bar can start before the kept ones: requests made moments apart ask from moments apart)
+      if (e.from > startMs && lastBarStart(e.from, timeframe) >= startMs) {
         if (timeframe === '1Day' && adj === 'all') { full.push(sym); continue; }   // adjusted history: one scale
         heads.set(sym, e.from);
       }
       if (!fresh(e)) tails.set(sym, tailStart(e, timeframe));
     }
-    if (tails.size) for (const sym of others) { const e = s.bars.get(key(sym)); if (e && !fresh(e)) tails.set(sym, tailStart(e, timeframe)); }
     // symbols whose downloads start within 3 days of each other share one, from the earliest start
     const group = (m) => {
       const g = new Map();
@@ -213,6 +212,13 @@ function tailStart(e, timeframe) {
   if (timeframe === '1Day') return Math.max(e.from, nyAt(nyDay(settled), 0));
   const len = tfMs(timeframe);
   return Math.max(e.from, Math.floor(settled / len) * len);
+}
+// the start of the last bar that begins before `t` (intraday bars are aligned to their length; a daily bar starts at
+// midnight New York)
+function lastBarStart(t, timeframe) {
+  if (timeframe === '1Day') return nyAt(nyDay(t - 1), 0);
+  const len = tfMs(timeframe);
+  return (Math.ceil(t / len) - 1) * len;
 }
 // whether freshly downloaded adjusted bars disagree with the kept ones where they overlap (a split or a dividend)
 function rescaled(old, fresh) {
