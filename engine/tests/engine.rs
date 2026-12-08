@@ -345,3 +345,19 @@ fn ignored_fills_never_happened() {
     assert!(a.trades.is_empty());
     assert!(approx(a.ledger.open_lots.values().flatten().map(|l| l.qty).sum::<f64>(), 10.0));
 }
+
+#[test]
+fn ignored_share_delivery_never_happened() {
+    use alpaca_engine::analysis::{run, Ignore};
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2025-01-02", "net_amount": "10000"}),
+        json!({"activity_type": "OPTRD", "date": "2025-01-06", "symbol": "XYZ", "qty": "100", "price": "40", "net_amount": "-4000", "id": "act-1"}),
+        fill("2025-01-07T15:00:00Z", "XYZ", "buy", 5.0, 41.0, Some("a")),
+    ];
+    let b = json!({"activities": acts});
+    let mut bd = alpaca_engine::bundle_from_json(&b);
+    bd.ignore = Ignore { fills: ["act-1".to_string()].into(), ..Default::default() };
+    let a = run(bd, &[], 120.0, None, 0.0);
+    // the delivery of 100 shares is gone: only the 5 bought are held
+    assert!(approx(a.ledger.open_lots.values().flatten().map(|l| l.qty).sum::<f64>(), 5.0));
+}

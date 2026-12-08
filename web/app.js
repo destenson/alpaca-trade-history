@@ -1474,12 +1474,17 @@ let lastSig = null;
 // what the Ignore popup leaves out (see the popup, further down)
 const IGNORE_KEY = 'aa-ignore';
 const undOf = (sym) => { const m = /^([A-Z.]+)\d{6}[CP]\d{8}$/.exec(sym || ''); return m ? m[1] : sym; };
+// closed trades can no longer be ignored: forget any saved by earlier versions of the popup
+try {
+  const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || 'null');
+  if (v && 'trades' in v) { delete v.trades; localStorage.setItem(IGNORE_KEY, JSON.stringify(v)); }
+} catch (_) { /* storage unavailable */ }
 function ignoreOpt() {
   try {
     const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || '{}');
     const keys = (x) => (Array.isArray(x) ? x : []).map((t) => t.key);
-    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], trades: keys(v.trades), fills: keys(v.fills) };
-  } catch (_) { return { symbols: [], trades: [], fills: [] }; }
+    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], fills: keys(v.fills) };
+  } catch (_) { return { symbols: [], fills: [] }; }
 }
 const isIgnored = (sym) => { const s = ignoreOpt().symbols; return !!sym && (s.includes(sym) || s.includes(undOf(sym))); };
 const orderIgnored = (o) => isIgnored(o.symbol) || (o.legs || []).some((l) => isIgnored(l.symbol));
@@ -1861,31 +1866,34 @@ $('viewShare').addEventListener('click', () => show('share'));
 $('dlFull').addEventListener('click', () => download('full'));
 
 // ------------------------------------------------------------------------------- ignore
-// The Ignore popup: symbols, closed trades and fills the reader leaves out of every tab, as if they never happened.
-// Saved in this browser as {symbols: [...], trades: [{key, label}], fills: [{key, label}]} (a fill's key is its
-// activity id); the engine takes them out of the account data (``analysis::Ignore``), and the explorer's positions
-// and orders leave out the ignored symbols.
+// The Ignore popup: symbols and fills the reader leaves out of every tab, as if they never happened. A "fill" is any
+// activity that changes a position (order fills, and the assignments, exercises, expirations and share deliveries
+// they bring). Saved in this browser as {symbols: [...], fills: [{key, label}]} (a fill's key is its activity id);
+// the engine takes them out of the account data (``analysis::Ignore``), and the explorer's positions and orders
+// leave out the ignored symbols.
 function ignoreList() {
   try {
     const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || '{}');
     const arr = (x) => (Array.isArray(x) ? x : []);
-    return { symbols: arr(v.symbols), trades: arr(v.trades), fills: arr(v.fills) };
-  } catch (_) { return { symbols: [], trades: [], fills: [] }; }
+    return { symbols: arr(v.symbols), fills: arr(v.fills) };
+  } catch (_) { return { symbols: [], fills: [] }; }
 }
-let ignLabels = {};       // key -> label of every trade and fill listed in the popup, saved with the ticked ones
+let ignLabels = {};       // key -> label of every fill listed in the popup, saved with the ticked ones
 let ignFillRows = {};     // fill key -> its activity, for the net-position warning
-// Only the trades and fills whose label has every word typed in Search, and that fall within From and To (a trade
-// from its opening day to its closing day)
+// Only the fills whose label has every word typed in Search, and that fall within From and To
 function ignFilter() {
   const words = $('ignQ').value.toLowerCase().split(/\s+/).filter(Boolean);
   const from = $('ignFrom').value, to = $('ignTo').value;
-  for (const l of [...$('ignTrades').children, ...$('ignFills').children]) {
+  for (const l of $('ignFills').children) {
     const text = l.textContent.toLowerCase();
     const days = (text.match(/\d{4}-\d{2}-\d{2}/g) || []).sort();
     const d0 = days[0], d1 = days[days.length - 1];
     l.hidden = !(words.every((w) => text.includes(w)) && (!from || !d1 || d1 >= from) && (!to || !d0 || d0 <= to));
   }
 }
+// The activities that change a position, and by how much (an order fill by its side, the others by their signed qty)
+const POS_TYPES = ['FILL', 'OPASN', 'OPEXC', 'OPEXP', 'OPTRD', 'OPCA', 'SPLIT', 'SPIN', 'MA', 'NC', 'REORG', 'JNLS', 'ACATS'];
+const fillQty = (a) => (a.activity_type === 'FILL' ? Math.abs(Number(a.qty) || 0) * (String(a.side).startsWith('sell') ? -1 : 1) : Number(a.qty) || 0);
 // Ticked fills that change what's held: a loud warning naming each symbol, with its net position before and after
 function ignWarn() {
   const gone = new Set([...$('ignSyms').querySelectorAll('input:checked')].map((cb) => cb.dataset.k));
@@ -1893,8 +1901,7 @@ function ignWarn() {
   for (const cb of $('ignFills').querySelectorAll('input:checked')) {
     const a = ignFillRows[cb.dataset.k];
     if (!a || gone.has(undOf(a.symbol))) continue;
-    const q = Math.abs(Number(a.qty) || 0) * (String(a.side).startsWith('sell') ? -1 : 1);
-    delta[a.symbol] = (delta[a.symbol] || 0) + q;
+    delta[a.symbol] = (delta[a.symbol] || 0) + fillQty(a);
   }
   const held = {};
   for (const p of lastBundle?.positions || []) held[p.symbol] = (held[p.symbol] || 0) + (Number(p.qty) || 0);
@@ -1923,21 +1930,23 @@ $('ignoreBtn').addEventListener('click', () => {
   for (const p of lastBundle.positions || []) if (p.symbol) syms.add(undOf(p.symbol));
   $('ignSyms').replaceChildren(...[...syms].sort().map((x) => box(x, x, ig.symbols.includes(x))));
   const day = (t) => String(t || '').slice(0, 10);
-  const trades = (reports?.trades || []).map((t) => ({ key: t.key, label: `${day(t.close)} ${t.symbol} ${t.asset} ${t.side} ${t.qty} · opened ${day(t.open)} · P&L ${fmtMoney(t.pnl, true)}` }));
-  const known = new Set(trades.map((t) => t.key));
-  $('ignTrades').replaceChildren(...ig.trades.filter((t) => !known.has(t.key)).map((t) => box(t.key, t.label, true)),
-    ...trades.map((t) => box(t.key, t.label, false)));
-  // every fill in the account's history, newest first, with the ignored ones at the top, ticked
-  const acts = (lastBundle.activities || []).filter((a) => a.activity_type === 'FILL' && a.id);
+  // every activity that changed a position, newest first, with the ignored ones at the top, ticked
+  const acts = (lastBundle.activities || []).filter((a) => POS_TYPES.includes(a.activity_type) && a.id && a.symbol && fillQty(a));
   ignFillRows = Object.fromEntries(acts.map((a) => [a.id, a]));
-  const fills = acts.map((a) => ({ key: a.id, t: String(a.transaction_time || ''), label: `${day(a.transaction_time)} ${a.symbol} ${a.side} ${+a.qty} @ $${+a.price}` }))
+  const when = (a) => String(a.transaction_time || a.date || '');
+  const label = (a) => {
+    if (a.activity_type === 'FILL') return `${day(when(a))} ${a.symbol} ${a.side} ${+a.qty} @ $${+a.price}`;
+    const q = fillQty(a), px = Number(a.price) || 0;
+    return `${day(when(a))} ${a.symbol} ${a.description || a.activity_type} ${q > 0 ? '+' : ''}${+q}${px ? ` @ $${px}` : ''}`;
+  };
+  const fills = acts.map((a) => ({ key: a.id, t: when(a), label: label(a) }))
     .sort((x, y) => (x.t < y.t ? 1 : x.t > y.t ? -1 : 0));
   const off = new Set(ig.fills.map((f) => f.key));
   const listed = new Set(fills.map((f) => f.key));
   $('ignFills').replaceChildren(...ig.fills.filter((f) => !listed.has(f.key)).map((f) => box(f.key, f.label, true)),
     ...fills.filter((f) => off.has(f.key)).map((f) => box(f.key, f.label, true)),
     ...fills.filter((f) => !off.has(f.key)).map((f) => box(f.key, f.label, false)));
-  ignLabels = Object.fromEntries([...ig.trades, ...trades, ...ig.fills, ...fills].map((t) => [t.key, t.label]));
+  ignLabels = Object.fromEntries([...ig.fills, ...fills].map((t) => [t.key, t.label]));
   ignFilter();
   ignWarn();
   $('ignDlg').showModal();
@@ -1949,7 +1958,7 @@ $('ignCancel').addEventListener('click', () => $('ignDlg').close());
 $('ignGo').addEventListener('click', async () => {
   const on = (id) => [...$(id).querySelectorAll('input:checked')].map((cb) => cb.dataset.k);
   const lab = (key) => ({ key, label: ignLabels[key] || key });
-  const next = { symbols: on('ignSyms'), trades: on('ignTrades').map(lab), fills: on('ignFills').map(lab) };
+  const next = { symbols: on('ignSyms'), fills: on('ignFills').map(lab) };
   $('ignDlg').close();
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   if (same(next, ignoreList())) return;

@@ -186,7 +186,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
           <button type="button" id="viewShare" title="Safe to publish: returns and stats only, dollars normalized to a $10,000 account, no positions or account details">Shareable view</button>
         </div>
         <button type="button" id="refresh" class="primary" title="Re-download your account data with the keys from this session">Refresh</button>
-        <button type="button" id="ignoreBtn" class="ghost" title="Pick symbols and closed trades to leave out of every tab">Ignore…</button>
+        <button type="button" id="ignoreBtn" class="ghost" title="Pick symbols and fills to leave out of every tab">Ignore…</button>
         <button type="button" id="dlFull" class="ghost">Download full</button>
         <button type="button" id="dlShare" class="ghost">Download shareable</button>
         <button type="button" id="lock" class="ghost" hidden title="Require the passphrase again on this device">Lock</button>
@@ -235,20 +235,18 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
   </div>
 </dialog>
 <dialog id="ignDlg" aria-labelledby="ignTitle">
-  <h3 id="ignTitle">Ignore symbols, trades and fills</h3>
-  <p class="muted">Ticked symbols, closed trades and fills are left out of every tab, as if they never happened. A symbol takes its option contracts with it. A fill is left out on its own, so what you hold afterwards can differ from your account. Saved in this browser.</p>
+  <h3 id="ignTitle">Ignore symbols and fills</h3>
+  <p class="muted">Ticked symbols and fills are left out of every tab, as if they never happened. A symbol takes its option contracts with it. Fills include assignments, exercises, expirations and the share deliveries they make. A fill is left out on its own, so what you hold afterwards can differ from your account. Saved in this browser.</p>
   <p id="ignWarn" class="xwarn today" role="alert" hidden></p>
   <p class="ordwhat">Symbols</p>
   <div id="ignSyms" class="ignlist"></div>
   <div class="ordrow">
-    <label class="grow" title="Shows only the closed trades and fills with every word typed">Search<input id="ignQ" type="search" spellcheck="false" autocomplete="off" placeholder="symbol, side, date…"></label>
+    <label class="grow" title="Shows only the fills with every word typed">Search<input id="ignQ" type="search" spellcheck="false" autocomplete="off" placeholder="symbol, side, date…"></label>
   </div>
   <div class="ordrow">
     <label>From<input id="ignFrom" type="date"></label>
     <label>To<input id="ignTo" type="date"></label>
   </div>
-  <p class="ordwhat">Closed trades</p>
-  <div id="ignTrades" class="ignlist"></div>
   <p class="ordwhat">Fills</p>
   <div id="ignFills" class="ignlist"></div>
   <div class="ordbtns">

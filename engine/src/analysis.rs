@@ -62,8 +62,9 @@ impl Bundle {
 
 /// Symbols, closed trades and fills the reader chose to ignore everywhere, as if they never happened. A symbol takes
 /// out every activity, position and order in it, and an underlying's symbol takes its option contracts too. A closed
-/// trade (`Trade::key`) takes its quantity out of the fills that opened and closed it. A fill (its activity id) is
-/// taken out on its own, so the positions it leaves can differ from the ones the account holds.
+/// trade (`Trade::key`) takes its quantity out of the fills that opened and closed it. A fill (its activity id: an
+/// order fill, or an assignment, exercise, expiration or share delivery) is taken out on its own, so the positions
+/// it leaves can differ from the ones the account holds.
 #[derive(Clone, Debug, Default)]
 pub struct Ignore {
     pub symbols: HashSet<String>,
@@ -81,7 +82,7 @@ impl Ignore {
 fn drop_ignored(b: &mut Bundle) {
     if !b.ignore.fills.is_empty() {
         let fills = std::mem::take(&mut b.ignore.fills);
-        b.activities.retain(|a| !(jv::s(a, "activity_type") == "FILL" && fills.contains(&jv::s(a, "id"))));
+        b.activities.retain(|a| !fills.contains(&jv::s(a, "id")));
         b.ignore.fills = fills;
     }
     if b.ignore.symbols.is_empty() {
