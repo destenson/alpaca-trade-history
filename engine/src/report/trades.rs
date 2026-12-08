@@ -81,7 +81,13 @@ impl<'a> Report<'a> {
         let n = t.len();
         let fees: f64 = t.iter().map(|x| x.fees).sum();
         let (wm, lm) = (util::mean(&w), util::mean(&l));
+        // lots closed on today's date in New York, the same date the Closed column shows
+        let today = self.today();
+        let td: Vec<&&Trade> = t.iter().filter(|x| util::ny_date(&x.close_time) == today).collect();
+        let td_fees: f64 = td.iter().map(|x| x.fees).sum();
         let mut parts = vec![Self::tiles(&[
+            ("Realized today".into(), money(td.iter().map(|x| x.pnl).sum(), true, 0),
+                format!("{} closed lots{}", td.len(), if self.share { String::new() } else { format!(" · fees {}", money(td_fees, false, 2)) })),
             ("Realized P&L".into(), money(pnl.iter().sum(), true, 0), format!("{} closed lots{}", n, if self.share { String::new() } else { format!(" · fees {}", money(fees, false, 2)) })),
             ("Win rate".into(), pct(w.len() as f64 / n as f64, false, 0), format!("{} wins / {} losses", w.len(), l.len())),
             ("Avg win / loss".into(), format!("{} / {}", money(wm, false, 0), money(lm, false, 0)),
