@@ -2172,7 +2172,7 @@ export function initStrategies(loadScript, acct) {
   // Every defined-risk strategy on the listed, quoted contracts of every listed expiration, both
   // sides, quantity 1, ranked by expected P/L under the distribution that expiration's smile prices in.
   const sc = { run: 0, rows: [], key: 'ev', dir: -1, qcache: {} };
-  const SCAN_STRIKES = 30, SCAN_KEEP = 300, SCAN_POOL = 40000;
+  const SCAN_STRIKES = 30, SCAN_CHUNK = 200, SCAN_POOL = 40000;   // rows are drawn SCAN_CHUNK at a time as the table scrolls
   const RR_UP = 1.1, RR_DOWN = 0.9;     // the reward/risk cap: 10% a session up, 10% a session down
   function strikeCombos(id, ks, spot) {
     const n = ks.length, out = [];
@@ -2482,22 +2482,24 @@ export function initStrategies(loadScript, acct) {
     }
     for (const r of kept) r.conf = r.mine.length + (r.over ? 1 : 0);
     kept.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
-    const rows = kept.slice(0, SCAN_KEEP);
+    const rows = kept;
     const byRank = new Map(sc.rows.map((r) => [r.rank, r]));
     tbl.hidden = !rows.length;
     if (sc.about) {
       $('scStatus').textContent = !sc.rows.length ? 'No defined-risk candidates with live quotes.'
         : !rows.length ? `Nothing of ${sc.rows.length.toLocaleString()} candidates matches these filters (${sc.about}).`
-        : `${byRv ? `Expected P/L and # at ${st.und}'s 20-day realized volatility, ${(sc.rv * 100).toFixed(0)}%. ` : combo === 'rv' ? `No realized volatility for ${st.und}: expected P/L at implied volatility. ` : ''}${!showOver ? `${rows.length < kept.length ? `Top ${rows.length} of ` : ''}${kept.length.toLocaleString()} with no wash between them, from ` : rows.length < pool.length ? `Top ${rows.length} of ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
+        : `${byRv ? `Expected P/L and # at ${st.und}'s 20-day realized volatility, ${(sc.rv * 100).toFixed(0)}%. ` : combo === 'rv' ? `No realized volatility for ${st.und}: expected P/L at implied volatility. ` : ''}${!showOver ? `${kept.length.toLocaleString()} with no wash between them, from ` : ''}${pool.length.toLocaleString()} matching of ${sc.rows.length.toLocaleString()} candidates (${sc.about}).`;
     }
     for (const th of tbl.querySelectorAll('th')) {
       if (th.dataset.k === k) th.setAttribute('aria-sort', d > 0 ? 'ascending' : 'descending'); else th.removeAttribute('aria-sort');
     }
-    $('scRows').replaceChildren(...rows.map((r) => {
+    const rowOf = (r) => {
       const over = r.over ? byRank.get(r.over) : null;
       const tag = over ? el('span', { class: 'sflag', text: `overlaps #${r.over}`, title: `Would wash with #${r.over}: ${over.name} · ${expLabel(over.exp)} · ${over.strikes}` }) : null;
       tag?.addEventListener('click', (e) => {
         e.stopPropagation();
+        const at = rows.findIndex((x) => x.rank === r.over);
+        if (at >= 0) more(at + 1);
         const to = $('scRows').querySelector(`tr[data-rank="${r.over}"]`), wrap = tbl.parentElement;
         if (to) { wrap.scrollTop = to.offsetTop - tbl.tHead.offsetHeight; to.focus({ preventScroll: true }); }
       });
@@ -2519,7 +2521,15 @@ export function initStrategies(loadScript, acct) {
       tr.addEventListener('click', go);
       tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
       return tr;
-    }));
+    };
+    // every matching row, drawn a chunk at a time as the table scrolls near its end (thousands at once would stall the page)
+    const more = (upTo) => {
+      const n = $('scRows').children.length, to = Math.min(rows.length, Math.max(upTo || 0, n + SCAN_CHUNK));
+      if (to > n) $('scRows').append(...rows.slice(n, to).map(rowOf));
+    };
+    $('scRows').replaceChildren();
+    sc.more = () => { const w = tbl.parentElement; if (w.scrollTop + w.clientHeight >= w.scrollHeight - 400) more(); };
+    more();
   }
   function loadCandidate(r) {
     const q = sc.qcache[st.und + r.exp];
@@ -2532,6 +2542,7 @@ export function initStrategies(loadScript, acct) {
     renderLegs(); update();     // the page stays where it is: the builder below updates in place
   }
   $('scRun').addEventListener('click', runScan);
+  $('scRows').closest('table').parentElement.addEventListener('scroll', () => sc.more?.(), { passive: true });
   // Max spread and Max natural: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   for (const id of ['scMaxSpr', 'scMaxNat']) $(id).addEventListener('input', (e) => { if (!e.inputType && $(id).value !== '' && Number($(id).value) <= 0) $(id).value = ''; });
   for (const id of ['scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scCombo', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
