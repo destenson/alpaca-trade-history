@@ -184,6 +184,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
           <button type="button" id="viewShare" title="Safe to publish: returns and stats only, dollars normalized to a $10,000 account, no positions or account details">Shareable view</button>
         </div>
         <button type="button" id="refresh" class="primary" title="Re-download your account data with the keys from this session">Refresh</button>
+        <button type="button" id="ignoreBtn" class="ghost" title="Pick symbols and closed trades to leave out of every tab">Ignore…</button>
         <button type="button" id="dlFull" class="ghost">Download full</button>
         <button type="button" id="dlShare" class="ghost">Download shareable</button>
         <button type="button" id="lock" class="ghost" hidden title="Require the passphrase again on this device">Lock</button>
@@ -229,6 +230,19 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <span class="grow"></span>
     <button type="button" id="ordCancel" class="ghost">Close</button>
     <button type="button" id="ordGo" class="primary">Review change</button>
+  </div>
+</dialog>
+<dialog id="ignDlg" aria-labelledby="ignTitle">
+  <h3 id="ignTitle">Ignore symbols and trades</h3>
+  <p class="muted">Ticked symbols and closed trades are left out of every tab, as if they never happened. A symbol takes its option contracts with it. Saved in this browser.</p>
+  <p class="ordwhat">Symbols</p>
+  <div id="ignSyms" class="ignlist"></div>
+  <p class="ordwhat">Closed trades</p>
+  <div id="ignTrades" class="ignlist"></div>
+  <div class="ordbtns">
+    <span class="grow"></span>
+    <button type="button" id="ignCancel" class="ghost">Close</button>
+    <button type="button" id="ignGo" class="primary">Apply</button>
   </div>
 </dialog>
 <script type="module" src="app.js"></script>

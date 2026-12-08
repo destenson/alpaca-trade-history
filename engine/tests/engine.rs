@@ -296,3 +296,33 @@ fn peak_capital_is_net_cash_paid() {
     ]);
     assert!(approx(peak_capital(&l, None)["XYZ"], 400.0));
 }
+
+#[test]
+fn ignored_symbols_and_trades_never_happened() {
+    use alpaca_engine::analysis::{run, Ignore};
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2025-01-02", "net_amount": "10000"}),
+        fill("2025-01-06T15:00:00Z", "XYZ", "buy", 10.0, 40.0, Some("a")),
+        fill("2025-01-07T15:00:00Z", "XYZ", "sell", 4.0, 42.0, Some("b")),
+        fill("2025-01-08T15:00:00Z", "XYZ", "sell", 6.0, 39.0, Some("c")),
+        fill("2025-01-06T15:00:00Z", "ABC250117C00050000", "buy", 1.0, 2.0, Some("d")),
+        fill("2025-01-08T15:00:00Z", "ABC250117C00050000", "sell", 1.0, 3.0, Some("e")),
+    ];
+    let b = json!({"activities": acts});
+    let all = run(alpaca_engine::bundle_from_json(&b), &[], 120.0, None, 0.0);
+    assert_eq!(all.trades.len(), 3);
+    // the whole underlying: its option contracts go too
+    let mut bd = alpaca_engine::bundle_from_json(&b);
+    bd.ignore = Ignore { symbols: ["ABC".to_string()].into(), ..Default::default() };
+    let a = run(bd, &[], 120.0, None, 0.0);
+    assert!(a.trades.iter().all(|t| t.underlying == "XYZ") && a.trades.len() == 2);
+    // one closed trade: the other one from the same buy stays, at its own quantity and P&L
+    let key = all.trades.iter().find(|t| t.symbol == "XYZ" && approx(t.qty, 4.0)).unwrap().key.clone();
+    let mut bd = alpaca_engine::bundle_from_json(&b);
+    bd.ignore = Ignore { trades: [key].into(), ..Default::default() };
+    let a = run(bd, &[], 120.0, None, 0.0);
+    let x: Vec<_> = a.trades.iter().filter(|t| t.symbol == "XYZ").collect();
+    assert_eq!(x.len(), 1);
+    assert!(approx(x[0].qty, 6.0) && approx(x[0].pnl, -6.0), "{} {}", x[0].qty, x[0].pnl);
+    assert!(a.ledger.open_lots.is_empty());
+}

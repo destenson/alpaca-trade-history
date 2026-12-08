@@ -70,6 +70,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         last_trades: obj_or_empty("last_trades"),
         day_range: obj_or_empty("day_range"),
         value_at: Default::default(),
+        ignore: Default::default(),
         mleg_parents: d.get("mleg_parents").and_then(|m| m.as_object()).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default(),
     }
 }
@@ -121,7 +122,11 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
         Some(c) => c.a.clone(),
         None => {
             let d: Value = serde_json::from_str(bundle_json).map_err(|e| format!("bad bundle JSON: {}", e))?;
-            let b = bundle_from_json(&d);
+            let mut b = bundle_from_json(&d);
+            // what the reader chose to ignore (the page's Ignore popup)
+            let ig = opts.get("ignore");
+            let set = |k: &str| -> std::collections::HashSet<String> { jv::arr(ig.and_then(|i| i.get(k))).iter().filter_map(|v| v.as_str().map(String::from)).collect() };
+            b.ignore = analysis::Ignore { symbols: set("symbols"), trades: set("trades") };
             if b.activities.is_empty() {
                 return Err("This account has no activity yet - nothing to analyze.".into());
             }
@@ -206,7 +211,10 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     // the option contracts held now, by the order that opened them, for the Strategy explorer's open positions
     let open_groups: Vec<Value> = a.open_groups().into_iter().map(|(id, und, legs)| json!({"id": id, "und": und,
         "legs": legs.into_iter().map(|(s, q, c)| json!({"symbol": s, "qty": q, "cost": report::jf(c)})).collect::<Vec<_>>()})).collect();
-    let out = json!({"full": full, "share": shared, "summary": summary, "pricing": side(use_model), "auto": side(auto_model), "alt": alt, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups, "kf": kalman::saved(&now)}).to_string();
+    // every closed trade not ignored, newest first, for the Ignore popup's list
+    let trades: Vec<Value> = a.ledger.closed_df().iter().rev().map(|t| json!({"key": t.key, "symbol": t.symbol, "side": t.direction(), "asset": t.asset(),
+        "qty": t.qty, "open": report::iso(&t.open_time), "close": report::iso(&t.close_time), "pnl": report::jf(t.pnl)})).collect();
+    let out = json!({"full": full, "share": shared, "summary": summary, "pricing": side(use_model), "auto": side(auto_model), "alt": alt, "warnings": a.warnings, "alerts": a.alerts, "fully_paid": fully_paid, "open_groups": open_groups, "trades": trades, "kf": kalman::saved(&now)}).to_string();
     CACHE.with(|cc| *cc.borrow_mut() = cache);
     Ok(out)
 }

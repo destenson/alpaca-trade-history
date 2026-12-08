@@ -384,6 +384,8 @@ impl Combo {
 /// A closed trade after merging partial fills (one row of ``closed_df``).
 #[derive(Clone, Debug)]
 pub struct Trade {
+    /// what identifies this closed trade from one download to the next (see `trade_key`)
+    pub key: String,
     pub symbol: String,
     pub underlying: String,
     pub is_option: bool,
@@ -479,6 +481,7 @@ impl Ledger {
                 }
                 let hold = util::secs(&ot, &ct) / 86400.0;
                 Trade {
+                    key: trade_key(&f.symbol, f.long, &f.open_key, &f.close_key),
                     symbol: f.symbol.clone(),
                     underlying: f.underlying.clone(),
                     is_option: f.is_option,
@@ -948,6 +951,11 @@ pub fn classify(c: &Combo) -> String {
         "mixed"
     };
     format!("Custom {}-leg ({})", n, side)
+}
+
+/// A closed trade's identity: its symbol, side, and the orders (or instants) that opened and closed it.
+pub fn trade_key(symbol: &str, long: bool, open_key: &str, close_key: &str) -> String {
+    format!("{}|{}|{}|{}", symbol, if long { "long" } else { "short" }, open_key, close_key)
 }
 
 /// Best-effort defined risk ($) at entry; NaN when undefined.

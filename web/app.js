@@ -1436,7 +1436,7 @@ async function liveTick() {
     if (sig === lastSig || refreshing) return;
     const mod = await loadEngine();
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state }));
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
     await whenStill();
     if (refreshing || $('ordDlg').open || rpEdited() || lastBundle.activities !== b.activities) return;   // something else took over meanwhile
     lastBundle = b; lastSig = sig; lastOrders = orders; lastPositions = positions;
@@ -1469,6 +1469,17 @@ function bundleSig(b) {
   ]);
 }
 let lastSig = null;
+// what the Ignore popup leaves out (see the popup, further down)
+const IGNORE_KEY = 'aa-ignore';
+const undOf = (sym) => { const m = /^([A-Z.]+)\d{6}[CP]\d{8}$/.exec(sym || ''); return m ? m[1] : sym; };
+function ignoreOpt() {
+  try {
+    const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || '{}');
+    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], trades: (Array.isArray(v.trades) ? v.trades : []).map((t) => t.key) };
+  } catch (_) { return { symbols: [], trades: [] }; }
+}
+const isIgnored = (sym) => { const s = ignoreOpt().symbols; return !!sym && (s.includes(sym) || s.includes(undOf(sym))); };
+const orderIgnored = (o) => isIgnored(o.symbol) || (o.legs || []).some((l) => isIgnored(l.symbol));
 let lastBundle = null;     // what the report on screen was built from (live updates swap in fresh quotes)
 async function analyze(creds, force = false, onlyIfChanged = false) {
   const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
@@ -1489,7 +1500,7 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   step(`Rebuilding ${bundle.activities.length} activities into lots, strategies and charts…`);
   await new Promise((r) => setTimeout(r, 30));  // let the progress text paint
   await kf.ready;
-  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state };
+  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() };
   const out = await runEngine(mod, bundleJson(bundle), JSON.stringify(opts));
   lastBundle = bundle;
   return out;
@@ -1648,7 +1659,7 @@ modelSel.addEventListener('change', async (e) => {
   try {
     const mod = await loadEngine();
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state }));
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
     if (refreshing || lastBundle !== b || model.mode !== v) return;
     applyResult(out);
   } catch (err) {
@@ -1717,9 +1728,9 @@ function styleEl(id) {
 const strategies = initStrategies(loadScript, {
   api: () => (lastCreds ? new Alpaca(lastCreds) : null),
   data: DATA,
-  positions: () => lastPositions,
+  positions: () => lastPositions.filter((p) => !isIgnored(p.symbol)),
   place: (order, ref) => openOrderDialog({ id: 'strat', order, ref }, true),
-  orders: () => lastOrders,
+  orders: () => lastOrders.filter((o) => !orderIgnored(o)),
   // the option contracts held, by the order that opened them (the engine's lots), for the open positions list
   openGroups: () => reports?.open_groups || [],
   // the compiled engine, for the explorer's Kalman filters
@@ -1840,6 +1851,62 @@ $('unlockForget').addEventListener('click', forget);
 $('viewFull').addEventListener('click', () => show('full'));
 $('viewShare').addEventListener('click', () => show('share'));
 $('dlFull').addEventListener('click', () => download('full'));
+
+// ------------------------------------------------------------------------------- ignore
+// The Ignore popup: symbols and closed trades the reader leaves out of every tab, as if they never happened. Saved
+// in this browser as {symbols: [...], trades: [{key, label}]}; the engine takes them out of the account data
+// (``analysis::Ignore``), and the explorer's positions and orders leave out the ignored symbols.
+function ignoreList() {
+  try {
+    const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || '{}');
+    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], trades: Array.isArray(v.trades) ? v.trades : [] };
+  } catch (_) { return { symbols: [], trades: [] }; }
+}
+$('ignoreBtn').addEventListener('click', () => {
+  if (!lastBundle) return;
+  const ig = ignoreList();
+  const box = (key, label, on) => {
+    const l = document.createElement('label');
+    l.className = 'check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = on; cb.dataset.k = key;
+    l.append(cb, ' ' + label);
+    return l;
+  };
+  const syms = new Set(ig.symbols);
+  for (const a of lastBundle.activities || []) if (a.symbol) syms.add(undOf(a.symbol));
+  for (const p of lastBundle.positions || []) if (p.symbol) syms.add(undOf(p.symbol));
+  $('ignSyms').replaceChildren(...[...syms].sort().map((x) => box(x, x, ig.symbols.includes(x))));
+  const day = (t) => String(t || '').slice(0, 10);
+  const trades = (reports?.trades || []).map((t) => ({ key: t.key, label: `${day(t.close)} ${t.symbol} ${t.asset} ${t.side} ${t.qty} · opened ${day(t.open)} · P&L ${fmtMoney(t.pnl, true)}` }));
+  const known = new Set(trades.map((t) => t.key));
+  $('ignTrades').replaceChildren(...ig.trades.filter((t) => !known.has(t.key)).map((t) => box(t.key, t.label, true)),
+    ...trades.map((t) => box(t.key, t.label, false)));
+  $('ignTrades').dataset.labels = JSON.stringify(Object.fromEntries([...ig.trades, ...trades].map((t) => [t.key, t.label])));
+  $('ignDlg').showModal();
+});
+$('ignCancel').addEventListener('click', () => $('ignDlg').close());
+$('ignGo').addEventListener('click', async () => {
+  const labels = JSON.parse($('ignTrades').dataset.labels || '{}');
+  const on = (id) => [...$(id).querySelectorAll('input:checked')].map((cb) => cb.dataset.k);
+  const next = { symbols: on('ignSyms'), trades: on('ignTrades').map((key) => ({ key, label: labels[key] || key })) };
+  $('ignDlg').close();
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (same(next, ignoreList())) return;
+  try { localStorage.setItem(IGNORE_KEY, JSON.stringify(next)); } catch (_) { /* storage unavailable */ }
+  if (!lastBundle || refreshing) return;
+  while (liveBusy) await new Promise((r) => setTimeout(r, 200));
+  const b = lastBundle;
+  try {
+    const mod = await loadEngine();
+    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
+    if (refreshing || lastBundle !== b) return;
+    applyResult(out);
+  } catch (err) {
+    console.warn('Redraw after Ignore failed:', err);
+  }
+});
 $('dlShare').addEventListener('click', () => download('share'));
 $('again').addEventListener('click', () => location.reload());
 $('refresh').addEventListener('click', () => refresh());

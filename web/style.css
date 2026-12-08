@@ -85,23 +85,25 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 .updnote { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
 
 /* change an order's limit price */
-#ordDlg { width: min(460px, calc(100vw - 32px)); border: 1px solid var(--ring); border-radius: 12px; padding: 18px 20px;
+#ordDlg, #ignDlg { width: min(460px, calc(100vw - 32px)); border: 1px solid var(--ring); border-radius: 12px; padding: 18px 20px;
   background: var(--surface); color: var(--ink); box-shadow: 0 12px 40px rgba(0,0,0,.3); }
-#ordDlg::backdrop { background: rgba(0,0,0,.35); }
-#ordDlg h3 { margin: 0 0 8px; font-size: 16px; }
-#ordDlg .ordwhat { margin: 0 0 6px; font-size: 13.5px; }
-#ordDlg .muted { margin-bottom: 12px; }
+#ordDlg::backdrop, #ignDlg::backdrop { background: rgba(0,0,0,.35); }
+#ordDlg h3, #ignDlg h3 { margin: 0 0 8px; font-size: 16px; }
+#ordDlg .ordwhat, #ignDlg .ordwhat { margin: 0 0 6px; font-size: 13.5px; }
+#ordDlg .muted, #ignDlg .muted { margin-bottom: 12px; }
 #ordDlg .ordrow { display: flex; gap: 10px; align-items: flex-end; }
 #ordDlg select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 8px 10px; }
 #ordDlg .ordconfirm { margin: 14px 0 0; padding: 10px 12px; border-radius: 8px; font-size: 13.5px;
   background: color-mix(in srgb, var(--accent) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); }
-#ordDlg .ordbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+#ordDlg .ordbtns, #ignDlg .ordbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+/* the Ignore popup's lists: scroll within the popup */
+#ignDlg .ignlist { max-height: 30vh; overflow: auto; display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
 .cancelled { margin: 16px 0 0; font-size: 13.5px; }
 .cancelled h3 { font-size: 14px; margin: 0 0 6px; }
 .cancelled ul { margin: 0; padding-left: 20px; }
 .cancelled li { margin: 3px 0; }
-#ordDlg .ordbtns .grow { flex: 1; }
+#ordDlg .ordbtns .grow, #ignDlg .ordbtns .grow { flex: 1; }
 #ordDlg button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 #ordDlg #ordProfitRow { margin-top: 10px; }
 #ordDlg #ordProfitNote { padding-bottom: 9px; }

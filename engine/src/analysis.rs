@@ -42,6 +42,62 @@ pub struct Bundle {
     /// multi-leg orders' leg order id -> the order's id (the web app keeps it from closed and open orders): ties a
     /// multi-leg order's leg fills (each leg has its own order id) to the one order that placed them
     pub mleg_parents: HashMap<String, String>,
+    /// what the reader chose to ignore, as if it never happened (see `Ignore`)
+    pub ignore: Ignore,
+}
+
+/// Symbols and closed trades the reader chose to ignore everywhere, as if they never happened. A symbol takes out
+/// every activity, position and order in it, and an underlying's symbol takes its option contracts too. A closed
+/// trade (`Trade::key`) takes its quantity out of the fills that opened and closed it.
+#[derive(Clone, Debug, Default)]
+pub struct Ignore {
+    pub symbols: HashSet<String>,
+    pub trades: HashSet<String>,
+}
+
+impl Ignore {
+    fn hit(&self, symbol: &str) -> bool {
+        !symbol.is_empty() && (self.symbols.contains(symbol) || self.symbols.contains(&underlying_of(symbol)))
+    }
+}
+
+/// Take the ignored symbols out of the account data.
+fn drop_ignored_symbols(b: &mut Bundle) {
+    if b.ignore.symbols.is_empty() {
+        return;
+    }
+    let ig = b.ignore.clone();
+    b.activities.retain(|a| !ig.hit(&jv::s(a, "symbol")));
+    b.positions.retain(|p| !ig.hit(&jv::s(p, "symbol")));
+    b.orders.retain(|o| !ig.hit(&jv::s(o, "symbol")) && !jv::arr(o.get("legs")).iter().any(|l| ig.hit(&jv::s(l, "symbol"))));
+}
+
+/// Take each ignored closed trade's quantity out of the fills that opened and closed it (`first` is the ledger
+/// built from `events` as they were), so the ledger is built again as if it never happened.
+fn drop_ignored_trades(events: &mut Vec<crate::ledger::Event>, first: &Ledger, keys: &HashSet<String>) {
+    let mut touched = false;
+    for c in first.closed.iter().filter(|c| keys.contains(&crate::ledger::trade_key(&c.symbol, c.long, &c.open_key, &c.close_key))) {
+        let side = if c.long { 1.0 } else { -1.0 };
+        for (t, sign) in [(&c.open_time, side), (&c.close_time, -side)] {
+            let mut left = c.qty.abs();
+            for e in events.iter_mut().filter(|e| e.kind.is_position() && e.symbol == c.symbol && &e.time == t && e.qty * sign > 0.0) {
+                if left <= 1e-9 {
+                    break;
+                }
+                let q = e.qty.abs();
+                let take = left.min(q);
+                let k = (q - take) / q;
+                e.qty *= k;
+                e.cash *= k;
+                e.fee *= k;
+                left -= take;
+                touched = true;
+            }
+        }
+    }
+    if touched {
+        events.retain(|e| !(e.kind.is_position() && e.qty.abs() <= 1e-9 && e.symbol != ""));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -271,7 +327,8 @@ impl Analysis {
     }
 }
 
-pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {
+pub fn run(mut bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {
+    drop_ignored_symbols(&mut bundle);
     let mut events = normalize(&bundle.activities);
     allocate_fees(&mut events, &daily_fee_fallback(&bundle));
     // a multi-leg order's legs are one strategy even when their fills aren't stamped at the same instant
@@ -292,6 +349,10 @@ pub fn run(bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Op
         if let Some(p) = e.order_id.as_ref().and_then(|o| parent.get(o)) {
             e.order_id = Some(p.clone());
         }
+    }
+    if !bundle.ignore.trades.is_empty() {
+        let first = build_ledger(events.clone(), combo_window_s);
+        drop_ignored_trades(&mut events, &first, &bundle.ignore.trades);
     }
     let ledger = build_ledger(events, combo_window_s);
     let mut trades = ledger.closed_df();
