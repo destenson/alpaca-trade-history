@@ -39,6 +39,16 @@ export const STRATEGIES = [
   { id: 'protective-put', group: 'With shares', names: ['Protective put', 'Short stock + short put'], side: 'buy', legs: [S(), P(-1)] },
   { id: 'collar', group: 'With shares', names: ['Collar', 'Short stock + reverse collar'], side: 'buy', legs: [S(), P(-1), C(1, -1)] },
 ];
+// The strategies the chooser and the scan offer: Alpaca allows no uncovered short options at any options level, so
+// those whose usual orientation (the chip's) sells more calls than it buys calls and shares, or more puts than it
+// buys (the ratio spreads and the risk reversal), are left out; the rest still name your own orders and positions
+// The scan leaves out a candidate whose whole profit zone lies more than this many standard deviations from where the
+// model expects the price at expiration (its median), unless the checkbox lets them through
+const REACH_SD = 2;
+const OFFERED = STRATEGIES.filter((s) => {
+  const n = (t) => s.legs.reduce((a, l) => a + (l.t === t || (t === 'C' && l.t === 'S') ? l.q : 0), 0) * (s.side === 'buy' ? 1 : -1);
+  return n('C') >= 0 && n('P') >= 0;
+});
 
 // ------------------------------------------------------------------------------- pricing
 // Every price, implied volatility, time to expiration and chance of finishing below a price comes from the engine's one
@@ -627,7 +637,7 @@ export function initStrategies(loadScript, acct) {
     });
   })();
   const st = {
-    pick: STRATEGIES.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
+    pick: OFFERED.find((s) => s.id === store.get(PICK_KEY)) || STRATEGIES.find((s) => s.id === 'iron-condor'),
     side: null, und: null, spot: null, chain: null, exp: null, quotes: {}, legs: [], qty: 1, showPos: false, loading: 0, view: null,
     limit: null,      // your limit, per unit (debit positive); null = follow the entry price (entryPx)
     closed: false,    // the market is closed (for the header's Pricing at Auto)
@@ -917,10 +927,10 @@ export function initStrategies(loadScript, acct) {
   // ------------------------------------------------------------------ chooser
   const nameOf = (s, side) => s.names[side === 'buy' ? 0 : 1];
   const an = (name) => `${/^[aeiou]/i.test(name) ? 'an' : 'a'} ${name.toLowerCase()}`;
-  const groups = [...new Set(STRATEGIES.map((s) => s.group))];
+  const groups = [...new Set(OFFERED.map((s) => s.group))];
   $('stratPick').replaceChildren(...groups.map((g) => {
     const f = el('div', { class: 'sgroup' }, el('span', { class: 'sgname', text: g }));
-    for (const s of STRATEGIES.filter((x) => x.group === g)) {
+    for (const s of OFFERED.filter((x) => x.group === g)) {
       const b = el('button', { type: 'button', class: 'chip', 'data-id': s.id, 'aria-pressed': 'false', text: nameOf(s, s.side) });
       b.addEventListener('click', () => { st.pick = s; st.side = s.side; store.set(PICK_KEY, s.id); build(); });
       f.append(b);
@@ -2213,6 +2223,7 @@ export function initStrategies(loadScript, acct) {
   // Pricing says); at the model, the smile is the one those trades imply
   function scanExp(exp, quotes, spot, closed, rv) {
     const atModel = useModel(closed);
+    const REACH_LO = ncdf(-REACH_SD), REACH_HI = ncdf(REACH_SD);   // the model's ±REACH_SD range, as chances
     const chain = st.chain[exp];
     // time to the expiration's close, in trading time (as every price is)
     const T = yearsTo(exp);
@@ -2251,7 +2262,7 @@ export function initStrategies(loadScript, acct) {
     const kModel = model.mode === 'kalman' && atModel;
     const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
     const out = [];
-    for (const s0 of STRATEGIES) {
+    for (const s0 of OFFERED) {
       if (s0.legs.some((l) => l.t === 'S')) continue;
       for (const ksets of strikeCombos(s0.id, ks, spot)) {
         for (const side of ['buy', 'sell']) {
@@ -2301,11 +2312,16 @@ export function initStrategies(loadScript, acct) {
             return p;
           };
           const pop = popOf(cdf);
+          // whether any of the profit zone lies within the model's ±REACH_SD range of the price at expiration (the same
+          // distribution as the chance of profit), so the scan can leave out candidates that only pay far from it
+          const F = edges.map(cdf);
+          for (let i = 1; i < F.length; i++) F[i] = Math.max(F[i], F[i - 1]);
+          const near = win.some((w, i) => w && F[i] < REACH_HI && F[i + 1] > REACH_LO);
           // its uncertainty at Model: Kalman filter: half the change over the pace's error, with the moves' sampling error
           const popSd = rel > 0 ? Math.hypot((popOf(cdfAt(1 + rel)) - popOf(cdfAt(1 - rel))) / 2, Math.sqrt(pop * (1 - pop) / mq.length)) : null;
           band = band ? Math.abs(band) : null;
           out.push({ id: s0.id, side, exp, dte: sessionsTo(exp), ks: ksets, syms: s0.legs.map((l, i) => chain[l.t].get(ksets[i])), qs: legs.map((l) => l.q), name: nameOf(s0, side), outlook, net, nat, spr: (nat - net) * 100, sprPct: wide, maxP: a.maxP, maxL: a.maxL,
-            rr: capP / -a.maxL, rrCap: capped, pop, popSd, band, beMove, ev: (exp0 - net) * 100, evIv: (exp0 - net) * 100, evRv: rv ? (expRv - net) * 100 : null,
+            rr: capP / -a.maxL, rrCap: capped, pop, popSd, band, beMove, near, ev: (exp0 - net) * 100, evIv: (exp0 - net) * 100, evRv: rv ? (expRv - net) * 100 : null,
             strikes: legs.map((l) => `${l.q > 0 ? '+' : '−'}${Math.abs(l.q) > 1 ? Math.abs(l.q) + '×' : ''}${l.strike}${l.t}`).join(' ') });
         }
       }
@@ -2316,7 +2332,7 @@ export function initStrategies(loadScript, acct) {
   const scanLimits = () => {
     const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
     const spr = num('scMaxSpr'), nat = num('scMaxNat');
-    return { maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxBe: num('scMaxBe'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
+    return { minLoss: num('scMinLoss'), maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxBe: num('scMaxBe'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
   };
   // the pool: the best SCAN_POOL by expected P/L at implied volatility, and the best by it at realized volatility
   function topOf(rs, rv) {
@@ -2436,8 +2452,8 @@ export function initStrategies(loadScript, acct) {
     const mine = mineMap();
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
-    const showMine = $('scMine').checked, showOver = $('scOverlap').checked;
-    let pool = sc.rows.filter((r) => (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxBe == null || r.beMove <= lim.maxBe + 1e-9) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook));
+    const showMine = $('scMine').checked, showOver = $('scOverlap').checked, showFar = $('scFar').checked;
+    let pool = sc.rows.filter((r) => (lim.minLoss == null || -r.maxL >= lim.minLoss - 1e-9) && (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxBe == null || r.beMove <= lim.maxBe + 1e-9) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook) && (showFar || r.near));
     // best on every count: within each expiration, drop a candidate another one matches or beats on reward/risk,
     // breakeven move, max loss and spread, and beats on at least one
     if (combo === 'best') {
@@ -2545,7 +2561,7 @@ export function initStrategies(loadScript, acct) {
   $('scRows').closest('table').parentElement.addEventListener('scroll', () => sc.more?.(), { passive: true });
   // Max spread and Max natural: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
   for (const id of ['scMaxSpr', 'scMaxNat']) $(id).addEventListener('input', (e) => { if (!e.inputType && $(id).value !== '' && Number($(id).value) <= 0) $(id).value = ''; });
-  for (const id of ['scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scCombo', 'scMine', 'scOverlap']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  for (const id of ['scMinLoss', 'scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scCombo', 'scMine', 'scOverlap', 'scFar']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
   for (const th of $('scRows').closest('table').querySelectorAll('th')) {
     th.addEventListener('click', () => {

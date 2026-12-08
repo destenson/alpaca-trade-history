@@ -57,6 +57,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <details id="sScan" class="sscan">
       <summary>Scan the chain for strategies</summary>
       <div class="srow sscanin">
+        <label title="Leave empty for any">Min loss ($)<input id="scMinLoss" type="number" step="50" min="0" inputmode="decimal" placeholder="any"></label>
         <label title="Leave empty for any">Max loss ($)<input id="scMaxLoss" type="number" step="50" min="0" inputmode="decimal" placeholder="any"></label>
         <label title="Leave empty for any">Min chance of profit (%)<input id="scMinPop" type="number" step="5" min="0" max="100" inputmode="decimal" placeholder="any"></label>
         <label title="How far the price has to move by expiration to reach the profit zone, in standard deviations (the expiration's at-the-money implied volatility over the time left, so the same setting allows a bigger move further out); 0 when it's already in it. Leave empty for any">Max breakeven move (σ)<input id="scMaxBe" type="number" step="0.25" min="0" inputmode="decimal" placeholder="any"></label>
@@ -67,12 +68,13 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
         <label title="Trading sessions to expiration, as the DTE column. Only expirations in range are downloaded; leave empty for any">Max DTE<input id="scMaxDte" type="number" step="1" min="0" inputmode="numeric" placeholder="any"></label>
         <label title="Bullish or bearish: the P/L after moves one way (half to two standard deviations) beats the same moves the other way by at least a third of how much the moves change the P/L. Otherwise neutral (best if the price stays put) or volatile (better on a big move)">Outlook<select id="scOutlook"><option value="">Any</option><option>Bullish</option><option>Bearish</option><option>Neutral</option><option>Volatile</option></select></label>
         <label title="All: every candidate. Best on every count: within each expiration, hides a candidate when another one is at least as good on reward/risk, breakeven move, max loss and spread, and better on at least one. Priced at realized volatility: expected P/L and the # rank use the stock's own volatility (on its 5-minute bars over the last two weeks) instead of the options' implied volatility">Combinations<select id="scCombo"><option value="">All</option><option value="best">Best on every count</option><option value="rv">Priced at realized volatility</option></select></label>
-        <button type="button" id="scRun" class="primary" disabled title="Every listed expiration within the DTE range. Filters, Outlook, Combinations and the two checkboxes apply right away, without a new scan">Scan</button>
+        <button type="button" id="scRun" class="primary" disabled title="Every listed expiration within the DTE range. Filters, Outlook, Combinations and the checkboxes apply right away, without a new scan">Scan</button>
         <button type="button" id="scStop" hidden>Stop</button>
       </div>
       <div class="srow sscanin">
         <label class="check" title="Buying a contract you have a sell order on, or selling one you have a buy order on, is a wash Alpaca refuses; trading a contract you hold the other way closes it"><input type="checkbox" id="scMine" checked> Show candidates that wash with your open orders or close a position</label>
         <label class="check" title="A candidate trading a contract the other way from a higher-ranked (lower #) candidate can't be open at the same time: the orders would wash"><input type="checkbox" id="scOverlap" checked> Show candidates that wash with a higher-ranked one</label>
+        <label class="check" title="A candidate whose whole profit zone lies more than 2 standard deviations from where the model expects the price at expiration (the same model as Chance of profit), so it almost never pays"><input type="checkbox" id="scFar"> Show candidates whose profit zone is outside the model's ±2σ range at expiration</label>
       </div>
       <p id="scStatus" class="muted" role="status" aria-live="polite"></p>
       <div class="sscanwrap"><table class="sscant" hidden><thead><tr>

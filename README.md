@@ -33,7 +33,8 @@ butterflies, iron condors/butterflies, reverse condors, double verticals, ratio 
 The full report has a **Strategy explorer** tab that builds option strategies on the real chain in your
 account and places them. Pick a symbol (the names you hold are one click away, or type any ticker) and a
 strategy (single calls and puts, verticals, straddles, strangles, iron condor and butterfly, call and put
-butterflies, ratio spreads, risk reversal, and the share-based covered call, protective put and collar),
+butterflies, and the share-based covered call, protective put and collar; ratio spreads and the risk reversal
+are left out, since their naked short legs aren't allowed at Alpaca),
 and choose **Buy** or **Sell** for the whole strategy. Expirations and strikes are dropdowns of the
 contracts Alpaca lists as tradable, priced from Alpaca's live option quotes; the strike handles on the
 P/L-at-expiration chart can be dragged and snap to listed strikes. Max profit and loss, breakevens and
@@ -62,10 +63,10 @@ original back if Alpaca rejects the new one.
 **Scan the chain for strategies** ranks every defined-risk strategy (each sold call or put covered by a bought
 one) across every listed expiration, priced at the mid, with the natural price, spread and spread %, max profit and
 loss, reward/risk, chance of profit and expected P/L. The last two assume a lognormal price at expiration at
-that expiration's at-the-money implied volatility, with no drift. Filter by max loss, minimum chance of
+that expiration's at-the-money implied volatility, with no drift. Filter by a range of max loss, minimum chance of
 profit and max spread % (applied at once, without a new scan), sort by any column, and click a row to load it into the
 builder. Candidates are flagged when they trade a contract you hold or have an open order on, or one a
-higher-ranked candidate also trades ("overlaps #3"); a checkbox hides each kind.
+higher-ranked candidate also trades ("overlaps #3"); a checkbox hides each kind. Candidates whose whole profit zone lies outside the model's ±2σ range of the price at expiration are left out unless a checkbox lets them through.
 
 ## Using it
 
