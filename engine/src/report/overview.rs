@@ -265,11 +265,22 @@ impl<'a> Report<'a> {
         let fig = self.fig("f_cumpnl", data, json!({"yaxis": {"tickprefix": "$"}, "hovermode": "x unified"}), 320, "", "Cumulative P&L in dollars vs. buy & hold", if fc.is_some() { FC_SUB } else { "" }, false);
         parts.push(with_fc_check(fig, fc.as_deref()));
 
-        let data = vec![json!({"type": "bar", "x": x, "y": jvec(&e.pnl, 2), "name": "Daily P&L",
-            "marker": {"color": e.pnl.iter().map(|v| pn(*v)).collect::<Vec<_>>()},
-            "hovertemplate": "%{x}<br>%{y:$,.2f}<extra></extra>", "showlegend": false})];
-        let sub = format!("{} of days were up · best {} · worst {}", pct(st.pct_up_days, false, 0), pct(st.best_day, true, 1), pct(st.worst_day, true, 1));
-        parts.push(self.fig("f_daily", data, json!({"yaxis": {"tickprefix": "$"}, "bargap": 0.15}), 280, "", "Daily P&L", &sub, false));
+        // realized P&L of the lots closed each day (New York date): the days with closes only
+        let mut by_day: std::collections::BTreeMap<chrono::NaiveDate, f64> = std::collections::BTreeMap::new();
+        for t in &a.trades {
+            *by_day.entry(util::ny_date(&t.close_time)).or_insert(0.0) += t.pnl;
+        }
+        if !by_day.is_empty() {
+            let dx: Vec<String> = by_day.keys().map(|d| isod(*d)).collect();
+            let dy: Vec<f64> = by_day.values().copied().collect();
+            let data = vec![json!({"type": "bar", "x": dx, "y": jvec(&dy, 2), "name": "Daily P&L",
+                "marker": {"color": dy.iter().map(|v| pn(*v)).collect::<Vec<_>>()},
+                "hovertemplate": "%{x}<br>%{y:$,.2f}<extra></extra>", "showlegend": false})];
+            let up = dy.iter().filter(|v| **v > 0.0).count() as f64 / dy.len() as f64;
+            let sub = format!("{} of days with closes were up · best {} · worst {}",
+                pct(up, false, 0), money(util::vmax(&dy), true, 0), money(util::vmin(&dy), true, 0));
+            parts.push(self.fig("f_daily", data, json!({"yaxis": {"tickprefix": "$"}, "bargap": 0.15}), 280, "", "Daily P&L", &sub, false));
+        }
 
         let mo = &a.monthly;
         if !mo.is_empty() {
