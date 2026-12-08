@@ -1326,13 +1326,15 @@ window.addEventListener('focus', () => {
   checkForUpdate().then((upd) => { if (!upd && !(Date.now() - lastLiveAt < 2 * LIVE_EVERY)) autoRefresh(); });
 });
 let refreshing = false;
+let applying = false;      // the Ignore popup's Apply is working out the report (the tab bar's spinner shows)
+let altPending = null;     // after an Apply, the report at the other Pricing, which follows the one shown
 // The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh
 // (the Refresh button or an automatic one) or a live update is downloading.
 const spinL = document.createElement('span');
 spinL.className = 'spin';
 spinL.setAttribute('aria-hidden', 'true');
 spinL.title = 'Updating';
-const spin = () => spinL.classList.toggle('on', refreshing || liveBusy || $('refresh').disabled);   // disabled: a refresh is starting
+const spin = () => spinL.classList.toggle('on', refreshing || liveBusy || applying || $('refresh').disabled);   // disabled: a refresh is starting
 
 // Keep the report current without a manual Refresh: on coming back to the page, re-check orders, positions and quotes (at most every 30 s, every 10 minutes while the market is closed) and redraw only if something changed. Switching report tabs reuses what's already loaded.
 // Skipped while the order popup is open or the re-pricing inputs hold edits (a redraw would drop them).
@@ -1475,8 +1477,9 @@ const undOf = (sym) => { const m = /^([A-Z.]+)\d{6}[CP]\d{8}$/.exec(sym || ''); 
 function ignoreOpt() {
   try {
     const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || '{}');
-    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], trades: (Array.isArray(v.trades) ? v.trades : []).map((t) => t.key) };
-  } catch (_) { return { symbols: [], trades: [] }; }
+    const keys = (x) => (Array.isArray(x) ? x : []).map((t) => t.key);
+    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], trades: keys(v.trades), fills: keys(v.fills) };
+  } catch (_) { return { symbols: [], trades: [], fills: [] }; }
 }
 const isIgnored = (sym) => { const s = ignoreOpt().symbols; return !!sym && (s.includes(sym) || s.includes(undOf(sym))); };
 const orderIgnored = (o) => isIgnored(o.symbol) || (o.legs || []).some((l) => isIgnored(l.symbol));
@@ -1630,7 +1633,7 @@ $('themeBtn').addEventListener('click', () => setTheme(effectiveTheme() === 'dar
 const pricingL = $('pricingTpl').content.firstElementChild.cloneNode(true);
 const pricingSel = pricingL.querySelector('select');
 pricingSel.value = pricing.mode;
-pricingSel.addEventListener('change', (e) => {
+pricingSel.addEventListener('change', async (e) => {
   const v = e.target.value;
   if (!PRICINGS.includes(v)) return;
   const prev = pricing.mode;
@@ -1640,6 +1643,11 @@ pricingSel.addEventListener('change', (e) => {
   // the report at the other method is already worked out: show it, with no new run; nothing at all when the
   // method stays the same (Auto and Model while the market is closed)
   if (!reports?.byPricing || pricedKey(reports) === reports.pricing) return;
+  if (!reports.byPricing[pricedKey(reports)] && altPending) {    // right after an Ignore Apply: it's on its way
+    const r = reports;
+    await altPending;
+    if (reports !== r || pricing.mode !== v) return;
+  }
   applyResult(reports);
 });
 // The header's Model (what the model values are built from: each contract's last trade, or the Kalman filters):
@@ -1853,14 +1861,51 @@ $('viewShare').addEventListener('click', () => show('share'));
 $('dlFull').addEventListener('click', () => download('full'));
 
 // ------------------------------------------------------------------------------- ignore
-// The Ignore popup: symbols and closed trades the reader leaves out of every tab, as if they never happened. Saved
-// in this browser as {symbols: [...], trades: [{key, label}]}; the engine takes them out of the account data
-// (``analysis::Ignore``), and the explorer's positions and orders leave out the ignored symbols.
+// The Ignore popup: symbols, closed trades and fills the reader leaves out of every tab, as if they never happened.
+// Saved in this browser as {symbols: [...], trades: [{key, label}], fills: [{key, label}]} (a fill's key is its
+// activity id); the engine takes them out of the account data (``analysis::Ignore``), and the explorer's positions
+// and orders leave out the ignored symbols.
 function ignoreList() {
   try {
     const v = JSON.parse(localStorage.getItem(IGNORE_KEY) || '{}');
-    return { symbols: Array.isArray(v.symbols) ? v.symbols : [], trades: Array.isArray(v.trades) ? v.trades : [] };
-  } catch (_) { return { symbols: [], trades: [] }; }
+    const arr = (x) => (Array.isArray(x) ? x : []);
+    return { symbols: arr(v.symbols), trades: arr(v.trades), fills: arr(v.fills) };
+  } catch (_) { return { symbols: [], trades: [], fills: [] }; }
+}
+let ignLabels = {};       // key -> label of every trade and fill listed in the popup, saved with the ticked ones
+let ignFillRows = {};     // fill key -> its activity, for the net-position warning
+// Only the trades and fills whose label has every word typed in Search, and that fall within From and To (a trade
+// from its opening day to its closing day)
+function ignFilter() {
+  const words = $('ignQ').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const from = $('ignFrom').value, to = $('ignTo').value;
+  for (const l of [...$('ignTrades').children, ...$('ignFills').children]) {
+    const text = l.textContent.toLowerCase();
+    const days = (text.match(/\d{4}-\d{2}-\d{2}/g) || []).sort();
+    const d0 = days[0], d1 = days[days.length - 1];
+    l.hidden = !(words.every((w) => text.includes(w)) && (!from || !d1 || d1 >= from) && (!to || !d0 || d0 <= to));
+  }
+}
+// Ticked fills that change what's held: a loud warning naming each symbol, with its net position before and after
+function ignWarn() {
+  const gone = new Set([...$('ignSyms').querySelectorAll('input:checked')].map((cb) => cb.dataset.k));
+  const delta = {};
+  for (const cb of $('ignFills').querySelectorAll('input:checked')) {
+    const a = ignFillRows[cb.dataset.k];
+    if (!a || gone.has(undOf(a.symbol))) continue;
+    const q = Math.abs(Number(a.qty) || 0) * (String(a.side).startsWith('sell') ? -1 : 1);
+    delta[a.symbol] = (delta[a.symbol] || 0) + q;
+  }
+  const held = {};
+  for (const p of lastBundle?.positions || []) held[p.symbol] = (held[p.symbol] || 0) + (Number(p.qty) || 0);
+  const unit = (sym, v) => {
+    const n = +v.toFixed(4), one = Math.abs(n) === 1;
+    return `${n} ${undOf(sym) !== sym ? (one ? 'contract' : 'contracts') : (one ? 'share' : 'shares')}`;
+  };
+  const off = Object.entries(delta).filter(([, d]) => Math.abs(d) > 1e-9).sort(([a], [b]) => a.localeCompare(b))
+    .map(([sym, d]) => `${sym}: ${unit(sym, held[sym] || 0)} before, ${unit(sym, (held[sym] || 0) - d)} after`);
+  $('ignWarn').textContent = off.length ? `⚠ The ticked fills change your net position, so it won't match your account. ${off.join('; ')}.` : '';
+  $('ignWarn').hidden = !off.length;
 }
 $('ignoreBtn').addEventListener('click', () => {
   if (!lastBundle) return;
@@ -1882,29 +1927,58 @@ $('ignoreBtn').addEventListener('click', () => {
   const known = new Set(trades.map((t) => t.key));
   $('ignTrades').replaceChildren(...ig.trades.filter((t) => !known.has(t.key)).map((t) => box(t.key, t.label, true)),
     ...trades.map((t) => box(t.key, t.label, false)));
-  $('ignTrades').dataset.labels = JSON.stringify(Object.fromEntries([...ig.trades, ...trades].map((t) => [t.key, t.label])));
+  // every fill in the account's history, newest first, with the ignored ones at the top, ticked
+  const acts = (lastBundle.activities || []).filter((a) => a.activity_type === 'FILL' && a.id);
+  ignFillRows = Object.fromEntries(acts.map((a) => [a.id, a]));
+  const fills = acts.map((a) => ({ key: a.id, t: String(a.transaction_time || ''), label: `${day(a.transaction_time)} ${a.symbol} ${a.side} ${+a.qty} @ $${+a.price}` }))
+    .sort((x, y) => (x.t < y.t ? 1 : x.t > y.t ? -1 : 0));
+  const off = new Set(ig.fills.map((f) => f.key));
+  const listed = new Set(fills.map((f) => f.key));
+  $('ignFills').replaceChildren(...ig.fills.filter((f) => !listed.has(f.key)).map((f) => box(f.key, f.label, true)),
+    ...fills.filter((f) => off.has(f.key)).map((f) => box(f.key, f.label, true)),
+    ...fills.filter((f) => !off.has(f.key)).map((f) => box(f.key, f.label, false)));
+  ignLabels = Object.fromEntries([...ig.trades, ...trades, ...ig.fills, ...fills].map((t) => [t.key, t.label]));
+  ignFilter();
+  ignWarn();
   $('ignDlg').showModal();
 });
+for (const id of ['ignQ', 'ignFrom', 'ignTo']) $(id).addEventListener('input', ignFilter);
+$('ignSyms').addEventListener('change', ignWarn);
+$('ignFills').addEventListener('change', ignWarn);
 $('ignCancel').addEventListener('click', () => $('ignDlg').close());
 $('ignGo').addEventListener('click', async () => {
-  const labels = JSON.parse($('ignTrades').dataset.labels || '{}');
   const on = (id) => [...$(id).querySelectorAll('input:checked')].map((cb) => cb.dataset.k);
-  const next = { symbols: on('ignSyms'), trades: on('ignTrades').map((key) => ({ key, label: labels[key] || key })) };
+  const lab = (key) => ({ key, label: ignLabels[key] || key });
+  const next = { symbols: on('ignSyms'), trades: on('ignTrades').map(lab), fills: on('ignFills').map(lab) };
   $('ignDlg').close();
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   if (same(next, ignoreList())) return;
   try { localStorage.setItem(IGNORE_KEY, JSON.stringify(next)); } catch (_) { /* storage unavailable */ }
   if (!lastBundle || refreshing) return;
-  while (liveBusy) await new Promise((r) => setTimeout(r, 200));
-  const b = lastBundle;
+  applying = true;
+  spin();
   try {
+    while (liveBusy) await new Promise((r) => setTimeout(r, 200));
+    const b = lastBundle;
     const mod = await loadEngine();
     const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
+    const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() };
+    // the report at the Pricing shown, alone, so it's up as soon as possible
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ ...opts, only: true }));
     if (refreshing || lastBundle !== b) return;
+    out.byPricing = { [out.pricing]: { full: out.full, summary: out.summary } };
     applyResult(out);
+    // then the one at the other Pricing, for switching to: the engine kept the analysis, so it only draws the reports
+    altPending = runEngine(mod, bundleJson(b), JSON.stringify(opts)).then((o) => {
+      if (reports !== out || !o?.alt) return;
+      out.byPricing[o.alt.pricing] = { full: o.alt.full, summary: o.alt.summary };
+      preparseAlt();
+    }).catch((err) => console.warn('The other Pricing after Ignore failed:', err)).finally(() => { altPending = null; });
   } catch (err) {
     console.warn('Redraw after Ignore failed:', err);
+  } finally {
+    applying = false;
+    spin();
   }
 });
 $('dlShare').addEventListener('click', () => download('share'));

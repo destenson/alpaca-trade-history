@@ -166,10 +166,12 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
   closed lot, invested in the underlying on your first trade date and sold on that last close. Capital is the
   net cash paid for everything open in that name at once (a spread counts its net debit, a net credit counts as
   nothing), measured after all fills that share a timestamp, such as an assignment and an exercise.
-* **Ignore** (the button beside Refresh): the symbols and closed trades you tick are left out of every tab,
-  as if they never happened. A symbol takes every activity, position and order in it, and an underlying takes
-  its option contracts; a closed trade takes its quantity out of the fills that opened and closed it. The list
-  is saved in this browser.
+* **Ignore** (the button beside Refresh): the symbols, closed trades and fills you tick are left out of every
+  tab, as if they never happened. A symbol takes every activity, position and order in it, and an underlying
+  takes its option contracts; a closed trade takes its quantity out of the fills that opened and closed it; a
+  fill is taken out on its own, and when the ticked fills would leave a symbol's net position different from
+  what the account holds, a red warning names it with its position before and after. Search and From/To dates
+  narrow the trade and fill lists. The list is saved in this browser.
 * **Reconciliation**: the ledger's open quantities are compared to Alpaca's positions; any mismatch
   (e.g. history that starts mid-position) is listed on the notes tab.
 

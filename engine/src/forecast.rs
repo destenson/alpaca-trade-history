@@ -16,7 +16,7 @@ use chrono::NaiveDate;
 use indexmap::IndexMap;
 
 use crate::analysis::Analysis;
-use crate::metrics::{bar_closes, last_le, Closes};
+use crate::metrics::{last_le, Closes};
 use crate::occ::parse_occ;
 use crate::reprice::{self as rp, Market};
 use crate::util::{self, Rng};
@@ -120,7 +120,7 @@ pub fn run(a: &Analysis, m: Option<&Market>, now: &crate::util::Ts) -> Option<Fo
         if und_ix.contains_key(&u) {
             continue;
         }
-        let Some(c) = bar_closes(&a.bundle.bars, &u).filter(|c| c.len() > 2) else { continue };
+        let Some(c) = a.bundle.closes(&u).filter(|c| c.len() > 2) else { continue };
         let r = rets_on(&c, &e.dates);
         let Some(z) = standardize(&r[lo..]) else { continue };
         let sd = model_vol(m, &u).map(|v| v / ann).unwrap_or_else(|| recent_sd(&r));
@@ -233,19 +233,29 @@ pub fn levels(start: f64, r: &Paths) -> Paths {
 
 /// The paths' quantile ``q`` on each day.
 pub fn quantile(paths: &Paths, q: f64) -> Vec<f64> {
+    quantiles(paths, &[q]).pop().unwrap_or_default()
+}
+
+/// ``quantile`` at each of ``qs``, sorting each day's values once for all of them.
+pub fn quantiles(paths: &Paths, qs: &[f64]) -> Vec<Vec<f64>> {
     let days = paths.first().map(|p| p.len()).unwrap_or(0);
-    (0..days)
-        .map(|t| {
-            let mut v: Vec<f64> = paths.iter().map(|p| p[t]).filter(|x| x.is_finite()).collect();
-            if v.is_empty() {
-                return f64::NAN;
-            }
-            v.sort_by(|a, b| a.total_cmp(b));
-            let u = (q * (v.len() - 1) as f64).clamp(0.0, (v.len() - 1) as f64);
-            let (i, f) = (u.floor() as usize, u.fract());
-            v[i] + (v[(i + 1).min(v.len() - 1)] - v[i]) * f
-        })
-        .collect()
+    let mut out = vec![Vec::with_capacity(days); qs.len()];
+    let mut v: Vec<f64> = Vec::with_capacity(paths.len());
+    for t in 0..days {
+        v.clear();
+        v.extend(paths.iter().map(|p| p[t]).filter(|x| x.is_finite()));
+        v.sort_by(|a, b| a.total_cmp(b));
+        for (o, q) in out.iter_mut().zip(qs) {
+            o.push(if v.is_empty() {
+                f64::NAN
+            } else {
+                let u = (q * (v.len() - 1) as f64).clamp(0.0, (v.len() - 1) as f64);
+                let (i, f) = (u.floor() as usize, u.fract());
+                v[i] + (v[(i + 1).min(v.len() - 1)] - v[i]) * f
+            });
+        }
+    }
+    out
 }
 
 /// A 21-day rolling statistic of each path: ``hist`` (the past returns) followed by the path's, at each day ahead.

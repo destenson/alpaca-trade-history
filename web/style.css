@@ -91,7 +91,9 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #ordDlg h3, #ignDlg h3 { margin: 0 0 8px; font-size: 16px; }
 #ordDlg .ordwhat, #ignDlg .ordwhat { margin: 0 0 6px; font-size: 13.5px; }
 #ordDlg .muted, #ignDlg .muted { margin-bottom: 12px; }
-#ordDlg .ordrow { display: flex; gap: 10px; align-items: flex-end; }
+#ordDlg .ordrow, #ignDlg .ordrow { display: flex; gap: 10px; align-items: flex-end; }
+#ignDlg .ordrow { margin-bottom: 12px; }
+#ignDlg .ordrow label.grow { flex: 1; }
 #ordDlg select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 8px 10px; }
 #ordDlg .ordconfirm { margin: 14px 0 0; padding: 10px 12px; border-radius: 8px; font-size: 13.5px;

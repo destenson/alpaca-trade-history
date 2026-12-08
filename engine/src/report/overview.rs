@@ -28,11 +28,14 @@ fn s3(i: usize) -> &'static str {
 fn fc_traces(x0: &str, v0: f64, f: &Forecast, paths: &Paths, color: &str, group: &str, name: &str, spec: &str, meta: Option<&str>) -> Vec<Value> {
     let x: Vec<Value> = std::iter::once(json!(x0)).chain(f.dates.iter().map(|d| json!(isod(*d)))).collect();
     let phi = |z: f64| 0.5 * (1.0 + util::erf(z / std::f64::consts::SQRT_2));
-    let q = |p: f64| std::iter::once(v0).chain(forecast::quantile(paths, p)).collect::<Vec<f64>>();
-    let bands: Vec<(Vec<f64>, Vec<f64>)> = CLOUD_Z.iter().map(|z| (q(phi(-z)), q(phi(*z)))).collect();
+    // every quantile the chart draws, from one sort of each day's values: the median, then each band's low and high
+    let ps: Vec<f64> = std::iter::once(0.5).chain(CLOUD_Z.iter().flat_map(|z| [phi(-z), phi(*z)])).collect();
+    let mut qs = forecast::quantiles(paths, &ps).into_iter().map(|v| std::iter::once(v0).chain(v).collect::<Vec<f64>>());
+    let median = qs.next().unwrap_or_default();
+    let bands: Vec<(Vec<f64>, Vec<f64>)> = CLOUD_Z.iter().map(|_| (qs.next().unwrap_or_default(), qs.next().unwrap_or_default())).collect();
     let mut out = Report::cloud(&x, &bands, color, group);
     let cd: Vec<Value> = bands[0].0.iter().zip(&bands[0].1).map(|(a, b)| json!([jr(*a, 5), jr(*b, 5)])).collect();
-    out.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} forecast", name), "x": x, "y": jvec(&q(0.5), 5), "customdata": cd,
+    out.push(json!({"type": "scatter", "mode": "lines", "name": format!("{} forecast", name), "x": x, "y": jvec(&median, 5), "customdata": cd,
         "line": {"color": color, "width": 1.5, "dash": "dashdot"}, "showlegend": false, "legendgroup": group,
         "hovertemplate": format!("%{{x}}<br>{} forecast %{{y:{s}}} (±2σ %{{customdata[0]:{s}}} to %{{customdata[1]:{s}}})<extra></extra>", name, s = spec)}));
     if let Some(m) = meta {

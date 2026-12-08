@@ -71,6 +71,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         day_range: obj_or_empty("day_range"),
         value_at: Default::default(),
         ignore: Default::default(),
+        closes_cache: Default::default(),
         mleg_parents: d.get("mleg_parents").and_then(|m| m.as_object()).map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default(),
     }
 }
@@ -88,6 +89,9 @@ struct Cache {
 
 thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    /// The last account data as read from its JSON, by the JSON's hash: a run with the same data and other options
+    /// (the Ignore popup's Apply) starts from a copy instead of reading it again.
+    static BUNDLE: RefCell<Option<(u64, analysis::Bundle)>> = const { RefCell::new(None) };
 }
 
 /// ``now``: the current instant; ``tz_offset_min``: the viewer's offset from UTC in minutes (east
@@ -103,6 +107,11 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
         o.remove("pricing");
         o.remove("model");
         o.remove("kf");
+    }
+    // only the report at the Pricing asked for (see ``alt`` below)
+    let only = opts.get("only").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(o) = opts.as_object_mut() {
+        o.remove("only");
     }
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -121,12 +130,24 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let a = match &cache {
         Some(c) => c.a.clone(),
         None => {
-            let d: Value = serde_json::from_str(bundle_json).map_err(|e| format!("bad bundle JSON: {}", e))?;
-            let mut b = bundle_from_json(&d);
+            let bkey = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                bundle_json.hash(&mut h);
+                h.finish()
+            };
+            let mut b = match BUNDLE.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == bkey).map(|(_, b)| b.clone())) {
+                Some(b) => b,
+                None => {
+                    let d: Value = serde_json::from_str(bundle_json).map_err(|e| format!("bad bundle JSON: {}", e))?;
+                    let b = bundle_from_json(&d);
+                    BUNDLE.with(|c| *c.borrow_mut() = Some((bkey, b.clone())));
+                    b
+                }
+            };
             // what the reader chose to ignore (the page's Ignore popup)
             let ig = opts.get("ignore");
             let set = |k: &str| -> std::collections::HashSet<String> { jv::arr(ig.and_then(|i| i.get(k))).iter().filter_map(|v| v.as_str().map(String::from)).collect() };
-            b.ignore = analysis::Ignore { symbols: set("symbols"), trades: set("trades") };
+            b.ignore = analysis::Ignore { symbols: set("symbols"), trades: set("trades"), fills: set("fills") };
             if b.activities.is_empty() {
                 return Err("This account has no activity yet - nothing to analyze.".into());
             }
@@ -138,17 +159,31 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let c = cache.as_mut().unwrap();
     let local = now.naive_utc() + Duration::minutes(tz_offset_min);
     let generated = local.format("%Y-%m-%d %H:%M").to_string();
+    // the market state every report here reads (quotes, implied vols, the Kalman filters): the same for each of them
+    // but for its Pricing, so it's worked out once
+    let base_market = {
+        let mut rep = report::Report::new(&a, now, generated.clone());
+        rep.pricing = reprice::Pricing::Auto;
+        rep.kalman = kalman;
+        rep.market().cloned()
+    };
+    fn new_report<'x>(af: &'x analysis::Analysis, p: reprice::Pricing, now: util::Ts, generated: &str, kalman: bool, base: Option<&reprice::Market>) -> report::Report<'x> {
+        let mut rep = report::Report::new(af, now, generated.to_string());
+        rep.pricing = p;
+        rep.kalman = kalman;
+        if let Some(m) = base {
+            let mut m = m.clone();
+            m.pricing = p;
+            rep.market = Some(m);
+            rep.market_ready = true;
+        }
+        rep
+    }
     // the full report at each Pricing (the app switches between them with no new run): open option positions at
     // quote mids, and at their model values (the analysis is run again with them, once for the same values); the
     // shareable one stays at mids. Auto is one of the two: the model while the market is closed.
-    let mut render = |p: reprice::Pricing| -> (String, Option<Value>, bool) {
-        let (value_at, model) = {
-            let mut rep = report::Report::new(&a, now, generated.clone());
-            rep.pricing = p;
-        rep.kalman = kalman;
-            let v = rep.position_values();
-            (v, rep.market().map(|m| m.use_model()).unwrap_or(false))
-        };
+    let mut render = |p: reprice::Pricing| -> (String, Option<Value>) {
+        let value_at = new_report(&a, p, now, &generated, kalman, base_market.as_ref()).position_values();
         let am = if value_at.is_empty() {
             None
         } else {
@@ -166,34 +201,34 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
             }
         };
         let af: &analysis::Analysis = am.as_deref().unwrap_or(&a);
-        let mut rep = report::Report::new(af, now, generated.clone());
-        rep.pricing = p;
-        rep.kalman = kalman;
-        let full = rep.to_html();
+        let full = new_report(af, p, now, &generated, kalman, base_market.as_ref()).to_html();
         let summary = af.stats.as_ref().map(|s| {
             json!({"equity": report::jf(s.ending_equity), "pnl": report::jf(s.pnl), "twr": report::jf(s.total_return), "max_dd": report::jf(s.max_dd), "unrealized": report::jf(af.unrealized()),
                    "start": util::iso_date(s.start), "end": util::iso_date(s.end)})
         });
-        (full, summary, model)
+        (full, summary)
     };
-    let (full_mid, sum_mid, _) = render(reprice::Pricing::Mid);
-    let (full_model, sum_model, _) = render(reprice::Pricing::Model);
     // what Auto picks now: the model while the market is closed
-    let auto_model = {
-        let mut rep = report::Report::new(&a, now, generated.clone());
-        rep.pricing = reprice::Pricing::Auto;
-        rep.kalman = kalman;
-        rep.market().map(|m| m.use_model()).unwrap_or(false)
-    };
+    let auto_model = base_market.as_ref().map(|m| {
+        let mut m = m.clone();
+        m.pricing = reprice::Pricing::Auto;
+        m.use_model()
+    }).unwrap_or(false);
     let use_model = match pricing {
         reprice::Pricing::Mid => false,
         reprice::Pricing::Model => true,
         reprice::Pricing::Auto => auto_model,
     };
-    // the report at the Pricing asked for, and the other one for switching to (Auto is one of the two)
-    let ((full, summary), (alt_full, alt_summary)) = if use_model { ((full_model, sum_model), (full_mid, sum_mid)) } else { ((full_mid, sum_mid), (full_model, sum_model)) };
+    let at = |m: bool| if m { reprice::Pricing::Model } else { reprice::Pricing::Mid };
+    // the report at the Pricing asked for, and the other one for switching to (Auto is one of the two); with
+    // ``only``, the one asked for alone (the app asks for the other with the next call, which finds the analysis kept)
+    let (full, summary) = render(at(use_model));
+    let alt_side = if only { None } else { Some(render(at(!use_model))) };
     let side = |m: bool| if m { "model" } else { "mid" };
-    let alt = json!({"pricing": side(!use_model), "full": alt_full, "summary": alt_summary});
+    let alt = match alt_side {
+        Some((alt_full, alt_summary)) => json!({"pricing": side(!use_model), "full": alt_full, "summary": alt_summary}),
+        None => Value::Null,
+    };
     let shared = match &c.share {
         Some((g, h)) if *g == generated => h.clone(),
         _ => {

@@ -326,3 +326,22 @@ fn ignored_symbols_and_trades_never_happened() {
     assert!(approx(x[0].qty, 6.0) && approx(x[0].pnl, -6.0), "{} {}", x[0].qty, x[0].pnl);
     assert!(a.ledger.open_lots.is_empty());
 }
+
+#[test]
+fn ignored_fills_never_happened() {
+    use alpaca_engine::analysis::{run, Ignore};
+    let mut sell = fill("2025-01-07T15:00:00Z", "XYZ", "sell", 4.0, 42.0, Some("b"));
+    sell["id"] = json!("act-2");
+    let acts = vec![
+        json!({"activity_type": "CSD", "date": "2025-01-02", "net_amount": "10000"}),
+        fill("2025-01-06T15:00:00Z", "XYZ", "buy", 10.0, 40.0, Some("a")),
+        sell,
+    ];
+    let b = json!({"activities": acts});
+    let mut bd = alpaca_engine::bundle_from_json(&b);
+    bd.ignore = Ignore { fills: ["act-2".to_string()].into(), ..Default::default() };
+    let a = run(bd, &[], 120.0, None, 0.0);
+    // the sell is gone: no closed trade, and all ten shares are still open
+    assert!(a.trades.is_empty());
+    assert!(approx(a.ledger.open_lots.values().flatten().map(|l| l.qty).sum::<f64>(), 10.0));
+}

@@ -44,15 +44,31 @@ pub struct Bundle {
     pub mleg_parents: HashMap<String, String>,
     /// what the reader chose to ignore, as if it never happened (see `Ignore`)
     pub ignore: Ignore,
+    /// ``bars``' daily closes, by symbol, as ``closes`` parsed them (filled as they're asked for)
+    pub(crate) closes_cache: std::cell::RefCell<HashMap<String, Option<m::Closes>>>,
 }
 
-/// Symbols and closed trades the reader chose to ignore everywhere, as if they never happened. A symbol takes out
-/// every activity, position and order in it, and an underlying's symbol takes its option contracts too. A closed
-/// trade (`Trade::key`) takes its quantity out of the fills that opened and closed it.
+impl Bundle {
+    /// ``metrics::bar_closes`` of ``bars``, parsed once per symbol however often it's asked for.
+    pub fn closes(&self, symbol: &str) -> Option<m::Closes> {
+        if let Some(c) = self.closes_cache.borrow().get(symbol) {
+            return c.clone();
+        }
+        let c = m::bar_closes(&self.bars, symbol);
+        self.closes_cache.borrow_mut().insert(symbol.to_string(), c.clone());
+        c
+    }
+}
+
+/// Symbols, closed trades and fills the reader chose to ignore everywhere, as if they never happened. A symbol takes
+/// out every activity, position and order in it, and an underlying's symbol takes its option contracts too. A closed
+/// trade (`Trade::key`) takes its quantity out of the fills that opened and closed it. A fill (its activity id) is
+/// taken out on its own, so the positions it leaves can differ from the ones the account holds.
 #[derive(Clone, Debug, Default)]
 pub struct Ignore {
     pub symbols: HashSet<String>,
     pub trades: HashSet<String>,
+    pub fills: HashSet<String>,
 }
 
 impl Ignore {
@@ -61,8 +77,13 @@ impl Ignore {
     }
 }
 
-/// Take the ignored symbols out of the account data.
-fn drop_ignored_symbols(b: &mut Bundle) {
+/// Take the ignored symbols and fills out of the account data.
+fn drop_ignored(b: &mut Bundle) {
+    if !b.ignore.fills.is_empty() {
+        let fills = std::mem::take(&mut b.ignore.fills);
+        b.activities.retain(|a| !(jv::s(a, "activity_type") == "FILL" && fills.contains(&jv::s(a, "id"))));
+        b.ignore.fills = fills;
+    }
     if b.ignore.symbols.is_empty() {
         return;
     }
@@ -328,7 +349,7 @@ impl Analysis {
 }
 
 pub fn run(mut bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {
-    drop_ignored_symbols(&mut bundle);
+    drop_ignored(&mut bundle);
     let mut events = normalize(&bundle.activities);
     allocate_fees(&mut events, &daily_fee_fallback(&bundle));
     // a multi-leg order's legs are one strategy even when their fills aren't stamped at the same instant
@@ -416,7 +437,7 @@ pub fn run(mut bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start
             }
             m::add_returns(&mut eq);
             for sym in benchmarks {
-                match m::bar_closes(&a.bundle.bars, sym) {
+                match a.bundle.closes(sym) {
                     Some(c) if c.len() > 2 => {
                         a.bench.insert(sym.clone(), m::benchmark_frame(&eq, &c));
                     }
@@ -459,7 +480,7 @@ fn marks(b: &Bundle) -> HashMap<String, f64> {
     let mut mk: HashMap<String, f64> = HashMap::new();
     if let Some(o) = b.bars.as_object() {
         for sym in o.keys() {
-            if let Some(c) = m::bar_closes(&b.bars, sym) {
+            if let Some(c) = b.closes(sym) {
                 if let Some(l) = c.last() {
                     mk.insert(sym.clone(), l.1);
                 }
@@ -617,7 +638,7 @@ fn combos(ledger: &Ledger, open_pos: &[OpenPos], b: &Bundle, start_d: Option<Nai
     }
     let mut und_px: HashMap<String, Option<m::Closes>> = HashMap::new();
     for c in &ledger.combos {
-        und_px.entry(c.underlying.clone()).or_insert_with(|| m::bar_closes(&b.bars, &c.underlying));
+        und_px.entry(c.underlying.clone()).or_insert_with(|| b.closes(&c.underlying));
     }
     let mut rows = Vec::new();
     for c0 in &ledger.combos {
@@ -871,7 +892,7 @@ fn symbol_scorecard(a: &Analysis) -> Vec<SymRow> {
         if a.start.map(|s| d0 < s).unwrap_or(false) {
             continue;
         }
-        let closes = m::bar_closes(&a.bundle.bars, und);
+        let closes = a.bundle.closes(und);
         let mut p0 = closes.as_ref().and_then(|c| m::last_le(c, d0));
         if p0.is_none() {
             if let Some((d, px)) = stock_entries.get(und.as_str()) {
