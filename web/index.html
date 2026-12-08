@@ -43,7 +43,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <div id="sPos" class="sorders" hidden><span class="sgname">Your open positions</span><ul id="sPosList"></ul></div>
     <div id="sOrders" class="sorders" hidden><span class="sgname">Your open orders</span><ul id="sOrdList"></ul></div>
     <p id="sStatus" class="muted sstatus" role="status" aria-live="polite"></p>
-    <div id="sBands" class="muted sstatus" hidden title="The 72-bar moving average and its Bollinger bands (2σ) on each timeframe, regular hours only, completed bars: the MA's slope over the last bar, the bands' width and its change, where the price sits (and how the last bar's close moved, in σ), the trend (strong: the MA moved at least 0.5σ over 20 bars with 16 of their closes on that side), and the setup, rejected when the MA slopes against it and confirmed when the last bar moved its way. The timeframes turned on in the setups list are the ones the chart draws"></div>
+    <div id="sBands" class="muted sstatus" hidden title="The 72-bar moving average and its Bollinger bands (2σ) on each timeframe, regular hours only, completed bars: the MA's slope over the last bar, the bands' width and its change, where the price sits (and how the last bar's close moved, in σ), the trend over the MA's own 72 bars (up or down: the MA moved at least 0.5σ over them; strong: at least 1σ, with 58 of the 72 closes on that side), and the setup, rejected when the MA slopes against it and confirmed when the last bar moved its way. The timeframes turned on in the setups list are the ones the chart draws"></div>
     <details id="sActiveL" class="sscan" hidden>
       <summary>Most active options</summary>
       <div id="sActive" class="sheld"></div>

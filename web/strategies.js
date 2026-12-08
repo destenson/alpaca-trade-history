@@ -205,11 +205,11 @@ export const feed = { mode: (() => { try { const v = localStorage.getItem(FEED_K
 /** The 72-bar moving average and its Bollinger bands (2σ) from completed bars' closes `c` (oldest first), and where
  *  `price` (default: the last close) sits: {ma, sd, lo, hi, price, z (its distance from the MA in σ), width (the bands'
  *  width over the MA), pct (its rank among the last 250 bars' widths, 0-1; null with fewer than 20), trend ('up',
- *  'down' or null), strong, near ('ma', 'band' or null), wide, narrow, and the change over the last bar: dMa (the MA's
+ *  'down' or null; null with fewer than 144 closes), strong, near ('ma', 'band' or null), wide, narrow, and the change over the last bar: dMa (the MA's
  *  slope, σ a bar), dz (the last close's move in σ against its MA), widening; then setup, dir (1 bullish, -1 bearish)
  *  and state ('confirmed', 'forming' or 'rejected')}. null with fewer than 73 closes.
- *  Strong trend: the MA moved at least 0.5σ over the last 20 bars, and at least 16 of those 20 closes were on that
- *  side of their bar's MA. Near: within 0.5σ of the MA, or of a band (inside or outside it). Wide / narrow: the top /
+ *  Trend, over the MA's own 72 bars: up or down when the MA moved at least 0.5σ over them (else none); strong when it
+ *  moved at least 1σ and at least 58 of those 72 closes were on that side of their bar's MA. Near: within 0.5σ of the MA, or of a band (inside or outside it). Wide / narrow: the top /
  *  bottom 20% of the widths. Setups, in this order: a strong trend near the MA ('trend', with it); a weak trend near a
  *  band with wide bands ('revert', back to the MA); narrow bands near a band ('bounce', off the band until it breaks
  *  out). A setup is rejected when the MA's slope points against the trade, confirmed when the last bar's close moved
@@ -232,12 +232,13 @@ export function bbCore(c, price = null) {
   for (let end = Math.max(N, n - BB_RANK); end < n; end++) { const a = at(end); past.push(2 * BB_K * a.sd / a.m); }
   const pct = past.length >= 20 ? past.filter((w) => w < width).length / past.length : null;
   let trend = null, strong = false;
-  if (n >= N + 20) {
-    const move = ma - at(n - 20).m;
-    trend = move > 0 ? 'up' : move < 0 ? 'down' : null;
+  // the trend over the MA's own length (a shorter window reads a few bars' bounce after a long decline as an uptrend)
+  if (n >= 2 * N) {
+    const move = ma - at(n - N).m;
+    trend = sd > 0 && Math.abs(move) >= 0.5 * sd ? (move > 0 ? 'up' : 'down') : null;
     let side = 0;
-    for (let end = n - 19; end <= n; end++) { const m = at(end).m; if (trend === 'up' ? c[end - 1] > m : c[end - 1] < m) side++; }
-    strong = trend !== null && Math.abs(move) >= 0.5 * sd && side >= 16;
+    for (let end = n - N + 1; end <= n; end++) { const m = at(end).m; if (trend === 'up' ? c[end - 1] > m : c[end - 1] < m) side++; }
+    strong = trend !== null && Math.abs(move) >= sd && side >= 58;
   }
   const dMa = sd > 0 ? (ma - prev.m) / sd : 0;
   const dz = zOf(c[n - 1], { m: ma, sd }) - zOf(c[n - 2], prev);
