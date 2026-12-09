@@ -3,7 +3,8 @@
 site/
   index.html, app.js, style.css,     <- web/ (index.html references app.js / style.css with ?v=<build>, and every
   strategies.js, engine-worker.js,      script's imports of the others carry ?v=<build>)
-  hours.js, data.js, stream.js, payoff.js
+  hours.js, data.js, stream.js, payoff.js,
+  benchmarks.js
   engine-<build>.wasm                <- the Rust analysis engine (engine/), compiled to WebAssembly
   manifest.json                      <- {"engine": "<wasm filename>", "build": "<build>"}
   active.json                        <- the most active options underlyings on Cboe's equity options exchanges, for the

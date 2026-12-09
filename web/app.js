@@ -5,6 +5,7 @@
 import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
 import * as stream from './stream.js';
+import { BENCHMARKS } from './benchmarks.js';
 import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS, latestSessionOpen } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
@@ -1208,6 +1209,10 @@ async function runEngineHere(mod, bundleJson, optsJson) {
 // ------------------------------------------------------------------------------- run
 let reports = null;
 
+// the Benchmarks box starts at the default list (benchmarks.js); a run compares against what it holds, or the default when it's empty
+$('bench').defaultValue = BENCHMARKS.join(' ');
+const benchList = () => ($('bench').value || BENCHMARKS.join(' ')).toUpperCase().split(/[\s,]+/).filter(Boolean);
+
 let lastCreds = null;     // kept in memory for this tab only, so Refresh needs no re-entry
 let currentView = 'full';
 let currentTab = null;    // report tab the viewer is on
@@ -1437,7 +1442,7 @@ async function liveTick() {
     const sig = bundleSig(b);
     if (sig === lastSig || refreshing) return;
     const mod = await loadEngine();
-    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const benchmarks = benchList();
     const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
     await whenStill();
     if (refreshing || $('ordDlg').open || rpEdited() || lastBundle.activities !== b.activities) return;   // something else took over meanwhile
@@ -1490,7 +1495,7 @@ const isIgnored = (sym) => { const s = ignoreOpt().symbols; return !!sym && (s.i
 const orderIgnored = (o) => isIgnored(o.symbol) || (o.legs || []).some((l) => isIgnored(l.symbol));
 let lastBundle = null;     // what the report on screen was built from (live updates swap in fresh quotes)
 async function analyze(creds, force = false, onlyIfChanged = false) {
-  const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+  const benchmarks = benchList();
   const engine = loadEngine();   // download the engine in parallel with the API calls
   ordersDirty = false; lastOrdersAt = Date.now();     // positions and open orders are downloaded now
   const { bundle, meta } = await fetchBundle(creds, benchmarks, force);
@@ -1671,7 +1676,7 @@ modelSel.addEventListener('change', async (e) => {
   const b = lastBundle;
   try {
     const mod = await loadEngine();
-    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const benchmarks = benchList();
     const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
     if (refreshing || lastBundle !== b || model.mode !== v) return;
     applyResult(out);
@@ -1970,7 +1975,7 @@ $('ignGo').addEventListener('click', async () => {
     while (liveBusy) await new Promise((r) => setTimeout(r, 200));
     const b = lastBundle;
     const mod = await loadEngine();
-    const benchmarks = ($('bench').value || 'SPY QQQ').toUpperCase().split(/[\s,]+/).filter(Boolean);
+    const benchmarks = benchList();
     const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() };
     // the report at the Pricing shown, alone, so it's up as soon as possible
     const out = await runEngine(mod, bundleJson(b), JSON.stringify({ ...opts, only: true }));

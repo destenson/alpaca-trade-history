@@ -349,6 +349,16 @@ impl Analysis {
     }
 }
 
+/// The page's default benchmarks (web/benchmarks.js), compiled in so the list is written in one place.
+const BENCHMARKS_JS: &str = include_str!("../../web/benchmarks.js");
+
+/// The benchmarks a run compares against when it names none: the quoted symbols of web/benchmarks.js's array, in order.
+pub fn default_benchmarks() -> Vec<String> {
+    let code: String = BENCHMARKS_JS.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let list = code.split_once('[').and_then(|(_, r)| r.split_once(']')).map(|(l, _)| l).unwrap_or("");
+    list.split(',').map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string()).filter(|s| !s.is_empty()).collect()
+}
+
 pub fn run(mut bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start: Option<NaiveDate>, rf: f64) -> Analysis {
     drop_ignored(&mut bundle);
     let mut events = normalize(&bundle.activities);
@@ -411,7 +421,7 @@ pub fn run(mut bundle: Bundle, benchmarks: &[String], combo_window_s: f64, start
         monthly: vec![],
         cash_summary: cs,
         reconciliation: None,
-        primary_benchmark: benchmarks.first().cloned().unwrap_or_else(|| "SPY".into()),
+        primary_benchmark: benchmarks.first().cloned().unwrap_or_else(|| default_benchmarks().into_iter().next().unwrap_or_default()),
         alerts: vec![],
         start: start_d,
         share: false,
@@ -1030,4 +1040,16 @@ fn reconcile(ledger: &Ledger, b: &Bundle) -> Option<Recon> {
         }
     }
     Some(Recon::Rows(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_benchmarks_read_from_the_page_file() {
+        let b = super::default_benchmarks();
+        assert!(!b.is_empty(), "web/benchmarks.js names no benchmarks");
+        for s in &b {
+            assert!(!s.is_empty() && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.'), "not a ticker: {s:?}");
+        }
+    }
 }

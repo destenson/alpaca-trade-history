@@ -122,7 +122,7 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let mut cache = CACHE.with(|c| c.borrow_mut().take()).filter(|c| c.key == key);
     let mut benchmarks: Vec<String> = jv::arr(opts.get("benchmarks")).iter().filter_map(|v| v.as_str().map(String::from)).collect();
     if benchmarks.is_empty() {
-        benchmarks = vec!["SPY".into(), "QQQ".into()];
+        benchmarks = analysis::default_benchmarks();
     }
     let window = jv::f(&opts, "combo_window").unwrap_or(120.0);
     let start = jv::opt_s(&opts, "start").and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok());
