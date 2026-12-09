@@ -643,13 +643,23 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 /// squared return (the move since the previous session's last bar counted in its session's first half hour) over its
 /// time of day's usual share of the day's pace, its count, and whether it opens a session. None with too few bars.
 fn half_hours(bars: &Value) -> Option<Vec<(bool, f64, f64)>> {
-    let open = hours::open_time();
+    half_hours_of(&regular_closes(bars))
+}
+
+/// The regular-hours closes of 5-minute bars ([{t, c}], any order), oldest first: what the stock filter reads.
+pub fn regular_closes(bars: &Value) -> Vec<(Ts, f64)> {
     let mut pts: Vec<(Ts, f64)> = jv::arr(Some(bars))
         .iter()
         .filter_map(|b| Some((rp::ts(&jv::s(b, "t"))?, jv::fpos(b, "c")?)))
         .filter(|(t, _)| hours::in_regular_hours(t))
         .collect();
     pts.sort_by_key(|p| p.0);
+    pts
+}
+
+/// ``half_hours`` from regular-hours closes, oldest first (``regular_closes``).
+fn half_hours_of(pts: &[(Ts, f64)]) -> Option<Vec<(bool, f64, f64)>> {
+    let open = hours::open_time();
     if pts.len() < 21 {
         return None;
     }
@@ -783,7 +793,16 @@ const HALF_HOURS: f64 = 13.0;
 /// The stock's pace from its 5-minute bars (see ``Pace``); the filters are seeded, so the same bars always give
 /// the same answer.
 pub fn pace(bars: &Value) -> Option<Pace> {
-    let obs = half_hours(bars)?;
+    pace_from(&half_hours(bars)?, true)
+}
+
+/// ``pace`` from regular-hours closes, oldest first (``regular_closes``); without ``regime``, ``volatile`` is left
+/// out (it takes a second filter, and only the explorer's regime note reads it).
+pub fn pace_of_closes(pts: &[(Ts, f64)], regime: bool) -> Option<Pace> {
+    pace_from(&half_hours_of(pts)?, regime)
+}
+
+fn pace_from(obs: &[(bool, f64, f64)], regime: bool) -> Option<Pace> {
     let mut pf = pace_filter(&obs, false)?;
     let (h, var) = (pf.mean()[0], pf.covariance()[0]);
     let vol = (h.exp() * PER_DAY * rp::TRADING_DAYS).sqrt();
@@ -793,7 +812,7 @@ pub fn pace(bars: &Value) -> Option<Pace> {
     }
     pf.resample().ok()?;
     let hs = pf.particles.iter().map(|p| p.state[0]).filter(|h| h.is_finite()).collect();
-    let volatile = pace_filter(&obs, true).map(|r| r.mean()[1]).filter(|p| p.is_finite());
+    let volatile = if regime { pace_filter(&obs, true).map(|r| r.mean()[1]).filter(|p| p.is_finite()) } else { None };
     Some(Pace { vol, rel, hs, volatile, base: usual(&obs) })
 }
 
@@ -881,13 +900,25 @@ pub fn ma_drift(bars: &Value) -> Option<f64> {
     let mut c: Vec<(String, f64)> = jv::arr(Some(bars)).iter().filter_map(|b| Some((jv::s(b, "t"), jv::fpos(b, "c")?))).collect();
     c.sort_by(|a, b| a.0.cmp(&b.0));
     c.dedup_by(|a, b| a.0 == b.0);
+    ma_drift_of(&c.iter().map(|x| x.1).collect::<Vec<f64>>())
+}
+
+/// ``ma_drift`` from daily closes, oldest first.
+pub fn ma_drift_of(c: &[f64]) -> Option<f64> {
     let n = c.len();
     if n < MA_DAYS + 1 {
         return None;
     }
-    let ma = |end: usize| c[end - MA_DAYS..end].iter().map(|x| x.1).sum::<f64>() / MA_DAYS as f64;
+    let ma = |end: usize| c[end - MA_DAYS..end].iter().sum::<f64>() / MA_DAYS as f64;
     let d = (ma(n) / ma(n - 1)).ln();
     d.is_finite().then_some(d)
+}
+
+/// The stock model's forecast at Model: Kalman filter, the one every figure takes it from (the explorer's moves, the
+/// payoff charts' price shading, the Backtesting tab): ``n`` draws of the stock's log move over ``days`` trading days,
+/// sorted: its pace's fat-tailed moves (``Pace::moves``) carried by its ``drift`` (``ma_drift``, per trading day).
+pub fn stock_moves(p: &Pace, drift: Option<f64>, days: f64, n: usize, seed: u64) -> Vec<f64> {
+    p.moves(days, n, seed).iter().map(|m| m + drift.unwrap_or(0.0) * days).collect()
 }
 
 thread_local! {
@@ -1070,7 +1101,7 @@ pub fn chain(req: &Value) -> Value {
         let moves: serde_json::Map<String, Value> = jv::obj(req.get("days"))
             .map(|o| o.iter().filter_map(|(k, d)| {
                 let d = d.as_f64()?;
-                let mv: Vec<f64> = p.moves(d, MOVE_DRAWS, 1).iter().map(|m| m + drift.unwrap_or(0.0) * d).collect();
+                let mv = stock_moves(&p, drift, d, MOVE_DRAWS, 1);
                 Some((k.clone(), json!(quantiles(&mv, MOVE_QS))))
             }).collect())
             .unwrap_or_default();

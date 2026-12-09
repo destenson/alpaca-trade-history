@@ -6,6 +6,7 @@ import { initStrategies, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PR
 import * as data from './data.js';
 import * as stream from './stream.js';
 import { BENCHMARKS } from './benchmarks.js';
+import { initBacktest } from './backtest.js';
 import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS, latestSessionOpen } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
@@ -1671,6 +1672,7 @@ modelSel.addEventListener('change', async (e) => {
   model.mode = v;
   try { localStorage.setItem(MODEL_KEY, v); } catch (_) { /* storage unavailable */ }
   strategies.remodeled();
+  backtest.remodeled();
   if (!lastBundle || refreshing) return;
   while (liveBusy) await new Promise((r) => setTimeout(r, 200));
   const b = lastBundle;
@@ -1695,6 +1697,7 @@ feedSel.addEventListener('change', (e) => {
   FEED.mode = v;
   try { localStorage.setItem(FEED_KEY, v); } catch (_) { /* storage unavailable */ }
   strategies.refed();
+  backtest.refed();
 });
 // charts the viewer switched to log scale (ids only), restored into every report
 const LOG_STORE = 'alpaca-analyzer.logcharts';
@@ -1714,6 +1717,7 @@ const host = {
   onTab(id) {
     currentTab = id;
     strategies.shown(id);
+    backtest.shown(id);
   },
   editOrder: (d) => openOrderDialog(d),
   // an order's Explore button on the Orders tab: open it in the strategy explorer to change it
@@ -1765,6 +1769,38 @@ const strategies = initStrategies(loadScript, {
   // one order closing a position and opening its replacement
   roll: (order, ref) => openOrderDialog({ id: 'roll', order, ref }, true),
 });
+// The Backtesting tab: its replays run in a worker of their own (engine-worker.js), so a long one never holds up the
+// report's live rebuilds; on the page itself if workers can't start.
+let btWorker = null, btSeq = 0;
+const btPending = new Map();
+async function backtestCall(which, req) {
+  const mod = await loadEngine();
+  if (btWorker === null) {
+    try {
+      btWorker = new Worker(new URL('./engine-worker.js', import.meta.url));
+      btWorker.onmessage = ({ data }) => { const p = btPending.get(data.id); if (!p) return; btPending.delete(data.id); if (data.error) p.reject(new Error(data.error)); else p.resolve(data.out); };
+      btWorker.onerror = (e) => { for (const p of btPending.values()) p.reject(new Error('The backtest stopped: ' + (e.message || 'worker error'))); btPending.clear(); btWorker = false; };
+    } catch (_) { btWorker = false; }
+  }
+  const reqJson = JSON.stringify(req);
+  if (btWorker) return new Promise((resolve, reject) => { const id = ++btSeq; btPending.set(id, { resolve, reject }); btWorker.postMessage({ id, mod, backtest: which, reqJson }); });
+  const x = (await WebAssembly.instantiate(mod, {})).exports;
+  const b = new TextEncoder().encode(reqJson);
+  const p = x.aa_alloc(b.length);
+  new Uint8Array(x.memory.buffer, p, b.length).set(b);
+  x.aa_backtest(which, p, b.length);
+  const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.aa_out_ptr(), x.aa_out_len())));
+  if (out.error) throw new Error(out.error);
+  return out;
+}
+const backtest = initBacktest({
+  api: () => (lastCreds ? new Alpaca(lastCreds) : null),
+  engine: () => loadEngine(),
+  call: backtestCall,
+  explorer: strategies,
+  // every symbol in the trade history (option contracts as their underlyings), less the ignored ones
+  traded: () => [...new Set((lastBundle?.activities || []).filter((a) => a.symbol).map((a) => undOf(a.symbol)))].filter((s) => !isIgnored(s)),
+});
 function closeTarget(legs, basis, value, label, extra = {}) {
   const sz = (o, l) => (l.side === 'sell' ? -1 : 1) * (o.legs?.length ? (+l.ratio_qty || 1) * +o.qty : +o.qty);
   const exact = lastOrders.find((o) => o.type === 'limit' && o.limit_price != null && (o.legs?.length ? o.legs : [o]).length === legs.length &&
@@ -1809,7 +1845,7 @@ async function render(html) {
   box.className = '';
   box.replaceChildren(...doc.body.childNodes);
   box.querySelector('nav #theme')?.before(spinL, ...(currentView === 'full' ? [pricingL, modelL, feedL] : []));   // the spinner, then the header's Pricing, Model and Feed (app only)
-  if (currentView === 'full') strategies.mount(box);   // the strategy explorer tab (app only, uses the account)
+  if (currentView === 'full') { strategies.mount(box); backtest.mount(box); }   // the strategy explorer and backtesting tabs (app only, use the account)
   const s = document.createElement('script');      // defines aaReport()
   s.textContent = code;
   document.head.append(s);

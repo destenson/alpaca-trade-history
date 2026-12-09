@@ -1,0 +1,306 @@
+// The Backtesting tab: the header Model's stock model replayed bar by bar over the last trading days of a symbol,
+// against what its price then did. The engine does the work (engine/src/backtest.rs, through the model interface in
+// engine/src/stockmodel.rs), one trading day at a time in its own worker, so the charts fill in as the days come in;
+// this file downloads the bars, keeps each finished day's forecasts for the page's life, and draws the answer.
+
+import { INTRADAY_DAYS } from './data.js';
+import { TIMEFRAMES, model, feed } from './strategies.js';
+import { isTradingDay, prevTradingDay, nyDay, nyAt, REGULAR_OPEN, REGULAR_CLOSE } from './hours.js';
+
+const TAB = 'backtest';
+/** The bars each timeframe id (the engine's backtest::TIMEFRAMES) is downloaded as. */
+const SRC = { '5m': '5Min', '15m': '15Min', '1h': '1Hour' };
+/** The daily closes a model gets, in calendar days before the stretch (the explorer downloads 150 for the drift). */
+const DAILY_DAYS = 150;
+/** The tab's own choices (timeframe, forecast ahead, period), kept in this browser. */
+const KEY = 'alpaca-analyzer.backtest';
+const TICKER = /^[A-Z][A-Z0-9.]{0,9}$/;
+
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) if (k === 'text') e.textContent = v; else if (v != null) e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+}
+
+/** `acct`: api() (the Alpaca client), engine() (the compiled engine), call(which, req) (the backtest worker),
+ *  traded() (every symbol in the trade history), explorer (the Strategy explorer, for its symbol lists). */
+export function initBacktest(acct) {
+  const box = $('bt');
+  if (!box) return { mount() {}, shown() {}, remodeled() {}, refed() {} };
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (_) { /* none */ }
+  const st = { sym: null, tf: saved.tf || null, tfs: null, run: 0, answer: null, unavailable: null };
+  if (['6', '12', 'close'].includes(saved.ahead)) $('bAhead').value = saved.ahead;
+  if (['1', '5', '10', '20'].includes(saved.period)) $('bPeriod').value = saved.period;
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ tf: st.tf, ahead: $('bAhead').value, period: $('bPeriod').value })); } catch (_) { /* storage unavailable */ } };
+  // each finished trading day's forecasts: symbol|model|timeframe|feed|day -> points (a day still trading isn't kept)
+  const days = new Map();
+  let sec = null, tiles = null;
+  const cards = {};
+
+  // ------------------------------------------------------------------ symbols
+  function chip(s, title = '') {
+    const b = el('button', { type: 'button', class: 'chip small', text: s });
+    if (title) b.title = title;
+    acct.explorer.nameChip(b, s);
+    b.setAttribute('aria-pressed', String(s === st.sym));
+    b.addEventListener('click', () => { $('bSym').value = s; load(s); });
+    return b;
+  }
+  let fillRun = 0;
+  async function fillSymbols() {
+    const run = ++fillRun;
+    const held = await acct.explorer.heldSymbols().catch(() => []);
+    if (run !== fillRun) return held;
+    $('bHeld').replaceChildren(...held.map((s) => chip(s)));
+    $('bHeldL').hidden = !held.length;
+    const traded = (acct.traded() || []).filter((s) => TICKER.test(s) && !held.includes(s)).sort();
+    $('bTraded').replaceChildren(...traded.map((s) => chip(s)));
+    $('bTradedL').hidden = !traded.length;
+    acct.explorer.activeSymbols(held).then(({ symbols, when }) => {
+      if (run !== fillRun) return;
+      $('bActive').replaceChildren(...symbols.map(({ symbol: s, volume }) => chip(s, `${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`)));
+      $('bActiveL').hidden = !symbols.length;
+    }).catch(() => {});
+    return held;
+  }
+  const markChips = () => box.querySelectorAll('#bHeld button.chip, #bActive button.chip, #bTraded button.chip').forEach((c) => c.setAttribute('aria-pressed', String(c.firstChild.textContent === st.sym)));
+  function fillTfs() {
+    const tfs = st.tfs || [];
+    $('bTfs').parentElement.hidden = !tfs.length;
+    $('bTfs').replaceChildren(...tfs.map((id) => {
+      const b = el('button', { type: 'button', class: 'chip small', text: TIMEFRAMES.find((t) => t.id === id)?.label || id, 'aria-pressed': String(id === st.tf) });
+      b.addEventListener('click', () => { if (st.tf === id) return; st.tf = id; save(); fillTfs(); if (st.sym) load(st.sym); });
+      return b;
+    }));
+  }
+
+  // ------------------------------------------------------------------ the replay
+  const status = (t, err = false) => { $('bStatus').textContent = t; $('bStatus').classList.toggle('err', err); };
+  // the last `n` trading days up to today (today only once its regular session has opened)
+  function lastDays(n) {
+    const now = Date.now();
+    let d = nyDay(now);
+    if (!isTradingDay(d) || now < nyAt(d, REGULAR_OPEN)) d = prevTradingDay(d);
+    const out = [d];
+    while (out.length < n) out.unshift(prevTradingDay(out[0]));
+    return out;
+  }
+  async function load(sym) {
+    sym = String(sym || '').trim().toUpperCase();
+    if (!TICKER.test(sym)) { status('Type a stock symbol.', true); return; }
+    st.sym = sym;
+    markChips();
+    const run = ++st.run;
+    const api = acct.api();
+    const mod = await acct.engine().catch(() => null);
+    if (!api || !mod) { status('Analyze your account first: the backtest downloads bars with your keys.', true); return; }
+    const mid = model.mode, fd = feed.mode;
+    const ds = lastDays(+$('bPeriod').value);
+    const from = nyAt(ds[0], REGULAR_OPEN);
+    // what the model can be replayed on: asked with no bars first, for its timeframes (and whether it can be at all)
+    let first;
+    try { first = await acct.call(0, { model: mid, tf: st.tf, from: new Date(from).toISOString(), to: new Date(from).toISOString() }); }
+    catch (e) { if (run === st.run) status(e.message, true); return; }
+    if (run !== st.run) return;
+    st.tfs = first.tfs || [];
+    if (!st.tfs.includes(st.tf)) st.tf = st.tfs[0] || null;
+    fillTfs();
+    if (first.unavailable) { st.unavailable = first.unavailable; st.answer = null; status(first.unavailable); render(); return; }
+    st.unavailable = null;
+    status(`Downloading ${sym}'s bars…`);
+    let bars, daily;
+    try {
+      const r = await api.stockBars([sym], SRC[st.tf], new Date(from - INTRADAY_DAYS * 864e5).toISOString());
+      bars = (r.bars[sym] || []).map((b) => ({ t: b.t, c: b.c }));
+      daily = (await api.dailyBars([sym], new Date(from - DAILY_DAYS * 864e5).toISOString()))[sym] || [];
+    } catch (e) { if (run === st.run) status(`Couldn't download ${sym}'s bars: ${e.message}`, true); return; }
+    if (run !== st.run) return;
+    if (!bars.length) { status(`No ${st.tf} bars for ${sym}.`, true); st.answer = null; render(); return; }
+    const pts = [];
+    const lastT = Date.parse(bars[bars.length - 1].t);
+    for (let i = 0; i < ds.length; i++) {
+      const day = ds[i];
+      const k = [sym, mid, st.tf, fd, day].join('|');
+      let p = days.get(k);
+      if (!p) {
+        status(`Replaying the model on ${sym}: day ${i + 1} of ${ds.length}…`);
+        const a = nyAt(day, REGULAR_OPEN), b = nyAt(day, REGULAR_CLOSE);
+        const req = { model: mid, tf: st.tf, window_days: INTRADAY_DAYS, from: new Date(a).toISOString(), to: new Date(b).toISOString(),
+          bars: bars.filter((x) => { const t = Date.parse(x.t); return t > a - INTRADAY_DAYS * 864e5 - 864e5 && t < b; }), daily };
+        try { p = (await acct.call(0, req)).points || []; }
+        catch (e) { if (run === st.run) status(e.message, true); return; }
+        if (run !== st.run) return;
+        if (lastT >= b) days.set(k, p);   // the day is over in the bars: its forecasts won't change
+      }
+      pts.push(...p);
+      if (pts.length) await score(run, sym, bars, pts, i + 1 < ds.length ? `Replaying the model on ${sym}: day ${i + 2} of ${ds.length}…` : null);
+      if (run !== st.run) return;
+    }
+    if (!pts.length) { status(`Not enough bars to replay the model on ${sym}.`, true); st.answer = null; render(); }
+  }
+  // score the forecasts so far and draw them; `more`: the status while more days are coming
+  async function score(run, sym, bars, pts, more) {
+    let s;
+    try { s = await acct.call(1, { tf: st.tf, bars, points: pts, ahead: $('bAhead').value === 'close' ? 'close' : +$('bAhead').value }); }
+    catch (e) { if (run === st.run) { st.answer = null; status(more || e.message, !more); render(); } return; }
+    if (run !== st.run) return;
+    st.answer = { ...s, sym, bars, pts, ahead: $('bAhead').value };
+    const d0 = s.closes[0]?.[0]?.slice(0, 10), d1 = s.closes[s.closes.length - 1]?.[0]?.slice(0, 10);
+    const fmt = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    status(more || `${sym}: ${s.stats.n.toLocaleString()} forecasts on ${s.tf} bars, ${fmt(d0)}${d1 !== d0 ? ` to ${fmt(d1)}` : ''}, by the header's Model, each from only the bars before it.`);
+    render();
+  }
+  // a new Forecast ahead only scores again (the forecasts cover every horizon)
+  async function rescore() {
+    const a = st.answer;
+    save();
+    if (!a) return;
+    await score(st.run, a.sym, a.bars, a.pts, null);
+  }
+
+  // ------------------------------------------------------------------ the tiles and charts
+  const tok = (n) => getComputedStyle(document.documentElement).getPropertyValue('--' + n).trim();
+  function rgba(hex, a) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+    if (!m) return hex;
+    const v = parseInt(m[1], 16);
+    return `rgba(${v >> 16},${(v >> 8) & 255},${v & 255},${a})`;
+  }
+  // the report's own chart look (engine/templates/report.html, layoutFor)
+  function layout(l) {
+    const axis = (x) => ({ gridcolor: tok('grid'), linecolor: tok('axis'), zerolinecolor: tok('axis'), tickfont: { color: tok('muted'), size: 11 },
+      title: { font: { color: tok('ink-2'), size: 12 } }, automargin: true, showline: false, ...x, ...(x?.title ? { title: { font: { color: tok('ink-2'), size: 12 }, ...x.title } } : {}) });
+    return { paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, -apple-system, Segoe UI, sans-serif', color: tok('ink'), size: 12 },
+      legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { color: tok('ink-2'), size: 12 } },
+      hoverlabel: { bgcolor: tok('surface'), bordercolor: tok('axis'), font: { color: tok('ink'), size: 12 } },
+      ...l, xaxis: axis(l.xaxis), yaxis: axis(l.yaxis) };
+  }
+  // the time axis without nights, weekends and holidays (the charts' times are New York's, bars' closes)
+  function timeAxis(times) {
+    const breaks = [{ bounds: ['sat', 'mon'] }, { bounds: [16.01, 9.5], pattern: 'hour' }];
+    if (times.length) {
+      const hol = [];
+      for (let d = times[0].slice(0, 10), end = times[times.length - 1].slice(0, 10); d < end;) {
+        const n = new Date(d + 'T12:00:00Z'); n.setUTCDate(n.getUTCDate() + 1); d = n.toISOString().slice(0, 10);
+        const wd = n.getUTCDay();
+        if (wd > 0 && wd < 6 && !isTradingDay(d)) hol.push(d);
+      }
+      if (hol.length) breaks.push({ values: hol, dvalue: 864e5 });
+    }
+    return { type: 'date', rangebreaks: breaks, hoverformat: '%a %b %-d, %H:%M' };
+  }
+  const line = (y, color) => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color, width: 1, dash: 'dot' } });
+  function plot(id, data, l) {
+    const d = cards[id]?.querySelector('.plot');
+    if (!d || typeof Plotly === 'undefined' || d.offsetParent === null) return;
+    Plotly.react(d, data, layout(l), { displaylogo: false, responsive: true, modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'] });
+  }
+  function tile(label, value, sub, tip) {
+    return el('div', { class: 'tile' }, el('div', { class: 'tl', 'data-tip': tip, tabindex: '0', text: label }), el('div', { class: 'tv', text: value }), el('div', { class: 'td', text: sub }));
+  }
+  const pct = (x, d = 0) => (x == null ? '–' : `${(x * 100).toFixed(d)}%`);
+  function render() {
+    if (!sec) return;
+    const a = st.answer, show = !!a && !st.unavailable;
+    tiles.hidden = !show;
+    for (const c of Object.values(cards)) c.hidden = !show;
+    if (!show || sec.offsetParent === null) return;
+    const s = a.stats, tf = a.tf, close = a.ahead === 'close';
+    const aheadTxt = close ? 'to the session\'s close' : `${a.ahead} bars (${a.ahead * (tf === '1h' ? 60 : parseInt(tf, 10))} minutes) ahead`;
+    const skill = s.rms0 > 0 ? s.rms / s.rms0 - 1 : null;
+    tiles.replaceChildren(
+      tile('Inside ±1σ', pct(s.in1), `ideal 68% · ${s.n.toLocaleString()} forecasts`, 'The share of outcomes that landed inside the forecast\'s ±1σ band (between its 16th and 84th percentiles). A well-sized band holds 68%.'),
+      tile('Inside ±2σ', pct(s.in2), 'ideal 95%', 'The share of outcomes inside the ±2σ band (between its 2.3rd and 97.7th percentiles). A well-sized band holds 95%.'),
+      tile('Band size', s.size.toFixed(2), `ideal 1.00 · ${s.size > 1 ? 'above: the band is too narrow' : 'below: the band is too wide'}`, 'The standard deviation of the errors, each in its own forecast\'s σ (half the ±1σ band\'s width). 1 means the bands are the right width.'),
+      tile('Bias', `${s.bias >= 0 ? '+' : '−'}${Math.abs(s.bias).toFixed(2)}σ`, 'ideal 0', 'The average error in σ: positive means the price tended to end above the forecast\'s center, negative below it.'),
+      tile('Error vs no move', skill == null ? '–' : `${skill > 0 ? '+' : skill < 0 ? '−' : ''}${Math.abs(skill * 100).toFixed(1)}%`, `RMS error ${pct(s.rms, 2)} vs ${pct(s.rms0, 2)}`, 'The root mean square error of the forecast\'s center against assuming the price stays where it was, as a share of the latter. Negative: the center beats no move.'),
+      tile('Direction right', pct(s.dir), `of ${s.called.toLocaleString()} forecasts that called a move`, 'Of the forecasts whose center was above or below the price then, the share whose outcome moved the same way.'));
+    const sub = (id, t) => { cards[id].querySelector('.sub').textContent = t; };
+    sub('price', close
+      ? `Each ${tf} close (solid) and the session's close (stepped), against the forecast of the session's close made at each bar (dash-dotted, at the time it was made) and its ±1σ and ±2σ bands. Circled: sessions' closes outside ±2σ.`
+      : `Each ${tf} close (solid) against the forecast for it made ${a.ahead} bars earlier (dash-dotted), with the forecast's ±1σ and ±2σ bands. Circled: closes outside ±2σ.`);
+    sub('err', `Each outcome minus its forecast's center, ${aheadTxt}, in units of the forecast's σ. Dotted lines at ±1σ and ±2σ; red bars land outside ±2σ.`);
+    sub('cov', `The share of the last session's worth of forecasts (${tf === '5m' ? 78 : tf === '15m' ? 26 : 7}) whose outcome landed inside each band (fewer at the start). A good band stays near its dotted line: 68% for ±1σ, 95% for ±2σ.`);
+    sub('ahead', `The root mean square error of the forecast's center, 1 to 12 bars ahead, against assuming no move. Below the dotted line, the model's center adds something.`);
+    sub('hist', `The errors ${aheadTxt}, in σ, against a normal curve. Wider than the curve: the bands are too narrow; fat tails: moves the model doesn't expect.`);
+    const ink = tok('ink'), s1 = tok('series-1'), s2 = tok('series-2'), loss = tok('loss'), muted = tok('muted');
+    const fc = a.fc, xs = fc.map((f) => (close ? f.made : f.at));
+    // the bands, a session at a time (a cloud doesn't bridge the nights)
+    const bands = [];
+    for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
+      let first = true;
+      for (const day of [...new Set(xs.map((x) => x.slice(0, 10)))]) {
+        const ix = xs.map((x, i) => (x.startsWith(day) ? i : -1)).filter((i) => i >= 0);
+        bands.push({ type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[lo]), line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
+          { type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[hi]), line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: first, hoverinfo: 'skip' });
+        first = false;
+      }
+    }
+    const out = fc.map((f, i) => i).filter((i) => fc[i].actual < fc[i].q[0] || fc[i].actual > fc[i].q[4]);
+    const price = [...bands,
+      { type: 'scatter', mode: 'lines', name: close ? 'Forecast of the close, when made' : `Forecast, made ${a.ahead} bars earlier`, x: xs, y: fc.map((f) => f.q[2]), line: { color: s1, width: 1.5, dash: 'dashdot' }, hovertemplate: '%{y:$.2f}<extra>forecast</extra>' },
+      { type: 'scatter', mode: 'lines', name: `${a.sym} close`, x: a.closes.map((c) => c[0]), y: a.closes.map((c) => c[1]), line: { color: ink, width: 1.6 }, hovertemplate: '%{y:$.2f}<extra>close</extra>' }];
+    if (close) price.push({ type: 'scatter', mode: 'lines', name: 'Session\'s close', x: xs, y: fc.map((f) => f.actual), line: { color: tok('series-2'), width: 1.4, shape: 'hv' }, hovertemplate: '%{y:$.2f}<extra>session\'s close</extra>' });
+    price.push({ type: 'scatter', mode: 'markers', name: 'Outside ±2σ', x: out.map((i) => xs[i]), y: out.map((i) => fc[i].actual), marker: { color: loss, size: 7, symbol: 'circle-open', line: { width: 2, color: loss } }, hovertemplate: '%{y:$.2f}<extra>outside ±2σ</extra>' });
+    plot('price', price, { height: 380, margin: { l: 50, r: 16, t: 30, b: 36 }, hovermode: 'x unified', xaxis: timeAxis(a.closes.map((c) => c[0])), yaxis: { tickprefix: '$' } });
+    const ex = fc.map((f) => f.made);
+    plot('err', [{ type: 'bar', name: 'Error (σ)', x: ex, y: a.z, marker: { color: a.z.map((z) => (Math.abs(z) > 2 ? loss : s1)) }, hovertemplate: '%{y:.2f}σ<extra>made %{x}</extra>' }],
+      { height: 300, margin: { l: 44, r: 16, t: 30, b: 36 }, showlegend: false, bargap: 0.15, xaxis: timeAxis(ex), yaxis: { title: { text: 'outcome − forecast, in σ' } }, shapes: [-2, -1, 1, 2].map((y) => line(y, muted)) });
+    const rx = a.rolling.map((r) => r[0]);
+    plot('cov', [{ type: 'scatter', mode: 'lines', name: 'Inside ±1σ', x: rx, y: a.rolling.map((r) => r[1] * 100), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.0f}%<extra>inside ±1σ</extra>' },
+      { type: 'scatter', mode: 'lines', name: 'Inside ±2σ', x: rx, y: a.rolling.map((r) => r[2] * 100), line: { color: s2, width: 1.6 }, hovertemplate: '%{y:.0f}%<extra>inside ±2σ</extra>' }],
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 36 }, xaxis: timeAxis(rx), yaxis: { ticksuffix: '%', range: [0, 102] }, shapes: [line(68, s1), line(95, s2)] });
+    const modelName = $('modelSel')?.selectedOptions?.[0]?.textContent || 'Model';
+    plot('ahead', [{ type: 'scatter', mode: 'lines+markers', name: modelName, x: a.by_ahead.map((r) => r[0]), y: a.by_ahead.map((r) => r[1] * 100), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.3f}%<extra>model</extra>' },
+      { type: 'scatter', mode: 'lines+markers', name: 'No move (the price then)', x: a.by_ahead.map((r) => r[0]), y: a.by_ahead.map((r) => r[2] * 100), line: { color: muted, width: 1.4, dash: 'dot' }, marker: { color: muted }, hovertemplate: '%{y:.3f}%<extra>no move</extra>' }],
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, xaxis: { title: { text: `bars ahead (${tf})` }, dtick: 1 }, yaxis: { title: { text: 'RMS error' }, ticksuffix: '%' } });
+    const nx = Array.from({ length: 81 }, (_, i) => -4 + i / 10);
+    plot('hist', [{ type: 'histogram', name: 'Errors', x: a.z, histnorm: 'probability density', xbins: { start: -4, end: 4, size: 0.4 }, marker: { color: s1, opacity: 0.75 } },
+      { type: 'scatter', mode: 'lines', name: 'Normal (a well-sized band)', x: nx, y: nx.map((x) => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI)), line: { color: s2, width: 1.6 }, hoverinfo: 'skip' }],
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, bargap: 0.05, xaxis: { title: { text: 'outcome − forecast, in σ' }, range: [-4, 4] }, yaxis: { title: { text: 'density' } } });
+  }
+
+  // ------------------------------------------------------------------ wiring
+  $('bLoad').addEventListener('click', () => load($('bSym').value));
+  $('bSym').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); load($('bSym').value); } });
+  $('bAhead').addEventListener('change', rescore);
+  $('bPeriod').addEventListener('change', () => { save(); if (st.sym) load(st.sym); });
+  const redraw = () => { if (st.answer) render(); };
+  new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);
+
+  return {
+    /** Add the tab to a freshly drawn report (before its script runs, so its tab switching picks it up): after the
+     *  Strategy explorer, before "Method & data checks". The controls and the last answer survive report redraws. */
+    mount(root) {
+      const nav = root.querySelector('nav');
+      if (!nav || !root.querySelector('section.tab')) return;
+      const a = el('a', { href: '#' + TAB, 'data-tab': TAB, text: 'Backtesting' });
+      const notesA = nav.querySelector('a[data-tab="notes"]');
+      const links = nav.querySelectorAll('a[data-tab]');
+      if (notesA) notesA.before(a); else if (links.length) links[links.length - 1].after(a); else return;
+      const card = (id, title, wide = false) => (cards[id] = el('figure', { class: wide ? 'card wide' : 'card', hidden: '' }, el('h3', { text: title }), el('p', { class: 'sub' }), el('div', { class: 'plot', id: 'bt_' + id })));
+      tiles = el('div', { class: 'tiles', hidden: '' });
+      sec = el('section', { id: TAB, class: 'tab' }, el('h2', { text: 'Backtesting' }), box, tiles,
+        card('price', 'Price and the model\'s forecast', true), card('err', 'Forecast error'), card('cov', 'Band coverage, rolling one session'),
+        card('ahead', 'Error by how far ahead'), card('hist', 'Error distribution'));
+      box.hidden = false;
+      const notes = root.querySelector('section.tab#notes');
+      if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);
+      requestAnimationFrame(() => { if (sec.offsetParent !== null) { fillSymbols(); render(); } });
+    },
+    /** The report switched to tab `id`. */
+    shown(id) {
+      if (id !== TAB) return;
+      fillSymbols().then((held) => { if (!st.sym && held.length) { $('bSym').value = held[0]; load(held[0]); } });
+      requestAnimationFrame(render);
+    },
+    /** The header's Model changed: replay the new one. */
+    remodeled() { if (st.sym) load(st.sym); },
+    /** The header's Feed changed: replay on its bars. */
+    refed() { if (st.sym) load(st.sym); },
+  };
+}

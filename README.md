@@ -68,6 +68,10 @@ profit and max spread % (applied at once, without a new scan), sort by any colum
 builder. Candidates are flagged when they trade a contract you hold or have an open order on, or one a
 higher-ranked candidate also trades ("overlaps #3"); a checkbox hides each kind. Candidates whose whole profit zone lies outside the model's ±2σ range of the price at expiration are left out unless a checkbox lets them through.
 
+## Backtesting
+
+The full report's **Backtesting** tab replays the stock model the header's **Model** picks over a symbol's last 1, 5, 10 or 20 trading days and shows how its forecasts did. Pick a symbol (typed, held, from Cboe's most active options, or any you have traded), a timeframe the model runs on (Kalman filter: 5-minute bars), how far ahead to forecast (6 or 12 bars, or to the session's close) and the period. At every regular-hours bar the model forecasts from what the app would have had then: the bars in its download window up to that bar, and the daily closes before that day. The tab shows the share of outcomes inside the ±1σ and ±2σ bands (ideal 68% and 95%), the band size (the errors' spread in σ, ideal 1), the bias, the center's error against assuming no move, and how often a called move had the right direction; and charts of the price against the forecasts and their bands, the errors over time, the bands' rolling coverage, the error 1 to 12 bars ahead against no move, and the errors' distribution against a normal curve. The replay runs a trading day at a time, so the charts fill in as the days come in; finished days are kept until the page is reloaded. Model: Last trade takes the stock's spread from option trades and can't be replayed from the stock's bars yet.
+
 ## Using it
 
 Open the [web app](https://destenson.github.io/alpaca-trade-history/), paste an Alpaca API key and secret

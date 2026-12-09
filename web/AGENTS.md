@@ -7,6 +7,7 @@
 - `index.html` — markup, the Content-Security-Policy, and the theme applied before first paint. `engine/templates/report.html` is the *report's* template, compiled into the engine, and is not this file.
 - `app.js` — credentials, the Alpaca client, the saved report history (IndexedDB), the run, and the report's tabs. Its sections are marked with `// ---- name` headers; put new code under the section it belongs to rather than at the end of the file.
 - `strategies.js` — the Strategy explorer, the prices it asks for, the feed choice, the Kalman request.
+- `backtest.js` — the Backtesting tab: downloads the bars, asks the engine for the replay a trading day at a time (in its own worker), and draws the answer.
 - `hours.js` — market hours: the NYSE calendar and every session time, the 23/5 overnight session included (the engine's twin is `engine/src/hours.rs`). Never write a session time anywhere else.
 - `data.js` — the shared market-data cache every bar, snapshot, option chain and clock request goes through (via the Alpaca client), so the report and the explorer never download the same data twice. Add a new market-data request as an Alpaca method that calls into it.
 - `stream.js` — Alpaca's websocket streams (order events, stock prints, option quotes), held by one tab per account and shared with the others; what it receives goes into `data.js`'s cache.

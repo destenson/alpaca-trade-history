@@ -121,139 +121,139 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 
 /* Options strategy explorer: a tab of the report, moved there by strategies.js. Outside the page's scope
    above, so it brings every rule it needs. */
-#strat { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 16px 18px; margin: 0;
+:is(#strat, #bt) { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 16px 18px; margin: 0;
   font-size: 14px; color: var(--ink); grid-column: 1 / -1; min-width: 0; }
-#strat h2 { margin: 0; font-size: 16px; font-weight: 650; }
-#strat .muted { color: var(--muted); font-size: 12.5px; margin: 0; }
-#strat .fine { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
-#strat .shead { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 12px; }
-#strat .shead .muted { margin-top: 4px; }
-#strat button, #report button.ord-act { font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer;
+:is(#strat, #bt) h2 { margin: 0; font-size: 16px; font-weight: 650; }
+:is(#strat, #bt) .muted { color: var(--muted); font-size: 12.5px; margin: 0; }
+:is(#strat, #bt) .fine { color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+:is(#strat, #bt) .shead { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 12px; }
+:is(#strat, #bt) .shead .muted { margin-top: 4px; }
+:is(#strat, #bt) button, #report button.ord-act { font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer;
   background: transparent; color: var(--ink); border: 1px solid var(--axis); }
-#strat button:focus-visible, #strat input:focus-visible, #report button.ord-act:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#strat .spick { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-bottom: 16px; }
-#strat .sgroup { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-#strat .sgname { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-right: 2px; }
-#strat .chip { padding: 5px 11px; border-radius: 999px; color: var(--ink-2); }
-#strat .chip:hover { color: var(--ink); border-color: var(--ink-2); }
-#strat .chip[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
-#strat .srow { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 12px; }
-#strat .sinputs { margin-bottom: 16px; }
-#strat .sinputs > button { flex: 0 0 auto; padding: 8px 14px; }
-#strat .ssym { flex: 0 1 260px; }
-#strat .sinline { display: flex; gap: 6px; }
-#strat .sinline input { text-transform: uppercase; }
-#strat .sheld { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-bottom: 6px; }
-#strat .sheld > span:last-child { display: flex; flex-wrap: wrap; gap: 6px; }
-#strat .chip.small { padding: 3px 9px; font-size: 12.5px; }
-#strat .chip.small[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: var(--accent); color: var(--ink); }
-#strat .sstatus { margin: -4px 0 12px; min-height: 1.4em; }
-#strat .sstatus.err { color: var(--err); }
-#strat .sfield { display: flex; flex-direction: column; gap: 4px; }
-#strat .slabel { color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
-#strat .sseg { display: inline-flex; border: 1px solid var(--axis); border-radius: 8px; overflow: hidden; }
-#strat .sseg button { border: 0; border-radius: 0; padding: 8px 16px; color: var(--ink-2); }
-#strat .sseg button.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--ink); font-weight: 600; }
-#strat .sexp { flex: 0 1 240px; }
-#strat .sqty { flex: 0 0 100px; }
-#strat label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); padding-bottom: 9px; }
-#strat label.check input { width: auto; }
-#strat select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis); border-radius: 8px; padding: 8px 10px; }
-#strat .slegs select { padding: 3px 6px; font-size: 13px; }
-#strat .slegs .num { text-align: right; }
-#strat .slegs tr.noquote td { color: var(--muted); }
-#strat .sorder { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
-#strat button.primary { background: var(--accent); color: var(--accent-ink, #fff); border-color: var(--accent); font-weight: 600; padding: 8px 16px; }
-#strat button:disabled, #report button.ord-act:disabled { opacity: 0.55; cursor: not-allowed; }
-#strat label { display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
-#strat input { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
+:is(#strat, #bt) button:focus-visible, :is(#strat, #bt) input:focus-visible, #report button.ord-act:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(#strat, #bt) .spick { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-bottom: 16px; }
+:is(#strat, #bt) .sgroup { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+:is(#strat, #bt) .sgname { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-right: 2px; }
+:is(#strat, #bt) .chip { padding: 5px 11px; border-radius: 999px; color: var(--ink-2); }
+:is(#strat, #bt) .chip:hover { color: var(--ink); border-color: var(--ink-2); }
+:is(#strat, #bt) .chip[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+:is(#strat, #bt) .srow { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 12px; }
+:is(#strat, #bt) .sinputs { margin-bottom: 16px; }
+:is(#strat, #bt) .sinputs > button { flex: 0 0 auto; padding: 8px 14px; }
+:is(#strat, #bt) .ssym { flex: 0 1 260px; }
+:is(#strat, #bt) .sinline { display: flex; gap: 6px; }
+:is(#strat, #bt) .sinline input { text-transform: uppercase; }
+:is(#strat, #bt) .sheld { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-bottom: 6px; }
+:is(#strat, #bt) .sheld > span:last-child { display: flex; flex-wrap: wrap; gap: 6px; }
+:is(#strat, #bt) .chip.small { padding: 3px 9px; font-size: 12.5px; }
+:is(#strat, #bt) .chip.small[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: var(--accent); color: var(--ink); }
+:is(#strat, #bt) .sstatus { margin: -4px 0 12px; min-height: 1.4em; }
+:is(#strat, #bt) .sstatus.err { color: var(--err); }
+:is(#strat, #bt) .sfield { display: flex; flex-direction: column; gap: 4px; }
+:is(#strat, #bt) .slabel { color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
+:is(#strat, #bt) .sseg { display: inline-flex; border: 1px solid var(--axis); border-radius: 8px; overflow: hidden; }
+:is(#strat, #bt) .sseg button { border: 0; border-radius: 0; padding: 8px 16px; color: var(--ink-2); }
+:is(#strat, #bt) .sseg button.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--ink); font-weight: 600; }
+:is(#strat, #bt) .sexp { flex: 0 1 240px; }
+:is(#strat, #bt) .sqty { flex: 0 0 100px; }
+:is(#strat, #bt) label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); padding-bottom: 9px; }
+:is(#strat, #bt) label.check input { width: auto; }
+:is(#strat, #bt) select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis); border-radius: 8px; padding: 8px 10px; }
+:is(#strat, #bt) .slegs select { padding: 3px 6px; font-size: 13px; }
+:is(#strat, #bt) .slegs .num { text-align: right; }
+:is(#strat, #bt) .slegs tr.noquote td { color: var(--muted); }
+:is(#strat, #bt) .sorder { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }
+:is(#strat, #bt) button.primary { background: var(--accent); color: var(--accent-ink, #fff); border-color: var(--accent); font-weight: 600; padding: 8px 16px; }
+:is(#strat, #bt) button:disabled, #report button.ord-act:disabled { opacity: 0.55; cursor: not-allowed; }
+:is(#strat, #bt) label { display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
+:is(#strat, #bt) input { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 8px 10px; width: 100%; }
-#strat .sbody { display: grid; grid-template-columns: minmax(300px, 600px) minmax(0, 1fr); gap: 24px; align-items: start; position: relative; }
+:is(#strat, #bt) .sbody { display: grid; grid-template-columns: minmax(300px, 600px) minmax(0, 1fr); gap: 24px; align-items: start; position: relative; }
 /* the handle between the builder's table and its chart: drag to move the split, double-click to reset it */
-#strat .ssplit { position: absolute; top: 0; bottom: 0; width: 12px; margin-left: -6px; cursor: col-resize; touch-action: none; }
-#strat .ssplit::after { content: ''; position: absolute; top: 0; bottom: 0; left: 5px; width: 2px; border-radius: 1px; background: transparent; }
-#strat .ssplit:hover::after, #strat .ssplit.dragging::after { background: var(--axis); }
-#strat h3 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
-#strat .sside > .muted { margin-bottom: 12px; }
-#strat .slegs { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
-#strat .slegs th { position: static; background: none; text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
+:is(#strat, #bt) .ssplit { position: absolute; top: 0; bottom: 0; width: 12px; margin-left: -6px; cursor: col-resize; touch-action: none; }
+:is(#strat, #bt) .ssplit::after { content: ''; position: absolute; top: 0; bottom: 0; left: 5px; width: 2px; border-radius: 1px; background: transparent; }
+:is(#strat, #bt) .ssplit:hover::after, :is(#strat, #bt) .ssplit.dragging::after { background: var(--axis); }
+:is(#strat, #bt) h3 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+:is(#strat, #bt) .sside > .muted { margin-bottom: 12px; }
+:is(#strat, #bt) .slegs { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+:is(#strat, #bt) .slegs th { position: static; background: none; text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
   padding: 4px 6px 4px 0; border-bottom: 1px solid var(--grid); }
-#strat .slegs td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; background: none; }
-#strat .slegs td.buy { color: var(--accent); font-weight: 600; }
-#strat .slegs td.sell { color: var(--err); font-weight: 600; }
-#strat .slegs input { padding: 4px 6px; font-size: 13px; width: 90px; }
-#strat .sstats { margin-top: 14px; overflow-x: auto; }
-#strat .sstat { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
-#strat .sstat th, #strat .sstat td { padding: 5px 6px 5px 0; border-bottom: 1px solid var(--grid); background: none; text-align: left; vertical-align: top; }
-#strat .sstat thead th { position: static; font-size: 12px; font-weight: 500; color: var(--muted); }
-#strat .sstat tbody th { font-weight: 500; color: var(--ink-2); white-space: normal; }
-#strat .sstat .num { text-align: right; }
-#strat .sstat td { font-weight: 600; }
-#strat .sstat .lim { color: var(--ink); background: color-mix(in srgb, var(--accent) 8%, transparent); }
-#strat .sstat td.gain { color: var(--ok); }
-#strat .sstat td.loss { color: var(--err); }
-#strat .stile { border: 1px solid var(--ring); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 1px; }
-#strat .stile .k { font-size: 12px; color: var(--ink-2); }
-#strat .stile b { font-size: 16px; font-variant-numeric: tabular-nums; }
-#strat .stile b.gain { color: var(--ok); }
-#strat .stile b.loss { color: var(--err); }
-#strat .stile .sub { font-size: 11.5px; color: var(--muted); margin: 0; }
-#strat .schartbox { min-width: 0; }
-#strat .schart { min-height: 480px; min-width: 0; }
-#strat .schartmsg { padding: 40px 0; text-align: center; }
-#strat .sorder { align-items: flex-end; }
-#strat .slimit { flex: 0 0 auto; }
-#strat .slimit input { width: 100px; text-transform: none; }
-#strat .slimit .sinline { align-items: center; }
-#strat .sorder > button:not(.primary) { padding: 8px 12px; }
-#strat .sorder #sNote { flex: 1 1 100%; }
-#strat .sbadge { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 5px; border-radius: 999px; background: var(--accent);
+:is(#strat, #bt) .slegs td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; background: none; }
+:is(#strat, #bt) .slegs td.buy { color: var(--accent); font-weight: 600; }
+:is(#strat, #bt) .slegs td.sell { color: var(--err); font-weight: 600; }
+:is(#strat, #bt) .slegs input { padding: 4px 6px; font-size: 13px; width: 90px; }
+:is(#strat, #bt) .sstats { margin-top: 14px; overflow-x: auto; }
+:is(#strat, #bt) .sstat { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+:is(#strat, #bt) .sstat th, :is(#strat, #bt) .sstat td { padding: 5px 6px 5px 0; border-bottom: 1px solid var(--grid); background: none; text-align: left; vertical-align: top; }
+:is(#strat, #bt) .sstat thead th { position: static; font-size: 12px; font-weight: 500; color: var(--muted); }
+:is(#strat, #bt) .sstat tbody th { font-weight: 500; color: var(--ink-2); white-space: normal; }
+:is(#strat, #bt) .sstat .num { text-align: right; }
+:is(#strat, #bt) .sstat td { font-weight: 600; }
+:is(#strat, #bt) .sstat .lim { color: var(--ink); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+:is(#strat, #bt) .sstat td.gain { color: var(--ok); }
+:is(#strat, #bt) .sstat td.loss { color: var(--err); }
+:is(#strat, #bt) .stile { border: 1px solid var(--ring); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 1px; }
+:is(#strat, #bt) .stile .k { font-size: 12px; color: var(--ink-2); }
+:is(#strat, #bt) .stile b { font-size: 16px; font-variant-numeric: tabular-nums; }
+:is(#strat, #bt) .stile b.gain { color: var(--ok); }
+:is(#strat, #bt) .stile b.loss { color: var(--err); }
+:is(#strat, #bt) .stile .sub { font-size: 11.5px; color: var(--muted); margin: 0; }
+:is(#strat, #bt) .schartbox { min-width: 0; }
+:is(#strat, #bt) .schart { min-height: 480px; min-width: 0; }
+:is(#strat, #bt) .schartmsg { padding: 40px 0; text-align: center; }
+:is(#strat, #bt) .sorder { align-items: flex-end; }
+:is(#strat, #bt) .slimit { flex: 0 0 auto; }
+:is(#strat, #bt) .slimit input { width: 100px; text-transform: none; }
+:is(#strat, #bt) .slimit .sinline { align-items: center; }
+:is(#strat, #bt) .sorder > button:not(.primary) { padding: 8px 12px; }
+:is(#strat, #bt) .sorder #sNote { flex: 1 1 100%; }
+:is(#strat, #bt) .sbadge { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 5px; border-radius: 999px; background: var(--accent);
   color: var(--accent-ink, #fff); font-size: 10.5px; font-weight: 700; line-height: 16px; text-align: center; vertical-align: 1px; }
-#strat .sbadge.pos { background: none; color: var(--ink); border: 1px solid var(--ink-2); line-height: 14px; }
-#strat .sinclpos { margin-left: auto; }
-#strat .sorders li .gain { color: var(--ok); }
-#strat .sorders li .loss { color: var(--err); }
-#strat .sorders { margin: -4px 0 14px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
-#strat .sorders ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; flex: 1 1 400px; }
-#strat .sorders li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; font-variant-numeric: tabular-nums; }
-#strat .sorders li button, #report button.ord-act { padding: 3px 10px; font-size: 12.5px; }
-#strat .sorders li.on .soline b { color: var(--accent); }
-#strat .sorders li { padding: 4px 0; border-bottom: 1px solid var(--grid); align-items: center; }
-#strat .soline { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; }
-#strat .soline b { font-weight: 600; }
-#strat .soline .muted { font-size: 12.5px; }
-#strat .sediting { margin: 0 0 8px; padding: 6px 10px; border-radius: 8px; font-size: 13px;
+:is(#strat, #bt) .sbadge.pos { background: none; color: var(--ink); border: 1px solid var(--ink-2); line-height: 14px; }
+:is(#strat, #bt) .sinclpos { margin-left: auto; }
+:is(#strat, #bt) .sorders li .gain { color: var(--ok); }
+:is(#strat, #bt) .sorders li .loss { color: var(--err); }
+:is(#strat, #bt) .sorders { margin: -4px 0 14px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+:is(#strat, #bt) .sorders ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; flex: 1 1 400px; }
+:is(#strat, #bt) .sorders li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; font-variant-numeric: tabular-nums; }
+:is(#strat, #bt) .sorders li button, #report button.ord-act { padding: 3px 10px; font-size: 12.5px; }
+:is(#strat, #bt) .sorders li.on .soline b { color: var(--accent); }
+:is(#strat, #bt) .sorders li { padding: 4px 0; border-bottom: 1px solid var(--grid); align-items: center; }
+:is(#strat, #bt) .soline { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; }
+:is(#strat, #bt) .soline b { font-weight: 600; }
+:is(#strat, #bt) .soline .muted { font-size: 12.5px; }
+:is(#strat, #bt) .sediting { margin: 0 0 8px; padding: 6px 10px; border-radius: 8px; font-size: 13px;
   background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid var(--accent); }
-#strat .linkbtn { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
-#strat .sscan { border: 1px solid var(--ring); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; }
-#strat .sscan > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
-#strat .sscan[open] > summary { margin-bottom: 10px; }
-#strat .sscanin label { flex: 0 0 170px; }
-#strat .sscanin > button { padding: 8px 16px; }
-#strat .sscanwrap { max-height: 260px; overflow: auto; }   /* about 7 rows: the builder below stays in view */
-#strat .sscant { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
-#strat .sscant th { position: sticky; top: 0; background: var(--surface); text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
+:is(#strat, #bt) .linkbtn { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
+:is(#strat, #bt) .sscan { border: 1px solid var(--ring); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; }
+:is(#strat, #bt) .sscan > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+:is(#strat, #bt) .sscan[open] > summary { margin-bottom: 10px; }
+:is(#strat, #bt) .sscanin label { flex: 0 0 170px; }
+:is(#strat, #bt) .sscanin > button { padding: 8px 16px; }
+:is(#strat, #bt) .sscanwrap { max-height: 260px; overflow: auto; }   /* about 7 rows: the builder below stays in view */
+:is(#strat, #bt) .sscant { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+:is(#strat, #bt) .sscant th { position: sticky; top: 0; background: var(--surface); text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
   padding: 5px 8px 5px 0; border-bottom: 1px solid var(--grid); cursor: pointer; user-select: none; white-space: nowrap; }
-#strat .sscant th[aria-sort] { color: var(--ink); }
-#strat .sscant th[aria-sort="descending"]::after { content: " ▼"; }
-#strat .sscant th[aria-sort="ascending"]::after { content: " ▲"; }
-#strat .sscant td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; background: none; }
-#strat .sscant .num { text-align: right; }
-#strat .sscant tbody tr { cursor: pointer; }
-#strat .sscant tbody tr:hover td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-#strat .sscant td.gain { color: var(--ok); }
-#strat .sflag { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 999px; font-size: 11.5px; line-height: 18px;
+:is(#strat, #bt) .sscant th[aria-sort] { color: var(--ink); }
+:is(#strat, #bt) .sscant th[aria-sort="descending"]::after { content: " ▼"; }
+:is(#strat, #bt) .sscant th[aria-sort="ascending"]::after { content: " ▲"; }
+:is(#strat, #bt) .sscant td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; background: none; }
+:is(#strat, #bt) .sscant .num { text-align: right; }
+:is(#strat, #bt) .sscant tbody tr { cursor: pointer; }
+:is(#strat, #bt) .sscant tbody tr:hover td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+:is(#strat, #bt) .sscant td.gain { color: var(--ok); }
+:is(#strat, #bt) .sflag { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 999px; font-size: 11.5px; line-height: 18px;
   border: 1px solid var(--axis); color: var(--ink-2); }
-#strat .sflag.mine { border-color: var(--warn, #d9a400); color: var(--ink); background: color-mix(in srgb, var(--warn, #d9a400) 14%, transparent); }
-#strat .sscanin label.check { flex: 0 1 auto; }
-#strat .sscant td.loss { color: var(--err); }
-#strat .slive { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 10px; }
-#strat .sliveh { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
-#strat .sqchart { min-height: 220px; min-width: 0; }
-#strat .slegs td.up { color: var(--ok); }
-#strat .slegs td.down { color: var(--err); }
-@media (max-width: 900px) { #strat .sbody { grid-template-columns: minmax(0, 1fr) !important; } #strat .ssplit { display: none; } }
-@media (max-width: 640px) { #strat { padding: 14px; } }
+:is(#strat, #bt) .sflag.mine { border-color: var(--warn, #d9a400); color: var(--ink); background: color-mix(in srgb, var(--warn, #d9a400) 14%, transparent); }
+:is(#strat, #bt) .sscanin label.check { flex: 0 1 auto; }
+:is(#strat, #bt) .sscant td.loss { color: var(--err); }
+:is(#strat, #bt) .slive { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 10px; }
+:is(#strat, #bt) .sliveh { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+:is(#strat, #bt) .sqchart { min-height: 220px; min-width: 0; }
+:is(#strat, #bt) .slegs td.up { color: var(--ok); }
+:is(#strat, #bt) .slegs td.down { color: var(--err); }
+@media (max-width: 900px) { :is(#strat, #bt) .sbody { grid-template-columns: minmax(0, 1fr) !important; } :is(#strat, #bt) .ssplit { display: none; } }
+@media (max-width: 640px) { :is(#strat, #bt) { padding: 14px; } }
 
 /* DTE<n> badges (as in the report: red at 0, brown at 1) and the order popup's warning for those */
 .xbadge { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 600; line-height: 18px; white-space: nowrap; vertical-align: middle; }

@@ -1033,21 +1033,26 @@ export function initStrategies(loadScript, acct) {
   // The most active options underlyings (Cboe's list, saved with each deployment), top 50 by volume, those held and
   // those whose options Alpaca can't trade left out.
   let activeList, activeRun = 0;
-  function fillActive(held) {
+  // that list ({symbols: [{symbol, volume}], when}) without the symbols in `held`
+  async function activeOf(held) {
     activeList ||= fetch('active.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const a = await activeList;
+    const skip = new Set(held);
+    const all = (Array.isArray(a?.symbols) ? a.symbols : []).filter((x) => TICKER.test(x?.symbol || '') && !skip.has(x.symbol));
+    const syms = [];
+    for (let i = 0; i < all.length && syms.length < 50;) {
+      const batch = all.slice(i, i + 50 - syms.length);
+      i += batch.length;
+      const ok = await Promise.all(batch.map((x) => tradesOptions(x.symbol)));
+      syms.push(...batch.filter((_, j) => ok[j]));
+    }
+    const when = a?.date ? new Date(a.date).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+    return { symbols: syms, when };
+  }
+  function fillActive(held) {
     const run = ++activeRun;
-    return activeList.then(async (a) => {
-      const skip = new Set(held);
-      const all = (Array.isArray(a?.symbols) ? a.symbols : []).filter((x) => TICKER.test(x?.symbol || '') && !skip.has(x.symbol));
-      const syms = [];
-      for (let i = 0; i < all.length && syms.length < 50;) {
-        const batch = all.slice(i, i + 50 - syms.length);
-        i += batch.length;
-        const ok = await Promise.all(batch.map((x) => tradesOptions(x.symbol)));
-        syms.push(...batch.filter((_, j) => ok[j]));
-      }
+    return activeOf(held).then(({ symbols: syms, when }) => {
       if (run !== activeRun) return;   // a newer fill started meanwhile
-      const when = a?.date ? new Date(a.date).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
       $('sActive').replaceChildren(...syms.map(({ symbol: s, volume }) => {
         const b = el('button', { type: 'button', class: 'chip small', text: s });
         b.title = `${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`;
@@ -1136,10 +1141,14 @@ export function initStrategies(loadScript, acct) {
     }).filter(Boolean));
   }
   $('sSetupsL').addEventListener('toggle', () => { if ($('sSetupsL').open) fillSetups(); });
-  async function fillSymbols() {
+  // the Held row's symbols: those held, and those with open orders to open a position (counts: how many orders)
+  async function heldOf() {
     const counts = {};
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
-    const held = [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort();
+    return { held: [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort(), counts };
+  }
+  async function fillSymbols() {
+    const { held, counts } = await heldOf();
     const posN = {};
     if (st.showPos) for (const u of held) { const n = positionGroups(u).length; if (n) posN[u] = n; }
     $('sHeld').replaceChildren(...held.map((s) => {
@@ -2689,6 +2698,12 @@ export function initStrategies(loadScript, acct) {
       if (st.und) { await loadBands([st.und]); renderBands(); if (st.chain) draw(); }
       if ($('sSetupsL').open) fillSetups();
     },
+    /** The symbols the explorer offers (for the Backtesting tab's chips, so both list the same): held and with open
+     *  orders, then Cboe's most active options ({symbols: [{symbol, volume}], when}) without those. */
+    async heldSymbols() { return (await heldOf()).held; },
+    activeSymbols: (held) => activeOf(held),
+    /** A symbol chip's tooltip: the asset's name, as on the explorer's chips. */
+    nameChip: (b, sym) => nameChip(b, sym),
     /** The report switched to tab `id`. */
     shown(id) {
       if (id !== TAB) return;

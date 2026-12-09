@@ -4,6 +4,7 @@
 //! bundle, and gets back both the full and the shareable report HTML (see ``build_reports``).
 
 pub mod analysis;
+pub mod backtest;
 pub mod fairvalue;
 pub mod forecast;
 pub mod fillodds;
@@ -23,6 +24,7 @@ pub mod reinvest;
 pub mod reprice;
 pub mod report;
 pub mod share;
+pub mod stockmodel;
 pub mod util;
 
 use std::cell::RefCell;
@@ -306,6 +308,22 @@ pub unsafe extern "C" fn aa_kf(p: *const u8, n: usize) -> i32 {
     let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("");
     let (code, out) = match serde_json::from_str::<Value>(s) {
         Ok(v) => (0, kalman::chain(&v).to_string()),
+        Err(e) => (1, json!({"error": e.to_string()}).to_string()),
+    };
+    *OUT.lock().unwrap() = out.into_bytes();
+    code
+}
+
+/// The Backtesting tab: a JSON request at ``p``, ``n`` bytes, for ``backtest::forecast`` (``which`` 0) or
+/// ``backtest::score`` (1); its answer (or ``{"error"}``) is read with ``aa_out_ptr``/``aa_out_len``.
+///
+/// # Safety
+/// As for ``aa_run``.
+#[no_mangle]
+pub unsafe extern "C" fn aa_backtest(which: i32, p: *const u8, n: usize) -> i32 {
+    let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("");
+    let (code, out) = match serde_json::from_str::<Value>(s) {
+        Ok(v) => (0, if which == 0 { backtest::forecast(&v) } else { backtest::score(&v) }.to_string()),
         Err(e) => (1, json!({"error": e.to_string()}).to_string()),
     };
     *OUT.lock().unwrap() = out.into_bytes();

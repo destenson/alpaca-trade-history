@@ -653,7 +653,7 @@ pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, next_op
     let Some(p) = u.pace.clone() else { return json!([]) };
     let drift = u.drift.unwrap_or(0.0);
     let qs = |days: f64, seed: u64| {
-        let mv: Vec<f64> = p.moves(days, crate::orders::POP_DRAWS, seed).iter().map(|m| m + drift * days).collect();
+        let mv = crate::kalman::stock_moves(&p, Some(drift), days, crate::orders::POP_DRAWS, seed);
         jvec(&crate::kalman::quantiles(&mv, crate::kalman::MOVE_QS), 6)
     };
     let mut out = vec![];

@@ -113,6 +113,28 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       set your limit price. Not investment advice.</p>
   </div>
 
+  <!-- the Backtesting tab's controls: backtest.js moves them into the report as a tab, with the explorer's styling -->
+  <div id="bt" hidden>
+    <div class="srow">
+      <label class="ssym">Symbol<span class="sinline"><input id="bSym" spellcheck="false" autocapitalize="characters" placeholder="e.g. SPY"><button type="button" id="bLoad">Load</button></span></label>
+      <div id="bHeldL" class="sheld" hidden><span class="sgname">Held</span><span id="bHeld"></span></div>
+    </div>
+    <details id="bActiveL" class="sscan" hidden>
+      <summary>Most active options</summary>
+      <div id="bActive" class="sheld"></div>
+    </details>
+    <details id="bTradedL" class="sscan" hidden>
+      <summary title="Every symbol in your trade history">Traded before</summary>
+      <div id="bTraded" class="sheld"></div>
+    </details>
+    <div class="srow">
+      <div class="sheld" title="The bars the model reads: the timeframes the header's Model runs on"><span class="sgname">Timeframe</span><span id="bTfs"></span></div>
+      <label class="sexp" title="How far ahead each forecast looks: a number of bars, or to the close of the session it is made in">Forecast ahead<select id="bAhead"><option value="6">6 bars</option><option value="12">12 bars</option><option value="close">To the session's close</option></select></label>
+      <label class="sexp" title="The trading days the forecasts are made in, up to the latest">Period<select id="bPeriod"><option value="1">Last trading day</option><option value="5">Last 5 trading days</option><option value="10">Last 10 trading days</option><option value="20">Last 20 trading days</option></select></label>
+    </div>
+    <p id="bStatus" class="muted sstatus" role="status" aria-live="polite"></p>
+  </div>
+
   <section class="card" id="login">
     <form id="form" autocomplete="off">
       <div class="row two">

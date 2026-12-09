@@ -19,6 +19,8 @@
 - `metrics.rs` — equity curve, cash-flow-adjusted returns, drawdowns, risk ratios, benchmarks.
 - `reinvest.rs` — option profits reinvested in the underlying.
 - `kalman.rs` — the Kalman filters behind the header's Model setting.
+- `stockmodel.rs` — the stock price models behind the header's Model, as one interface (what a model forecasts from what it has seen). A new model goes here; the Backtesting tab replays any model through it.
+- `backtest.rs` — the Backtesting tab: a model replayed bar by bar, and how its forecasts did.
 - `share.rs` — the analysis with dollars normalized and account details removed.
 - `optmath.rs`, `occ.rs` — Black-Scholes and payoff curves; option symbol parsing.
 - `glossary.rs` — tooltip text, keyed by the label the report shows.
