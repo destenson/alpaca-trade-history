@@ -640,8 +640,8 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 
 // ----------------------------------------------------------------------------- stock volatility
 /// The stock's half hours from its 5-minute bars ([{t, c}], any order; regular sessions only): each one's mean
-/// squared return (the move since the previous session's last bar counted in its session's first half hour), its
-/// count, and whether it opens a session. None with too few bars.
+/// squared return (the move since the previous session's last bar counted in its session's first half hour) over its
+/// time of day's usual share of the day's pace, its count, and whether it opens a session. None with too few bars.
 fn half_hours(bars: &Value) -> Option<Vec<(bool, f64, f64)>> {
     let open = hours::open_time();
     let mut pts: Vec<(Ts, f64)> = jv::arr(Some(bars))
@@ -666,23 +666,41 @@ fn half_hours(bars: &Value) -> Option<Vec<(bool, f64, f64)>> {
         b.0 += r * r;
         b.1 += 1;
     }
+    // the time of day's own pace: each half hour's mean squared return over the days, over all half hours' (the open's
+    // with the overnight move and the close busier, midday quieter), shrunk toward 1 where few days show it; each
+    // half hour is measured against it, so the filter follows the stock's pace and not the clock
+    let mut by_slot: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+    for ((_, slot), (ss, n)) in &blocks {
+        if *n > 0 {
+            let e = by_slot.entry(*slot).or_insert((0.0, 0.0));
+            e.0 += ss / *n as f64;
+            e.1 += 1.0;
+        }
+    }
+    let all = by_slot.values().map(|x| x.0).sum::<f64>() / by_slot.values().map(|x| x.1).sum::<f64>().max(1.0);
+    let factor = |slot: u32| -> f64 {
+        match by_slot.get(&slot) {
+            Some(&(sum, k)) if all > 0.0 => ((sum + SLOT_SHRINK * all) / (k + SLOT_SHRINK) / all).clamp(0.2, 5.0),
+            _ => 1.0,
+        }
+    };
     let mut obs: Vec<(bool, f64, f64)> = vec![];
     let mut last_day = None;
-    for ((day, _), (ss, n)) in blocks {
+    for ((day, slot), (ss, n)) in blocks {
         if n == 0 || !(ss > 0.0) {
             continue;
         }
-        obs.push((last_day.map(|d| d != day).unwrap_or(false), ss / n as f64, n as f64));
+        obs.push((last_day.map(|d| d != day).unwrap_or(false), ss / n as f64 / factor(slot), n as f64));
         last_day = Some(day);
     }
     (!obs.is_empty()).then_some(obs)
 }
 
-/// The stock's usual pace: its half hours' median log mean squared return.
+/// The stock's usual pace: the log of its half hours' mean squared return (a mean, not a median: with fat tails the
+/// typical half hour is calmer than the average one, and the average is what a move over days adds up).
 fn usual(obs: &[(bool, f64, f64)]) -> f64 {
-    let mut lm: Vec<f64> = obs.iter().map(|o| o.1.ln()).collect();
-    lm.sort_by(|a, b| a.total_cmp(b));
-    lm.get(lm.len() / 2).copied().unwrap_or(f64::NAN)
+    let (s, n) = obs.iter().fold((0.0, 0.0), |a, o| (a.0 + o.1 * o.2, a.1 + o.2));
+    if n > 0.0 { (s / n).ln() } else { f64::NAN }
 }
 
 /// The particle filter of the stock's pace over its half hours: the state is the log variance of a 5-minute return
@@ -758,6 +776,8 @@ pub struct Pace {
 
 /// 5-minute returns in a session, and half hours.
 const PER_DAY: f64 = 78.0;
+/// How many days of its own a time of day's pace counts as against the stock's overall one (see ``half_hours``).
+const SLOT_SHRINK: f64 = 2.0;
 const HALF_HOURS: f64 = 13.0;
 
 /// The stock's pace from its 5-minute bars (see ``Pace``); the filters are seeded, so the same bars always give
@@ -1252,5 +1272,32 @@ mod tests {
         }
         let (v, _) = stock_vol(&Value::Array(bars)).unwrap();
         assert!(v > 0.45 && v < 0.65, "{}", v);
+    }
+
+    #[test]
+    fn stock_vol_reads_the_same_at_any_time_of_day() {
+        // sessions at 25% volatility, busy at the open and close and quiet at midday: read at midday and at the close,
+        // the estimate is near 25% both times (not the midday lull's or the close's own pace)
+        let shape = |i: usize| { let x = i as f64 / 77.0; 0.4 + 12.0 * (x - 0.5).powi(2) };
+        let m = (0..78).map(shape).sum::<f64>() / 78.0;
+        let at = |last: usize| {
+            let mut bars = vec![];
+            let mut p = 100.0;
+            let mut sign = 1.0;
+            let days: Vec<_> = (1..=14u32).map(|d| date_ymd(2026, 11, d + 2)).filter(|d| rp::is_trading_day(*d)).collect();
+            for (k, day) in days.iter().enumerate() {
+                for i in 0..if k + 1 == days.len() { last } else { 78 } {
+                    let sd = 0.25 / (78.0 * 252.0f64).sqrt() * (shape(i) / m).sqrt();
+                    let t = from_ny(*day, 9, 30, 0) + Duration::minutes(5 * i as i64);
+                    p *= (sign * sd).exp();
+                    sign = -sign;
+                    bars.push(json!({"t": t.to_rfc3339(), "c": p}));
+                }
+            }
+            stock_vol(&Value::Array(bars)).unwrap().0
+        };
+        let (mid, close) = (at(40), at(78));
+        assert!((mid / 0.25 - 1.0).abs() < 0.12, "{}", mid);
+        assert!((close / 0.25 - 1.0).abs() < 0.12, "{}", close);
     }
 }
