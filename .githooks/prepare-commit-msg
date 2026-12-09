@@ -1,0 +1,12 @@
+#!/bin/sh
+# Reject a commit that exactly undoes the previous commit (covers `git revert` too,
+# which skips pre-commit). Bypass: SKIP_UNDO_CHECK=1 git commit ... / git revert ...
+[ -n "$SKIP_UNDO_CHECK" ] && exit 0
+[ "$2" = commit ] && exit 0                                  # --amend / -c / -C: parent differs
+git rev-parse -q --verify HEAD~1 >/dev/null || exit 0
+[ "$(git rev-list --parents -n1 HEAD | wc -w)" -eq 2 ] || exit 0   # HEAD is a merge
+[ "$(git write-tree)" = "$(git rev-parse HEAD~1^{tree})" ] || exit 0
+echo "error: this commit exactly undoes the previous commit ($(git log -1 --format='%h %s' HEAD))." >&2
+echo "       Drop it instead:  git reset --hard HEAD~1" >&2
+echo "       To commit anyway: SKIP_UNDO_CHECK=1 git commit ...   (or git revert ...)" >&2
+exit 1
