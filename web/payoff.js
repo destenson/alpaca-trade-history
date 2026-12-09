@@ -188,8 +188,11 @@ globalThis.aaPayoff = (() => {
         }
       }
       if (l.kind === 'day') {
-        // the next day 0.75 … the last 0.2
-        t.opacity = Math.round((0.75 - 0.55 * days / (Math.max(nDays, 2) - 1)) * 1000) / 1000;
+        // the next day 0.75 … the last 0.2, as the line color's alpha: a trace-level opacity makes Chrome draw each
+        // curve as its own translucent layer, and with several of them some GPUs leave a stray shaded box behind
+        const a = Math.round((0.75 - 0.55 * days / (Math.max(nDays, 2) - 1)) * 1000) / 1000;
+        const col = rgba(t.line.color, a);
+        if (col !== t.line.color) t.line = { ...t.line, color: col }; else t.opacity = a;
         t.legendgroup = 'days'; t.showlegend = days === 0;
         days++;
       }
