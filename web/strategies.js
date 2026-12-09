@@ -762,7 +762,7 @@ export function initStrategies(loadScript, acct) {
   // the stock's latest print on any feed, after-hours and overnight included (the overnight feed comes back
   // empty without a subscription for it); the usual price when there's none
   let lastSnap = null;      // the stock snapshot (default feed) loadSpot got last
-  // the stock's range over the last day (dayRange), shaded on the chart: after loadSpot, for its snapshot
+  // the stock's range over the last day (dayRange), marked along the chart's x-axis: after loadSpot, for its snapshot
   async function loadRange(und) {
     const hl = await sessionHiLo(acct.api(), acct.data, [und]);
     return dayRange(hl[und], lastSnap?.und === und ? lastSnap.snaps : null);

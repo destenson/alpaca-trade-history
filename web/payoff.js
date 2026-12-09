@@ -212,11 +212,12 @@ globalThis.aaPayoff = (() => {
       shapes.push(...s.shapes);
       data.push(s.tip);
     }
-    // the current price is part of the day: an overnight print outside the range widens it
+    // the current price is part of the day: an overnight print outside the range widens it; a bar lying on the x-axis,
+    // so it doesn't cover the price shading
     if (spec.dayRange) {
       const r = spec.spot > 0 ? [Math.min(spec.dayRange[0], spec.spot), Math.max(spec.dayRange[1], spec.spot)] : spec.dayRange;
-      shapes.push({ type: 'rect', xref: 'x', yref: 'paper', x0: r[0], x1: r[1], y0: 0, y1: 1, layer: 'below', editable: false,
-        fillcolor: c.muted, opacity: 0.18, line: { width: 0 }, showlegend: true, name: `Last day's range $${r[0].toFixed(2)}–$${r[1].toFixed(2)}` });
+      shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: r[0], x1: r[1], y0: 0, y1: 0, editable: false,
+        line: { color: c.ink2, width: 7 }, showlegend: true, name: `Last day's range $${r[0].toFixed(2)}–$${r[1].toFixed(2)}` });
     }
     // moving averages and their Bollinger bands (one, or one per timeframe): dashed lines, each set one legend item
     // (syncShade shows and hides its bands with its MA's), in its own series color
