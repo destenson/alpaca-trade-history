@@ -17,7 +17,7 @@ on:
         description: "Branch whose push started this deployment (for dev, its engine tests must pass too)"
         default: main
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "0 4 * * *"
       timezone: "America/New_York"
 
 permissions:
