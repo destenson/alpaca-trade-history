@@ -400,8 +400,39 @@ export const useModel = (closed) => pricing.mode === 'model' || (pricing.mode ==
  *  latest session (modelExp); 'kalman': Kalman filters that follow each contract's volatility through its quotes
  *  and trades and smooth it across strikes (the engine's kalman module, kfExp). */
 export const MODEL_KEY = 'alpaca-analyzer.model';
-export const MODELS = ['trade', 'kalman'];
+export const MODELS = ['trade', 'kalman', 'ff3', 'ff5'];
 export const model = { mode: (() => { try { const v = localStorage.getItem(MODEL_KEY); return MODELS.includes(v) ? v : 'trade'; } catch (_) { return 'trade'; } })() };
+/** Whether the Model uses the Kalman filters: at Kalman filter, and at 3-factor and 5-factor, which price options
+ *  the same way and take the stock's pace from its factors (the engine's factors module). */
+export const kalmanish = () => model.mode !== 'trade';
+/** The number of factors at the 3-factor and 5-factor Models, else 0. */
+export const factorK = () => ({ ff3: 3, ff5: 5 })[model.mode] || 0;
+/** The ETFs the factors' intraday returns are built from (the engine's factors::ETFS). */
+export const FACTOR_ETFS = ['SPY', 'IWM', 'IWD', 'IWF', 'QUAL', 'USMV'];
+/** What the factor models read besides the stock's own bars: the published daily factors (factors.json, saved with
+ *  each deployment), and the factor ETFs' 5-minute bars over two weeks and daily bars over 500 days, downloaded again
+ *  after an hour. `get(api)`: {ff3, ff5, asof, etf, etf_daily, v (counts the downloads)}, or null without
+ *  factors.json. */
+export const factorData = (() => {
+  let cur = null, at = 0, v = 0;
+  return {
+    get(api) {
+      if (cur && Date.now() - at < 3600e3) return cur;
+      at = Date.now();
+      cur = (async () => {
+        const [ff, etf, etfDaily] = await Promise.all([
+          fetch('factors.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+          api.intradayBars(FACTOR_ETFS),
+          api.dailyBars(FACTOR_ETFS, new Date(Date.now() - 500 * 864e5).toISOString()).catch(() => ({})),
+        ]);
+        if (!ff?.ff3 || !ff?.ff5) { at = 0; return null; }
+        return { ff3: ff.ff3, ff5: ff.ff5, asof: ff.date, etf, etf_daily: etfDaily, v: ++v };
+      })();
+      cur.catch(() => { at = 0; });
+      return cur;
+    },
+  };
+})();
 /** The Kalman filters' state ({contract: [iv, var, t, tq, tt]}), shared by the engine runs and the explorer and
  *  kept between page loads in an IndexedDB database of its own (not the app's, whose layout stays as it is). The
  *  filters run whichever Model is chosen, so switching to Kalman finds them warmed up. */
@@ -440,9 +471,32 @@ export const kf = (() => {
       db.transaction(STORE, 'readwrite').objectStore(STORE).put(o.state, KEY);
     } catch (_) { /* storage unavailable */ }
   };
+  o.instance = async (mod) => {
+    if (!o.inst || o.mod !== mod) { o.inst = (await WebAssembly.instantiate(mod, {})).exports; o.mod = mod; o.sent = false; o.fsent = 0; }
+  };
+  /** The factor data for a request to the explorer's engine instance: what's downloaded (factorData), sent once per
+   *  download; undefined when the instance has it already or there's none. */
+  o.factorsFor = async (api) => {
+    const f = api ? await factorData.get(api).catch(() => null) : null;
+    if (!f || f.v === o.fsent) return undefined;
+    o.fsent = f.v;
+    return f;
+  };
+  /** The "Breaking from their group" readings (the engine's factors::request) from the explorer's engine instance. */
+  o.factors = async (mod, req) => {
+    await o.instance(mod);
+    const x = o.inst;
+    const b = new TextEncoder().encode(JSON.stringify(req));
+    const p = x.aa_alloc(b.length);
+    new Uint8Array(x.memory.buffer, p, b.length).set(b);
+    try { x.aa_factors(p, b.length); } catch (e) { o.inst = null; throw e; } finally { if (o.inst) x.aa_free(p, b.length); }
+    const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.aa_out_ptr(), x.aa_out_len())));
+    if (out.error) throw new Error(out.error);
+    return out;
+  };
   /** The page's own engine instance for the explorer's filters (`mod`: the compiled engine). */
   o.call = async (mod, req) => {
-    if (!o.inst || o.mod !== mod) { o.inst = (await WebAssembly.instantiate(mod, {})).exports; o.mod = mod; o.sent = false; }
+    await o.instance(mod);
     const x = o.inst;
     if (!o.sent) { await o.ready; req.kf = o.state; o.sent = true; }
     const b = new TextEncoder().encode(JSON.stringify(req));
@@ -454,7 +508,7 @@ export const kf = (() => {
     o.merge(out.kf);
     // the stock's drift (per year) and realized volatility, at either Model
     if (req.und) { o.drift[req.und] = out.drift ?? o.drift[req.und] ?? null; o.rv[req.und] = out.rv ?? o.rv[req.und] ?? null; }
-    if (req.und && out.pace) o.pace[req.und] = { ...out.pace, moves: { ...o.pace[req.und]?.moves, ...out.pace.moves } };
+    if (req.und && out.pace) { o.pace[req.und] = { ...out.pace, moves: { ...o.pace[req.und]?.moves, ...out.pace.moves } }; o.onPace?.(req.und); }
     return out.est || {};
   };
   return o;
@@ -463,7 +517,7 @@ export const kf = (() => {
  *  and trade): every new quote and trade goes into its contract's filter, and each contract gets its filtered
  *  volatility (kiv) and its standard error (ksd), read off the expiration's smoothed smile. At Model: Kalman
  *  filter, the model value (and miv, msrc) come from them, with an error band (band: vega times ksd). */
-export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
+export async function kfExp(mod, chain, quotes, spot, und, now = Date.now(), api = null) {
   if (!mod || !chain || !(spot > 0)) return;
   const syms = [...chain.C.values(), ...chain.P.values()].filter((sym) => quotes[sym]);
   if (!syms.length) return;
@@ -478,9 +532,11 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now()) {
   const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: yearsTo(exp, now) * 252, open: 1 / 13 } };
   if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
   if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its drift (see loadPaceBars)
+  // at 3-factor and 5-factor: the Model, and the factor data when the engine instance doesn't have it yet
+  if (factorK()) { req.model = model.mode; const f = await kf.factorsFor(api); if (f) req.factors = f; }
   let est;
   try { est = await kf.call(mod, req); } catch (e) { console.warn('Kalman filters failed:', e); return; }
-  const kalman = model.mode === 'kalman';
+  const kalman = kalmanish();
   for (const sym of syms) {
     const x = quotes[sym], e = est[sym];
     x.kiv = e ? e[0] : null; x.ksd = e ? e[1] : null;
@@ -805,13 +861,14 @@ export function initStrategies(loadScript, acct) {
 
   // the stock's 5-minute bars over two weeks for the engine (at either Model): its realized volatility (kf.rv) and
   // its pace filter (its regime and fat-tailed moves at Model: Kalman filter, see kf.pace), sent with the next Kalman
-  // request; again after an hour. With them its daily closes over the last 150 days, for its drift (kf.drift): the
-  // velocity of their 72-day moving average, which the chance of profit carries
+  // request; again after an hour. With them its daily closes over the last 500 days, for its drift (kf.drift): the
+  // velocity of their 72-day moving average, which the chance of profit carries; and at 3-factor and 5-factor, its
+  // daily betas to the published factors
   async function loadPaceBars(und) {
     if (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3) return;
     st.pbars = { und, at: Date.now() };
     try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
-    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 150 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
+    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 500 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
   }
   // ---- the 72-bar MA and Bollinger bands on each timeframe (bbCore): the closes behind them, by symbol
   const bbCl = new Map();    // symbol -> {day: closes, '1h': [[start, close]], ...}
@@ -904,6 +961,8 @@ export function initStrategies(loadScript, acct) {
     const box = $('sBands');
     if (!box) return;
     const lines = st.und ? bandsLines(st.und, st.spot) : [];
+    const fl = st.und ? factorLine(st.und) : null;
+    if (fl) lines.push(fl);
     box.replaceChildren(...lines.map((l) => el('div', { text: l })));
     box.hidden = !lines.length;
   }
@@ -916,10 +975,11 @@ export function initStrategies(loadScript, acct) {
     await loadBands([st.und]);
     renderBands(); draw();
     if (bbTick % 5 === 0 && $('sSetupsL').open) fillSetups();
+    if (bbTick % 5 === 0 && $('sFactL').open) fillFactors();
   }, 60e3);
   // the regime the stock's bars show, for the status line at Model: Kalman filter
   function regimeTxt(und) {
-    const p = model.mode === 'kalman' ? kf.pace[und]?.volatile : null;
+    const p = kalmanish() ? kf.pace[und]?.volatile : null;
     if (p == null) return '';
     return ` · ${p >= 0.5 ? 'volatile' : 'calm'} regime (${Math.round(100 * Math.max(p, 1 - p))}% likely)`;
   }
@@ -1065,6 +1125,7 @@ export function initStrategies(loadScript, acct) {
       activeSyms = syms.map((x) => x.symbol);
       // the setups list again only when its symbols changed; otherwise only the loaded symbol's chip is marked
       if (setupsKey() !== setupsFor) fillSetups();
+      if (facKey() !== facFor) fillFactors();
       else for (const c of $('sSetups').querySelectorAll('button.chip')) c.setAttribute('aria-pressed', String(c.firstChild.textContent === st.und));
     });
   }
@@ -1141,6 +1202,110 @@ export function initStrategies(loadScript, acct) {
     }).filter(Boolean));
   }
   $('sSetupsL').addEventListener('toggle', () => { if ($('sSetupsL').open) fillSetups(); });
+  // ---- Breaking from their group (at 3-factor and 5-factor): the held and most active symbols by their own move,
+  // what their factors don't explain (the engine's factors module), on each timeframe turned on with its badges
+  const FAC_TFS = [{ id: '5m', label: '5m' }, { id: '15m', label: '15m' }, { id: '1h', label: '1h' }, { id: 'day', label: 'Daily' }];
+  const FAC_TF_KEY = 'alpaca-analyzer.factfs', FAC_Z = 2;
+  const facTfs = new Set((() => { try { return (localStorage.getItem(FAC_TF_KEY) ?? '5m,15m,1h').split(',').filter((x) => FAC_TFS.some((t) => t.id === x)); } catch (_) { return ['5m', '15m', '1h']; } })());
+  let facRun = 0, facFor = null;
+  function fillFacTfChips() {
+    $('sFacTfs').replaceChildren(...FAC_TFS.map((t) => {
+      const b = el('button', { type: 'button', class: 'chip small', text: t.label, 'aria-pressed': String(facTfs.has(t.id)) });
+      b.addEventListener('click', () => {
+        if (facTfs.has(t.id)) facTfs.delete(t.id); else facTfs.add(t.id);
+        try { localStorage.setItem(FAC_TF_KEY, [...facTfs].join(',')); } catch (_) { /* storage unavailable */ }
+        b.setAttribute('aria-pressed', String(facTfs.has(t.id)));
+        renderFactors();
+      });
+      return b;
+    }));
+  }
+  fillFacTfChips();
+  const FAC_NAMES = { market: 'market', size: 'size', value: 'value', profitability: 'profitability', investment: 'investment' };
+  const sgn = (x, d = 2) => `${x < 0 ? '−' : x > 0 ? '+' : ''}${Math.abs(x).toFixed(d)}`;
+  /** One reading's numbers (the engine's factors::Reading json) as text: its betas, how much they explain, and its own
+   *  move on each timeframe. */
+  function factorTxt(r) {
+    const betas = r.names.map((n, i) => `${FAC_NAMES[n] || n} β ${r.betas[i].toFixed(2).replace('-', '−')}`).join(' · ');
+    const z = FAC_TFS.filter((t) => r.z?.[t.id] != null).map((t) => `${t.label} ${sgn(r.z[t.id], 1)}σ`).join(', ');
+    return { betas, explains: `explains ${Math.round(100 * r.r2)}% of its 5-minute moves`, z };
+  }
+  /** The Factors line under the loaded symbol's MA and bands. */
+  function factorLine(und) {
+    const r = factorK() ? kf.pace[und]?.factors : null;
+    if (!r) return null;
+    const t = factorTxt(r), today = r.z?.day;
+    const flag = today == null ? '' : Math.abs(today) >= FAC_Z ? ` · own move today ${sgn(today, 1)}σ: breaking ${today > 0 ? 'up' : 'down'} from its group` : ` · own move today ${sgn(today, 1)}σ: in line with its group`;
+    return `Factors (${r.k}-factor, 5m) · ${t.betas} · ${t.explains}${flag}`;
+  }
+  const facKey = () => `${model.mode}|${setupsKey()}`;
+  let facReads = {};
+  async function fillFactors() {
+    const syms = [...new Set([...heldSyms, ...activeSyms])];
+    $('sFactL').hidden = !factorK() || !syms.length;
+    if ($('sFactL').hidden) return;
+    $('sFactSum').textContent = `Breaking from their group (${factorK()}-factor)`;
+    if (!$('sFactL').open || !acct.api()) return;
+    const mod = await engineMod();
+    if (!mod) return;
+    const run = ++facRun;
+    facFor = facKey();
+    $('sFactSt').textContent = `Loading 5-minute and daily bars for ${syms.length} symbols and the factor ETFs…`;
+    try {
+      const api = acct.api();
+      const [bars, daily] = await Promise.all([api.intradayBars(syms), api.dailyBars(syms, new Date(Date.now() - 500 * 864e5).toISOString()).catch(() => ({}))]);
+      if (run !== facRun) return;
+      const req = { model: model.mode, syms: Object.fromEntries(syms.filter((x) => bars[x]?.length).map((x) => [x, { bars: bars[x], daily: daily[x] || [] }])) };
+      const f = await kf.factorsFor(api);
+      if (f) req.factors = f;
+      if (run !== facRun) return;
+      facReads = await kf.factors(mod, req);
+      if (run !== facRun) return;
+      const short = syms.filter((x) => !facReads[x]).length;
+      $('sFactSt').textContent = short ? `${short} symbol${short > 1 ? 's have' : ' has'} too few bars, or the factor data couldn't be loaded` : '';
+    } catch (e) {
+      console.warn('Factors:', e);
+      if (run === facRun) $('sFactSt').textContent = 'Could not load the bars (Alpaca\'s rate limit?)';
+      return;
+    }
+    renderFactors();
+  }
+  // the list from the readings: each symbol under above, below or in line, the timeframes turned on that put it
+  // there as badges on its chip
+  function renderFactors() {
+    const tfs = FAC_TFS.filter((t) => facTfs.has(t.id));
+    if (!tfs.length) { $('sFact').replaceChildren(); $('sFactSt').textContent = 'Turn on a timeframe to see who is breaking from their group.'; return; }
+    const rows = Object.entries(facReads);
+    const groups = [
+      ['Above its factors', `Its own move, what its factors don't explain, is at least ${FAC_Z}σ up on these timeframes`, (z) => z >= FAC_Z],
+      ['Below its factors', `Its own move is at least ${FAC_Z}σ down on these timeframes`, (z) => z <= -FAC_Z],
+    ];
+    const out = groups.map(([name, tip, test]) => {
+      const list = rows.map(([s, r]) => ({ s, r, on: tfs.filter((t) => r.z?.[t.id] != null && test(r.z[t.id])) })).filter((x) => x.on.length);
+      list.sort((a, b) => (b.on.length - a.on.length) || (Math.abs(b.r.z[b.on[0].id]) - Math.abs(a.r.z[a.on[0].id])) || (a.s < b.s ? -1 : 1));
+      return list.length ? [name, tip, list] : null;
+    }).filter(Boolean);
+    const flagged = new Set(out.flatMap((g) => g[2].map((x) => x.s)));
+    const calm = rows.filter(([s]) => !flagged.has(s)).map(([s, r]) => ({ s, r, on: [] })).sort((a, b) => (a.s < b.s ? -1 : 1));
+    if (calm.length) out.push(['In line with its factors', `Its own move is within ${FAC_Z}σ on every timeframe turned on`, calm]);
+    $('sFact').replaceChildren(...out.map(([name, tip, list]) => {
+      const n = el('span', { class: 'sgname', text: name });
+      n.title = tip;
+      return el('div', { class: 'sheld' }, n, el('span', {}, ...list.map(({ s, r, on }) => {
+        const c = el('button', { type: 'button', class: 'chip small', text: s });
+        for (const t of on) c.append(el('span', { class: 'sbadge pos', text: t.label }));
+        const t = factorTxt(r);
+        c.title = `${t.betas}\n${t.explains}\nown move: ${t.z}`;
+        nameChip(c, s);
+        c.setAttribute('aria-pressed', String(s === st.und));
+        c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
+        return c;
+      })));
+    }));
+  }
+  $('sFactL').addEventListener('toggle', () => { if ($('sFactL').open) fillFactors(); });
+  // the Factors line once the engine has read the loaded symbol
+  kf.onPace = (u) => { if (u === st.und && factorK()) renderBands(); };
   // the Held row's symbols: those held, and those with open orders to open a position (counts: how many orders)
   async function heldOf() {
     const counts = {};
@@ -1493,7 +1658,7 @@ export function initStrategies(loadScript, acct) {
       await pricingReady(await engineMod());
       modelExp(st.chain[exp], q, st.spot, mb);
       await loadPaceBars(st.und);
-      await kfExp(await engineMod(), st.chain[exp], q, st.spot, st.und);
+      await kfExp(await engineMod(), st.chain[exp], q, st.spot, st.und, Date.now(), acct.api());
     }
     st.mb = mb;
     return q;
@@ -1849,7 +2014,7 @@ export function initStrategies(loadScript, acct) {
   // each option leg at its volatility now (the model's at Model: Kalman filter, with its standard error), the shares
   // at their cost; null when a leg has no volatility to value it at
   function beforeExp(prem) {
-    const kalman = model.mode === 'kalman', now = Date.now();
+    const kalman = kalmanish(), now = Date.now();
     const T = yearsTo(st.exp, now);
     const m = { legs: [], shares: 0, cost: prem * st.qty * 100 };
     for (const l of st.legs) {
@@ -1904,7 +2069,7 @@ export function initStrategies(loadScript, acct) {
     lo = Math.max(0, lo - pad); hi += pad;
     // at Model: Kalman filter, where the stock is likely to finish by expiration (its fat-tailed moves, see kf.pace),
     // shaded below: the view widens to take in all of it, out to the same reach as ±2σ
-    const mq = model.mode === 'kalman' && st.spot ? kf.pace[st.und]?.moves?.[st.exp] : null;
+    const mq = kalmanish() && st.spot ? kf.pace[st.und]?.moves?.[st.exp] : null;
     if (mq?.length > 1) {
       const [a, b] = [moveAt(mq, st.spot, ncdf(-2)), moveAt(mq, st.spot, ncdf(2))], m = (b - a) * 0.03;
       lo = Math.max(0, Math.min(lo, a - m)); hi = Math.max(hi, b + m);
@@ -1921,7 +2086,7 @@ export function initStrategies(loadScript, acct) {
     // at Model: Kalman filter, the P/L filled at the model value, in a cloud of its uncertainty (the model premium's
     // standard error, which shifts the whole curve)
     const nm = nets();
-    if (model.mode === 'kalman' && at.model && nm.band !== null) {
+    if (kalmanish() && at.model && nm.band !== null) {
       lines.push({ kind: 'model', name: 'Filled at model (±2σ shaded)', y: xs.map((x) => pnlAt(at.model.legs, x, at.model.c)), sd: nm.band * st.qty * 100, tag: 'model' });
     }
     // its value before expiration (filled at your limit, or the mid): now, or at the next open while the market is
@@ -1946,7 +2111,7 @@ export function initStrategies(loadScript, acct) {
     // where the stock may be at expiration, and at the next open while the market is closed (Model: Kalman filter)
     const xc = [];
     if (mq?.length > 1) xc.push({ qs: mq, when: 'exp' });
-    const oq = model.mode === 'kalman' && st.closed ? kf.pace[st.und]?.moves?.open : null;
+    const oq = kalmanish() && st.closed ? kf.pace[st.und]?.moves?.open : null;
     if (oq?.length > 1) xc.push({ qs: oq, when: 'open' });
     const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, bands: bandsOf(st.und), xc,
       strikes: st.legs.map((l, i) => (l.t === 'S' ? null : { k: l.strike, r: l.r, t: l.t, i })).filter(Boolean), editable: true,
@@ -2002,7 +2167,7 @@ export function initStrategies(loadScript, acct) {
     const xs = h.map((p) => new Date(p.t));
     const lim = v(limitOf(n));
     // at Model: Kalman filter, the model value over time in a cloud of its uncertainty (see cloud)
-    const km = model.mode === 'kalman' ? h.filter((p) => p.model != null && p.band != null) : [];
+    const km = kalmanish() ? h.filter((p) => p.model != null && p.band != null) : [];
     const ys = h.flatMap((p) => [v(p.nat), v(p.far)]).concat(lim, km.flatMap((p) => [v(p.model) - 2 * p.band / u, v(p.model) + 2 * p.band / u]));
     let lo = Math.min(...ys), hi = Math.max(...ys);
     const pad = Math.max((hi - lo) * 0.15, 0.02);
@@ -2067,9 +2232,9 @@ export function initStrategies(loadScript, acct) {
       if (closed) return;
       await loadLatest(syms);
       // at Model: Kalman filter, the new quotes go into the filters and the legs' model values follow them
-      if (model.mode === 'kalman' && st.chain?.[st.exp] && st.spot) {
+      if (kalmanish() && st.chain?.[st.exp] && st.spot) {
         modelExp(st.chain[st.exp], st.quotes, st.spot, st.mb);
-        await kfExp(await engineMod(), st.chain[st.exp], st.quotes, st.spot, st.und);
+        await kfExp(await engineMod(), st.chain[st.exp], st.quotes, st.spot, st.und, Date.now(), acct.api());
       }
       if (sig !== legSig() || dragging) return;
       refreshLegCells();
@@ -2260,7 +2425,7 @@ export function initStrategies(loadScript, acct) {
     const sm = smile(all.map((k) => [k, ivOf(q('C', k)), chain.P.has(k) ? ivOf(q('P', k)) : null]), spot);
     const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t);   // expected payoff per share
     // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
-    const mq = model.mode === 'kalman' ? kf.pace[st.und]?.moves?.[exp] : null;
+    const mq = kalmanish() ? kf.pace[st.und]?.moves?.[exp] : null;
     // otherwise from the smile, centered where the stock's drift (its 72-day moving average's trend, per year) takes it
     const mu = (kf.drift[st.und] ?? 0) * T;
     const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x, mu);
@@ -2268,7 +2433,7 @@ export function initStrategies(loadScript, acct) {
     // larger and smaller (moves k times as large: the price at x is as likely as at spot·(x/spot)^(1/k) was)
     const rel = mq?.length > 1 ? Math.min(Math.max(kf.pace[st.und]?.rel ?? 0, 0), 0.9) : 0;
     const cdfAt = (k) => (x) => (x > 0 && Number.isFinite(x) ? moveCdf(mq, spot, spot * Math.exp(Math.log(x / spot) / k)) : cdf(x));
-    const kModel = model.mode === 'kalman' && atModel;
+    const kModel = kalmanish() && atModel;
     const days = Math.max(1, sessionsTo(exp) ?? Math.round(dteOf(exp) * 5 / 7));   // trading sessions to expiration, at least 1
     const out = [];
     for (const s0 of OFFERED) {
@@ -2415,7 +2580,7 @@ export function initStrategies(loadScript, acct) {
         if (run !== sc.run) return;
         modelExp(st.chain[exp], quotes, spot, mb);
         await loadPaceBars(und);
-        await kfExp(await engineMod(), st.chain[exp], quotes, spot, und);
+        await kfExp(await engineMod(), st.chain[exp], quotes, spot, und, Date.now(), acct.api());
         if (rv === null) rv = kf.rv[und] ?? null;
         rows.push(...scanExp(exp, quotes, spot, closed, rv));
         keepTop();
@@ -2668,12 +2833,16 @@ export function initStrategies(loadScript, acct) {
     /** The header's Model changed (model.mode): the model values again from what's already downloaded (the
      *  builder's expiration and the last scan), then the scan and the builder. */
     async remodeled() {
+      // the stock's moves were the other Model's
+      for (const k of Object.keys(kf.pace)) delete kf.pace[k];
+      fillFactors();
+      renderBands();
       const mod = await engineMod();
       await pricingReady(mod);
       if (st.chain?.[st.exp] && st.spot && st.quotes) {
         modelExp(st.chain[st.exp], st.quotes, st.spot, st.mb);
         await loadPaceBars(st.und);
-        await kfExp(mod, st.chain[st.exp], st.quotes, st.spot, st.und);
+        await kfExp(mod, st.chain[st.exp], st.quotes, st.spot, st.und, Date.now(), acct.api());
       }
       const inp = sc.inputs;
       if (inp && inp.und === st.und && st.chain) {
@@ -2681,7 +2850,7 @@ export function initStrategies(loadScript, acct) {
           const quotes = sc.qcache[inp.und + exp];
           if (!quotes || !st.chain[exp]) continue;
           modelExp(st.chain[exp], quotes, inp.spot, inp.mb);
-          await kfExp(mod, st.chain[exp], quotes, inp.spot, inp.und);
+          await kfExp(mod, st.chain[exp], quotes, inp.spot, inp.und, Date.now(), acct.api());
         }
       }
       if (useModel(sc.inputs?.closed)) repriceScan();

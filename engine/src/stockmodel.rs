@@ -35,6 +35,8 @@ pub fn model(id: &str) -> Option<&'static dyn StockModel> {
     match id {
         "kalman" => Some(&KalmanFilter),
         "trade" => Some(&LastTrade),
+        "ff3" => Some(&FactorModel(3)),
+        "ff5" => Some(&FactorModel(5)),
         _ => None,
     }
 }
@@ -80,6 +82,23 @@ impl StockModel for LastTrade {
     }
     fn not_replayable(&self) -> Option<&'static str> {
         Some("Last trade takes the stock's spread from its options' trades, so replaying it needs their history, which comes with the options backtest. Pick Kalman filter in the header's Model to replay that model.")
+    }
+    fn outlook(&self, _: &Seen) -> Option<Box<dyn Outlook>> {
+        None
+    }
+}
+
+// ------------------------------------------------------------------------------------- 3- and 5-factor models
+/// Model: 3-factor and 5-factor (``factors``): the stock's pace from its factors and its own moves, which takes the
+/// factor ETFs' bars and the published factors at each moment, which the Backtesting tab doesn't download yet.
+pub struct FactorModel(pub usize);
+
+impl StockModel for FactorModel {
+    fn timeframes(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn not_replayable(&self) -> Option<&'static str> {
+        Some("The factor models read the factor ETFs' bars and the published daily factors as well as the stock's, which the Backtesting tab doesn't download yet. Pick Kalman filter in the header's Model to replay that model.")
     }
     fn outlook(&self, _: &Seen) -> Option<Box<dyn Outlook>> {
         None

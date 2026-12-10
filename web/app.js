@@ -2,7 +2,7 @@
 // Data flow: browser -> Alpaca REST (GET only) -> bundle JSON -> analysis engine (Rust, WebAssembly) -> report HTML.
 // Credentials never leave this page except in request headers to *.alpaca.markets (enforced by CSP).
 
-import { initStrategies, analyze as analyzePayoff, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
+import { initStrategies, analyze as analyzePayoff, sessionsTo, expDays, sessionHiLo, dayRange, pricing, PRICINGS, PRICING_KEY, model, MODELS, MODEL_KEY, kf, factorK, factorData, feed as FEED, FEEDS, FEED_KEY } from './strategies.js';
 import * as data from './data.js';
 import * as stream from './stream.js';
 import { BENCHMARKS } from './benchmarks.js';
@@ -1448,7 +1448,7 @@ async function liveTick() {
     if (sig === lastSig || refreshing) return;
     const mod = await loadEngine();
     const benchmarks = benchList();
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, ...(await modelOpts()), ignore: ignoreOpt() }));
     await whenStill();
     if (refreshing || $('ordDlg').open || rpEdited() || lastBundle.activities !== b.activities) return;   // something else took over meanwhile
     lastBundle = b; lastSig = sig; lastOrders = orders; lastPositions = positions;
@@ -1519,7 +1519,7 @@ async function analyze(creds, force = false, onlyIfChanged = false) {
   step(`Rebuilding ${bundle.activities.length} activities into lots, strategies and charts…`);
   await new Promise((r) => setTimeout(r, 30));  // let the progress text paint
   await kf.ready;
-  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() };
+  const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, ...(await modelOpts()), ignore: ignoreOpt() };
   const out = await runEngine(mod, bundleJson(bundle), JSON.stringify(opts));
   lastBundle = bundle;
   return out;
@@ -1666,6 +1666,16 @@ pricingSel.addEventListener('change', async (e) => {
   }
   applyResult(reports);
 });
+// The engine run's options for the header's Model: the Model, the Kalman filters, and at 3-factor and 5-factor the
+// factor data (the published factors and the factor ETFs' bars, see factorData)
+async function modelOpts() {
+  const o = { model: model.mode, kf: kf.state };
+  if (factorK() && lastCreds) {
+    const f = await factorData.get(new Alpaca(lastCreds)).catch(() => null);
+    if (f) o.factors = f;
+  }
+  return o;
+}
 // The header's Model (what the model values are built from: each contract's last trade, or the Kalman filters):
 // the explorer and the report again, from what's already downloaded (the report needs a new engine run)
 const modelL = $('modelTpl').content.firstElementChild.cloneNode(true);
@@ -1684,7 +1694,7 @@ modelSel.addEventListener('change', async (e) => {
   try {
     const mod = await loadEngine();
     const benchmarks = benchList();
-    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() }));
+    const out = await runEngine(mod, bundleJson(b), JSON.stringify({ benchmarks, start: $('start').value || null, pricing: pricing.mode, ...(await modelOpts()), ignore: ignoreOpt() }));
     if (refreshing || lastBundle !== b || model.mode !== v) return;
     applyResult(out);
   } catch (err) {
@@ -2018,7 +2028,7 @@ $('ignGo').addEventListener('click', async () => {
     const b = lastBundle;
     const mod = await loadEngine();
     const benchmarks = benchList();
-    const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, model: model.mode, kf: kf.state, ignore: ignoreOpt() };
+    const opts = { benchmarks, start: $('start').value || null, pricing: pricing.mode, ...(await modelOpts()), ignore: ignoreOpt() };
     // the report at the Pricing shown, alone, so it's up as soon as possible
     const out = await runEngine(mod, bundleJson(b), JSON.stringify({ ...opts, only: true }));
     if (refreshing || lastBundle !== b) return;

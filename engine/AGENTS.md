@@ -4,7 +4,7 @@
 
 ## Modules
 
-- `lib.rs` — `build_reports`, the one entry point: bundle JSON and options JSON in, the report HTML, the shareable copy and the page's numbers out. Also the hand-written WebAssembly interface (`aa_alloc`, `aa_free`, `aa_run`, `aa_kf`): strings in, one JSON string back, no bindgen and no glue file.
+- `lib.rs` — `build_reports`, the one entry point: bundle JSON and options JSON in, the report HTML, the shareable copy and the page's numbers out. Also the hand-written WebAssembly interface (`aa_alloc`, `aa_free`, `aa_run`, `aa_kf`, `aa_factors`): strings in, one JSON string back, no bindgen and no glue file.
 - `ledger.rs` — activities to events to FIFO lots, closed trades and option combos.
 - `analysis.rs` — assembles every table the report needs from a bundle.
 - `report/` — renders an analysis to self-contained HTML, one module per tab. Charts are Plotly JSON specs whose colours are `var:<token>` strings the browser resolves from CSS custom properties.
@@ -19,6 +19,7 @@
 - `metrics.rs` — equity curve, cash-flow-adjusted returns, drawdowns, risk ratios, benchmarks.
 - `reinvest.rs` — option profits reinvested in the underlying.
 - `kalman.rs` — the Kalman filters behind the header's Model setting.
+- `factors.rs` — the 3- and 5-factor models: intraday factor returns from ETFs fitted to the published daily factors, and each stock's betas through a Kalman filter.
 - `stockmodel.rs` — the stock price models behind the header's Model, as one interface (what a model forecasts from what it has seen). A new model goes here; the Backtesting tab replays any model through it.
 - `backtest.rs` — the Backtesting tab: a model replayed bar by bar, and how its forecasts did.
 - `share.rs` — the analysis with dollars normalized and account details removed.

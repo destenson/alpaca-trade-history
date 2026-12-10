@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod backtest;
+pub mod factors;
 pub mod fairvalue;
 pub mod forecast;
 pub mod fillodds;
@@ -102,13 +103,20 @@ pub fn build_reports(bundle_json: &str, options_json: &str, now: util::Ts, tz_of
     let mut opts: Value = serde_json::from_str(if options_json.trim().is_empty() { "{}" } else { options_json }).map_err(|e| format!("bad options JSON: {}", e))?;
     let pricing = reprice::Pricing::parse(&jv::opt_s(&opts, "pricing").unwrap_or_default());
     // the header's Model setting, and the Kalman filters the app saved (see ``kalman``)
-    let kalman = jv::opt_s(&opts, "model").as_deref() == Some("kalman");
+    // (the 3- and 5-factor models price options as the Kalman filter does, and take the stock's pace from its
+    // factors, see ``factors``)
+    let model_id = jv::opt_s(&opts, "model").unwrap_or_default();
+    let factor_k = factors::model_k(&model_id);
+    let kalman = model_id == "kalman" || factor_k.is_some();
     kalman::merge(opts.get("kf"));
+    factors::load(opts.get("factors"));
+    factors::set_active(factor_k);
     // the account data and every option but Pricing and Model: what the analysis depends on
     if let Some(o) = opts.as_object_mut() {
         o.remove("pricing");
         o.remove("model");
         o.remove("kf");
+        o.remove("factors");
     }
     // only the report at the Pricing asked for (see ``alt`` below)
     let only = opts.get("only").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -308,6 +316,23 @@ pub unsafe extern "C" fn aa_kf(p: *const u8, n: usize) -> i32 {
     let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("");
     let (code, out) = match serde_json::from_str::<Value>(s) {
         Ok(v) => (0, kalman::chain(&v).to_string()),
+        Err(e) => (1, json!({"error": e.to_string()}).to_string()),
+    };
+    *OUT.lock().unwrap() = out.into_bytes();
+    code
+}
+
+/// The Strategy explorer's "Breaking from their group" list (see ``factors::request``): the request JSON at ``p``,
+/// ``n`` bytes; its answer is read back like ``aa_run``'s. Returns 0, or 1 for a bad request (the answer then holds
+/// {error}).
+///
+/// # Safety
+/// As for ``aa_run``.
+#[no_mangle]
+pub unsafe extern "C" fn aa_factors(p: *const u8, n: usize) -> i32 {
+    let s = std::str::from_utf8(std::slice::from_raw_parts(p, n)).unwrap_or("");
+    let (code, out) = match serde_json::from_str::<Value>(s) {
+        Ok(v) => (0, factors::request(&v).to_string()),
         Err(e) => (1, json!({"error": e.to_string()}).to_string()),
     };
     *OUT.lock().unwrap() = out.into_bytes();

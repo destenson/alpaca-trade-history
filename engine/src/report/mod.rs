@@ -991,9 +991,16 @@ impl<'a> Report<'a> {
             m.kalman = self.kalman;
             for u in m.underlyings.values_mut() {
                 u.pace = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::pace_of(&u.symbol, b));
-                u.kf_vol = u.pace.as_ref().map(|p| (p.vol, p.rel));
                 // its drift (the 72-day moving average's trend), which the chance of profit carries at either Model
                 let daily = a.bundle.bars.get(&u.symbol).filter(|b| b.as_array().map(|x| x.len()).unwrap_or(0) > crate::kalman::MA_DAYS).or_else(|| a.bundle.trend_bars.get(&u.symbol));
+                // at the 3- and 5-factor models, its pace from its factors and its own moves (see ``factors``)
+                if let (Some(k), Some(b)) = (crate::factors::active(), a.bundle.intraday.get(&u.symbol)) {
+                    let volatile = u.pace.as_ref().and_then(|p| p.volatile);
+                    if let Some(p) = crate::factors::read(b, daily, k).and_then(|r| r.pace(volatile)) {
+                        u.pace = Some(std::rc::Rc::new(p));
+                    }
+                }
+                u.kf_vol = u.pace.as_ref().map(|p| (p.vol, p.rel));
                 u.drift = daily.and_then(crate::kalman::ma_drift);
                 if self.kalman {
                     u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);

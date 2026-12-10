@@ -785,7 +785,7 @@ pub struct Pace {
 }
 
 /// 5-minute returns in a session, and half hours.
-const PER_DAY: f64 = 78.0;
+pub(crate) const PER_DAY: f64 = 78.0;
 /// How many days of its own a time of day's pace counts as against the stock's overall one (see ``half_hours``).
 const SLOT_SHRINK: f64 = 2.0;
 const HALF_HOURS: f64 = 13.0;
@@ -1097,6 +1097,14 @@ pub fn chain(req: &Value) -> Value {
         DRIFTS.with(|c| c.borrow_mut().insert(und.clone(), d));
     }
     let drift = DRIFTS.with(|c| c.borrow().get(&und).copied());
+    // at the 3- and 5-factor models: its pace from its factors and its own moves, and what they read (``factors``)
+    crate::factors::load(req.get("factors"));
+    crate::factors::remember(&und, req.get("bars"), req.get("daily"));
+    let reading = crate::factors::model_k(&jv::s(req, "model")).and_then(|k| crate::factors::read_kept(&und, k, pace.as_ref().and_then(|p| p.volatile)));
+    let pace = match reading.as_ref().and_then(|r| r.1.clone()) {
+        Some(p) => Some(std::rc::Rc::new(p)),
+        None => pace,
+    };
     let pace = pace.map(|p| {
         let moves: serde_json::Map<String, Value> = jv::obj(req.get("days"))
             .map(|o| o.iter().filter_map(|(k, d)| {
@@ -1105,7 +1113,7 @@ pub fn chain(req: &Value) -> Value {
                 Some((k.clone(), json!(quantiles(&mv, MOVE_QS))))
             }).collect())
             .unwrap_or_default();
-        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "drift": drift.map(|d| d * rp::TRADING_DAYS), "moves": moves})
+        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "drift": drift.map(|d| d * rp::TRADING_DAYS), "moves": moves, "factors": reading.as_ref().map(|r| r.0.json())})
     });
     // the drift (per year) and realized volatility at either Model: the chance of profit carries the drift, and the
     // scanner's realized-volatility figures use the volatility

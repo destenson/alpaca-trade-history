@@ -10,6 +10,9 @@ site/
   active.json                        <- the most active options underlyings on Cboe's equity options exchanges, for the
                                         Strategy explorer's Active list (best effort: when Cboe can't be reached, the copy
                                         already deployed at the same place is kept; left out when there is none)
+  factors.json                       <- Fama and French's daily 3- and 5-factor returns from Kenneth French's data
+                                        library, for the header's Model at 3-factor and 5-factor (best effort, the same
+                                        way as active.json)
 
 <build> is a hash of everything deployed, so every deployment has new file names: browsers can't serve a
 stale cached copy, and the running page can tell (via manifest.json) that a newer version is live.
@@ -17,6 +20,7 @@ stale cached copy, and the running page can tell (via manifest.json) that a newe
 Needs a Rust toolchain with the wasm32-unknown-unknown target (``rustup target add wasm32-unknown-unknown``).
 """
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -24,6 +28,7 @@ import time
 import subprocess
 import sys
 import urllib.request
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -70,28 +75,76 @@ def most_active():
     return {"date": date, "symbols": [{"symbol": s, "volume": v} for s, v in vol.most_common()]}
 
 
-def deployed_active():
-    """The active.json the live site serves at this build's place (the root, or /dev/ for the dev build), or None."""
+def deployed(file, what, ok):
+    """The ``file`` the live site serves at this build's place (the root, or /dev/ for the dev build) when ``ok`` accepts
+    it, or None."""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if "/" not in repo:
         return None
     owner, name = repo.split("/", 1)
-    url = f"https://{owner.lower()}.github.io/{name}/{'dev/' if out.name == 'dev' else ''}active.json"
+    url = f"https://{owner.lower()}.github.io/{name}/{'dev/' if out.name == 'dev' else ''}{file}"
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as r:
             d = json.load(r)
     except Exception as e:  # noqa: BLE001
-        print(f"most active options: no deployed copy to keep ({e})")
+        print(f"{what}: no deployed copy to keep ({e})")
         return None
-    if not (isinstance(d, dict) and isinstance(d.get("symbols"), list) and d["symbols"]):
+    if not (isinstance(d, dict) and ok(d)):
         return None
-    print(f"most active options: keeping the deployed copy from {d.get('date') or 'an earlier deployment'}")
+    print(f"{what}: keeping the deployed copy from {d.get('date') or 'an earlier deployment'}")
     return d
 
 
-active = most_active() or deployed_active()
+active = most_active() or deployed("active.json", "most active options", lambda d: isinstance(d.get("symbols"), list) and d["symbols"])
 if active:
     (out / "active.json").write_text(json.dumps(active))
+
+FF_URL = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/{}_CSV.zip"
+FF_DAYS = 1000  # about four years of trading days: the stocks' daily betas take the last 500 calendar days
+
+
+def ff_daily(name, cols):
+    """One of Kenneth French's daily factor files: the last FF_DAYS rows as [date, the factors..., risk-free], simple
+    returns as fractions (the file's are percents)."""
+    req = urllib.request.Request(FF_URL.format(name), headers={"User-Agent": "Mozilla/5.0"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+            break
+        except Exception:  # noqa: BLE001
+            if attempt == 2:
+                raise
+            time.sleep(5 * (attempt + 1))
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        text = z.read(z.namelist()[0]).decode("latin-1")
+    rows = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != cols + 1 or not (len(parts[0]) == 8 and parts[0].isdigit()):
+            continue
+        d = parts[0]
+        rows.append([f"{d[:4]}-{d[4:6]}-{d[6:]}"] + [round(float(x) / 100, 6) for x in parts[1:]])
+    if not rows:
+        raise ValueError(f"no rows in {name}")
+    return rows[-FF_DAYS:]
+
+
+def fama_french():
+    """The published daily 3- and 5-factor returns ({date: their last day, ff3, ff5}), or None when the library can't
+    be reached: the deployed copy is kept then."""
+    try:
+        ff3 = ff_daily("F-F_Research_Data_Factors_daily", 4)
+        ff5 = ff_daily("F-F_Research_Data_5_Factors_2x3_daily", 6)
+    except Exception as e:  # noqa: BLE001 - any failure just leaves the file out
+        print(f"Fama-French factors: not included ({e})")
+        return None
+    return {"date": min(ff3[-1][0], ff5[-1][0]), "ff3": ff3, "ff5": ff5}
+
+
+factors = fama_french() or deployed("factors.json", "Fama-French factors", lambda d: isinstance(d.get("ff3"), list) and d["ff3"])
+if factors:
+    (out / "factors.json").write_text(json.dumps(factors, separators=(",", ":")))
 h = hashlib.sha256()
 for f in sorted([p for p in out.rglob("*") if p.is_file()] + [wasm]):
     h.update(f.name.encode())
