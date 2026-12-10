@@ -354,7 +354,7 @@ impl<'a> Report<'a> {
 
         let pnl_col = if self.share { format!("P&L on {}", money(self.notional, false, 0)) } else { "P&L on your deposits".to_string() };
         // the latest day's equity values open option positions as the header's Pricing says
-        let mut tb = Tbl::new(&["", "Total return", "Annualized", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]).priced(self.priced_cols(&["Total return", "Annualized", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]));
+        let mut tb = Tbl::new(&["", "Total return", "Money-weighted", "Annualized", "Money-weighted (ann.)", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]).priced(self.priced_cols(&["Total return", "Money-weighted", "Annualized", "Money-weighted (ann.)", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]));
         tb.cols.push(pnl_col);
         if !self.share {
             tb.cols.push("Unrealized".to_string());
@@ -367,7 +367,9 @@ impl<'a> Report<'a> {
             let mut row = vec![
                 Cell::s(name),
                 Cell::s(pct(s.total_return, true, 1)),
+                Cell::s(pct(s.mwr, true, 1)),
                 Cell::s(pct(s.cagr, true, 1)),
+                Cell::s(pct(s.mwr_ann, true, 1)),
                 Cell::s(pct(s.vol, false, 1)),
                 Cell::s(num(s.sharpe, 2)),
                 Cell::s(num(s.sortino, 2)),

@@ -12,6 +12,8 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "P&L on your deposits" => "Equity minus net deposits at the end of the period.",
         "Return" => "P&L divided by the money put into the trade.",
         "Total return" => "Time-weighted return over the whole period: deposits and withdrawals don't count as performance.",
+        "Money-weighted" => "Return on your money, weighted by when and how much you deposited or withdrew (the internal rate of return over the whole period). Money that was in the account longer counts for more.",
+        "Money-weighted (ann.)" => "The money-weighted return as a yearly rate (compound annual growth of the internal rate of return).",
         "Annualized" => "The total return scaled to a one-year rate (compound annual growth).",
         "vs SPY" => "Your time-weighted return minus SPY's over the same days.",
         "Volatility" => "Annualized standard deviation of daily returns: how much the account typically swings.",

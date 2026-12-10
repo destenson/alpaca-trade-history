@@ -236,6 +236,10 @@ pub struct PerfStats {
     pub end: NaiveDate,
     pub days: usize,
     pub total_return: f64,
+    /// Money-weighted return over the whole period (from the internal rate of return of the deposits and withdrawals).
+    pub mwr: f64,
+    /// The same internal rate of return as a yearly rate.
+    pub mwr_ann: f64,
     pub cagr: f64,
     pub vol: f64,
     pub sharpe: f64,
@@ -304,11 +308,14 @@ pub fn perf_stats(df: &StatInput, bench: Option<&BenchFrame>, rf: f64) -> PerfSt
     };
     let sortino = if downside != 0.0 && downside > 0.0 { mean(&ex) * TRADING_DAYS / downside } else { NAN };
     let mdd = util::vmin(df.dd);
+    let mwr_ann = mwr_log_growth(df.dates, df.flow, *df.equity.last().unwrap());
     let mut st = PerfStats {
         start: df.dates[0],
         end: *df.dates.last().unwrap(),
         days: n,
         total_return: total,
+        mwr: mwr_ann.map(libm::expm1).unwrap_or(NAN),
+        mwr_ann: mwr_ann.map(|g| libm::expm1(g / span.max(1.0) * 365.25)).unwrap_or(NAN),
         cagr,
         vol,
         sharpe,
@@ -361,6 +368,33 @@ pub fn perf_stats(df: &StatInput, bench: Option<&BenchFrame>, rf: f64) -> PerfSt
         }
     }
     st
+}
+
+/// Money-weighted return as log growth over the whole period: the internal rate of return of the flows (each at
+/// the start of its day, like ``add_returns``) and the ending value, solved by bisection. None when there is no root.
+pub fn mwr_log_growth(dates: &[NaiveDate], flow: &[f64], end_value: f64) -> Option<f64> {
+    let t_end = *dates.last()?;
+    let span = (t_end - dates[0]).num_days() as f64;
+    if span <= 0.0 || !end_value.is_finite() {
+        return None;
+    }
+    // each flow's share of the period still to run when it arrived
+    let w: Vec<(f64, f64)> = dates.iter().zip(flow).filter(|(_, f)| **f != 0.0 && f.is_finite()).map(|(d, f)| (*f, (t_end - *d).num_days() as f64 / span)).collect();
+    let fv = |g: f64| w.iter().map(|(f, w)| f * libm::exp(g * w)).sum::<f64>() - end_value;
+    let (mut lo, mut hi) = (-20.0, 20.0);
+    let (flo, fhi) = (fv(lo), fv(hi));
+    if !(flo.is_finite() && fhi.is_finite()) || flo.signum() == fhi.signum() {
+        return None;
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if fv(mid).signum() == flo.signum() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
 }
 
 #[derive(Clone, Debug)]

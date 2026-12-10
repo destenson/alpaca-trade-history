@@ -737,3 +737,21 @@ fn fill_odds_at_kalman_follow_the_quotes_and_the_pace() {
     assert!((0.0..=1.0).contains(&a.expiry.unwrap()));
     assert_eq!(fill_odds(&o, &m, 0.0).unwrap().expiry, a.expiry);
 }
+
+#[test]
+fn money_weighted_return_weights_deposits_by_time_invested() {
+    use alpaca_engine::metrics::mwr_log_growth;
+    let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+    // one deposit held for the whole period: money-weighted equals the plain return
+    let g = mwr_log_growth(&[d("2025-01-01"), d("2026-01-01")], &[1000.0, 0.0], 1100.0).unwrap();
+    assert!(approx(g.exp() - 1.0, 0.10));
+    // a second deposit halfway through earns for half the time, so the same gain is a higher money-weighted return
+    let dates = [d("2025-01-01"), d("2025-07-02"), d("2026-01-01")];
+    let g = mwr_log_growth(&dates, &[1000.0, 1000.0, 0.0], 2200.0).unwrap();
+    let w = (d("2026-01-01") - d("2025-07-02")).num_days() as f64 / 365.0;
+    let fv = 1000.0 * g.exp() + 1000.0 * (g * w).exp();
+    assert!(approx(fv, 2200.0));
+    assert!(g.exp() - 1.0 > 0.10);
+    // no flows over no time: nothing to solve
+    assert!(mwr_log_growth(&[d("2025-01-01")], &[1000.0], 1000.0).is_none());
+}
