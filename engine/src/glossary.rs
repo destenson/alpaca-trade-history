@@ -9,6 +9,7 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Realized P&L" => "Profit or loss locked in by closing positions (fees included). Open positions don't count.",
         "Realized P&L (today)" => "Realized P&L of the lots closed today (New York date), counted from when each lot was opened, fees included. It is the sum of today's rows in All closed lots, not the day's change in account value.",
         "Options P&L" => "Realized P&L of closed option strategies plus unrealized P&L of open ones.",
+        "% of deposits" => "P&L on your deposits divided by your net deposits (deposits minus withdrawals).",
         "P&L on your deposits" => "Equity minus net deposits at the end of the period.",
         "Return" => "P&L divided by the money put into the trade.",
         "Total return" => "Time-weighted return over the whole period: deposits and withdrawals don't count as performance.",

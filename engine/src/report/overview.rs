@@ -357,6 +357,7 @@ impl<'a> Report<'a> {
         let mut tb = Tbl::new(&["", "Total return", "Money-weighted", "Annualized", "Money-weighted (ann.)", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]).priced(self.priced_cols(&["Total return", "Money-weighted", "Annualized", "Money-weighted (ann.)", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]));
         tb.cols.push(pnl_col);
         if !self.share {
+            tb.cols.push("% of deposits".to_string());
             tb.cols.push("Unrealized".to_string());
         }
         let mut all = vec![("Portfolio".to_string(), st)];
@@ -378,6 +379,7 @@ impl<'a> Report<'a> {
                 Cell::s(money(s.pnl, true, 2)),
             ];
             if !self.share {
+                row.push(Cell::s(if s.net_deposits > 0.0 { pct(s.pnl / s.net_deposits, true, 1) } else { "–".into() }));
                 // only the portfolio has open positions: a benchmark is one holding, all of it unrealized
                 row.push(Cell::s(if i == 0 { money(a.unrealized(), true, 2) } else { "–".into() }));
             }
