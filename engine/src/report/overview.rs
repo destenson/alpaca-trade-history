@@ -357,7 +357,7 @@ impl<'a> Report<'a> {
         let mut tb = Tbl::new(&["", "Total return", "Money-weighted", "Annualized", "Money-weighted (ann.)", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]).priced(self.priced_cols(&["Total return", "Money-weighted", "Annualized", "Money-weighted (ann.)", "Volatility", "Sharpe", "Sortino", "Max drawdown", "Calmar"]));
         tb.cols.push(pnl_col);
         if !self.share {
-            tb.cols.push("% of deposits".to_string());
+            tb.cols.push("P&L% on your deposits".to_string());
             tb.cols.push("Unrealized".to_string());
         }
         let mut all = vec![("Portfolio".to_string(), st)];
