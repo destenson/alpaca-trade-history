@@ -113,10 +113,10 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #ordDlg button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 #ordDlg #ordProfitRow { margin-top: 10px; }
 #ordDlg #ordProfitNote { padding-bottom: 9px; }
-#ordDlg #ordSlRow { margin-top: 10px; }
-#ordDlg #ordSlRow label.slon { padding-bottom: 9px; white-space: nowrap; }
-#ordDlg #ordSlRow input[type=number] { width: 110px; }
-#ordDlg #ordSlNote { margin: 6px 0 0; }
+#ordDlg :is(#ordSlRow, #ordTpRow) { margin-top: 10px; }
+#ordDlg :is(#ordSlRow, #ordTpRow) label.slon { padding-bottom: 9px; white-space: nowrap; }
+#ordDlg :is(#ordSlRow, #ordTpRow) input[type=number] { width: 110px; }
+#ordDlg :is(#ordSlNote, #ordTpNote) { margin: 6px 0 0; }
 }
 
 /* Options strategy explorer: a tab of the report, moved there by strategies.js. Outside the page's scope
