@@ -4,6 +4,9 @@ name: Deploy web app to GitHub Pages
 # (for trying out changes before they go live) at /dev/. Every deployment rebuilds both.
 # A push to dev doesn't deploy from dev itself (GitHub Pages only deploys from main): it starts this
 # workflow on main, which checks out both branches.
+# A daily scheduled run redeploys too, so the data the build downloads (the most active options list, the
+# Fama-French factor files) stays fresh when nothing is pushed. GitHub only runs schedules from the default
+# branch (main), and a scheduled run builds both copies like any other deployment.
 
 on:
   push:
@@ -13,6 +16,9 @@ on:
       branch:
         description: "Branch whose push started this deployment (for dev, its engine tests must pass too)"
         default: main
+  schedule:
+    - cron: "0 8 * * *"
+      timezone: "America/New_York"
 
 permissions:
   contents: read
