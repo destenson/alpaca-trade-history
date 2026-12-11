@@ -1202,13 +1202,19 @@ export function initStrategies(loadScript, acct) {
       list.sort((a, b) => (b.on.length - a.on.length) || (rank(a) - rank(b)) || (a.s < b.s ? -1 : 1));
       const name = el('span', { class: 'sgname', text: setupName(list[0].b) });
       name.title = setupIdea(list[0].b);
-      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, on }) => {
+      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, on, all }) => {
         const c = el('button', { type: 'button', class: 'chip small', text: s });
         for (const t of on) c.append(el('span', { class: 'sbadge pos', text: t.label }));
         c.title = `${usd(px[s] || 0)}\n${bandsLines(s, px[s]).join('\n')}`;
         nameChip(c, s);
         c.setAttribute('aria-pressed', String(s === st.und));
-        c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
+        // a setup's chip loads its strategy too (setupStrikes), from its longest timeframe (rejected there: the breakout
+        // the other way); No setup only loads the symbol
+        c.addEventListener('click', () => {
+          $('sSym').value = s;
+          const rej = k !== null && all[on[0].id]?.state === 'rejected';
+          loadUnderlying(s, k === null ? null : rej ? { setup: 'breakout', dir: -d, tf: on[0] } : { setup: k, dir: d, tf: on[0] });
+        });
         return c;
       })));
     }).filter(Boolean));
@@ -1635,7 +1641,43 @@ export function initStrategies(loadScript, acct) {
 
   function status(t, err) { $('sStatus').textContent = t || ''; $('sStatus').classList.toggle('err', !!err); }
 
-  async function loadUnderlying(sym) {
+  // A setup chip's strategy (setups list): the setup on timeframe `tf` decides the strategy and side, the expiration
+  // (the first at least a third of the MA's 72 bars away) and, once the quotes are in, the strikes (setupStrikes)
+  const SETUP_PICK = { trend: { 1: ['call-vert', 'buy'], '-1': ['put-vert', 'buy'] }, revert: { 1: ['call-vert', 'buy'], '-1': ['put-vert', 'buy'] },
+    bounce: { 1: ['put-vert', 'sell'], '-1': ['call-vert', 'sell'] }, breakout: { 1: ['call-vert', 'buy'], '-1': ['put-vert', 'buy'] } };
+  function setupExp(exps, tf) {
+    const perSession = tf.id === 'day' ? 1 : Math.ceil(390 / tf.min);
+    const n = Math.round(BB_N / 3 / perSession);
+    const live = exps.filter((e) => expClose(e) > Date.now());
+    return live.find((e) => (sessionsTo(e) ?? dteOf(e)) >= n) || live[live.length - 1] || exps[exps.length - 1];
+  }
+  // the planned strikes for the builder's legs: each the nearest listed strike to its level (the price, the MA or a
+  // band); the bouncing setups sell just beyond the band and buy one default width further out; a rejected setup
+  // ('breakout', the other way) buys from the price to 2σ beyond it. null when they don't fit.
+  function setupStrikes(plan) {
+    const b = bandsAll(st.und, st.spot)[plan.tf.id];
+    if (!b || !st.spot) return null;
+    const t = st.pick.legs[0].t, ks = strikesOf(t);
+    if (ks.length < 2) return null;
+    const above = (x) => ks.find((k) => k > x), below = (x) => [...ks].reverse().find((k) => k < x);
+    let lo, hi;     // the lower and higher strike
+    if (plan.setup === 'bounce') {
+      const w = width0(ks);
+      if (plan.dir > 0) { hi = [...ks].reverse().find((k) => k <= b.lo); lo = hi == null ? null : (nearest(ks.filter((k) => k < hi), hi - w) ?? null); }
+      else { lo = ks.find((k) => k >= b.hi); hi = lo == null ? null : (nearest(ks.filter((k) => k > lo), lo + w) ?? null); }
+    } else {
+      const tgt = plan.setup === 'breakout' ? st.spot + plan.dir * BB_K * b.sd : plan.setup === 'trend' ? (plan.dir > 0 ? b.hi : b.lo) : b.ma;
+      const at = nearest(ks, st.spot);
+      let to = nearest(ks, tgt);
+      if (plan.dir > 0 && !(to > at)) to = above(at);
+      if (plan.dir < 0 && !(to < at)) to = below(at);
+      [lo, hi] = plan.dir > 0 ? [at, to] : [to, at];
+    }
+    if (lo == null || hi == null) return null;
+    // the verticals' legs: offset 0 the lower strike for calls, the higher for puts
+    return st.pick.legs.map((l) => (t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
+  }
+  async function loadUnderlying(sym, plan = null) {
     const und = String(sym || '').trim().toUpperCase();
     if (!TICKER.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
     const seq = ++st.loading;
@@ -1655,6 +1697,13 @@ export function initStrategies(loadScript, acct) {
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
       // first expiration at least a week out (the nearest one when there is none)
       st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
+      st.plan = null;
+      if (plan && SETUP_PICK[plan.setup]) {
+        const [id, side] = SETUP_PICK[plan.setup][plan.dir];
+        st.pick = STRATEGIES.find((x) => x.id === id); st.side = side; store.set(PICK_KEY, id);
+        st.exp = setupExp(exps, plan.tf);
+        st.plan = { ...plan, und, exp: st.exp };
+      }
       $('sExp').replaceChildren(...exps.map((e) => el('option', { value: e, text: expLabel(e) })));
       $('sExp').value = st.exp;
       $('sExp').disabled = false;
@@ -1735,6 +1784,13 @@ export function initStrategies(loadScript, acct) {
   // equidistant from the body (equal wings, a centered body), the body near the price, widths near the
   // target, and contracts with a live bid and ask. Offsets stay strictly in order; equal offsets share a
   // strike. null when no listed set keeps the shape.
+  // the default strikes' width: about half an expected move (3% of the price without an IV), at least a strike step
+  function width0(all) {
+    const spot = st.spot || 0, iv = atmIv();
+    const i0 = all.indexOf(nearest(all, spot));
+    const step = all.length > 1 ? Math.abs(all[Math.min(i0 + 1, all.length - 1)] - all[Math.max(i0 - 1, 0)]) / (Math.min(i0 + 1, all.length - 1) - Math.max(i0 - 1, 0)) : 1;
+    return Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(yearsTo(st.exp), 1 / 252)) : 0.03 * spot, step);
+  }
   function defaultStrikes() {
     const spot = st.spot || 0;
     const opt = st.pick.legs.filter((l) => l.t !== 'S');
@@ -1743,12 +1799,9 @@ export function initStrategies(loadScript, acct) {
     const typesAt = new Map();
     for (const l of opt) typesAt.set(l.k, [...new Set([...(typesAt.get(l.k) || []), l.t])]);
     const offs = [...typesAt.keys()].sort((a, b) => a - b);
-    const iv = atmIv();
     const all = [...new Set(opt.flatMap((l) => strikesOf(l.t)))].sort((a, b) => a - b);
     if (!all.length) return null;
-    const i0 = all.indexOf(nearest(all, spot));
-    const step = all.length > 1 ? Math.abs(all[Math.min(i0 + 1, all.length - 1)] - all[Math.max(i0 - 1, 0)]) / (Math.min(i0 + 1, all.length - 1) - Math.max(i0 - 1, 0)) : 1;
-    const w0 = Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(yearsTo(st.exp), 1 / 252)) : 0.03 * spot, step);
+    const w0 = width0(all);
     // candidates per offset: the listed strikes nearest its target (listed for every type at that offset)
     const cands = offs.map((k) => {
       const ok = all.filter((x) => typesAt.get(k).every((t) => symOf(t, x)));
@@ -1798,7 +1851,9 @@ export function initStrategies(loadScript, acct) {
     $('sSideSell').classList.toggle('on', st.side === 'sell');
     if (!st.chain) { st.noFit = false; renderLegs(); update(); return; }
     const sign = st.side === 'buy' ? 1 : -1;
-    const ks = (st.pick.fixed && [...st.pick.fixed]) || defaultStrikes() || st.pick.legs.map(() => null);
+    const planned = reset && st.plan?.und === st.und && st.plan.exp === st.exp ? setupStrikes(st.plan) : null;
+    if (reset) st.plan = null;
+    const ks = (st.pick.fixed && [...st.pick.fixed]) || planned || defaultStrikes() || st.pick.legs.map(() => null);
     st.noFit = ks.some((k, i) => k === null && st.pick.legs[i].t !== 'S');
     const old = st.legs;
     st.legs = st.pick.legs.map((l, i) => {
