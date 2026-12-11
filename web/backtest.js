@@ -35,7 +35,9 @@ export function timeAxis(times, daily = false) {
       const wd = n.getUTCDay();
       if (wd > 0 && wd < 6 && !isTradingDay(d)) hol.push(d);
     }
-    if (hol.length) breaks.push({ values: hol, dvalue: 864e5 });
+    // intraday: only the holiday's session hours, as Plotly draws lines backwards across breaks that overlap (the
+    // hour pattern already takes out 16:01 to 9:30)
+    if (hol.length) breaks.push(daily ? { values: hol, dvalue: 864e5 } : { values: hol.map((d) => `${d} 09:30`), dvalue: (16.01 - 9.5) * 36e5 });
   }
   return { type: 'date', rangebreaks: breaks, hoverformat: daily ? '%a %b %-d' : '%a %b %-d, %H:%M' };
 }
