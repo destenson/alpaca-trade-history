@@ -11,7 +11,7 @@ The Strategy explorer's "72-day MA and Bollinger setups" list grouped symbols by
 A chip in a setup's group loads that setup's strategy, read from the MA and bands of the chip's longest timeframe (`setupStrikes` and `SETUP_PICK` in `web/strategies.js`). Each strike is the nearest listed one:
 
 - With the trend, near the MA: a debit vertical (bull call or bear put spread) from the price to the band in the trend's direction.
-- Back to the MA from a band: a debit vertical from the price to the MA.
+- Back to the MA from a band: a debit vertical from the price toward the MA: 80% of the way when the MA is flat or moving away, down to 60% as its slope over the expiration's bars would cover the whole gap, since the price and the MA tend to meet as both move (`revertTarget`).
 - Bouncing off a band: a credit vertical (bull put or bear call spread) sold just beyond the band, bought one default strike width further out.
 - Rejected (the MA's slope points against the setup): the breakout the other way, a debit vertical from the price to 2σ beyond it, because the user trades rejected setups as breakouts.
 

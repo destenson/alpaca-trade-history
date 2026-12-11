@@ -1651,8 +1651,17 @@ export function initStrategies(loadScript, acct) {
     const live = exps.filter((e) => expClose(e) > Date.now());
     return live.find((e) => (sessionsTo(e) ?? dteOf(e)) >= n) || live[live.length - 1] || exps[exps.length - 1];
   }
+  // back to the MA: the price and the MA tend to meet as both move toward each other, so the target is 80% of the
+  // way from the price to the MA when the MA is flat or moving away, down to 60% as its slope over the expiration's
+  // bars (a third of 72) would cover the whole gap toward the price
+  function revertTarget(b) {
+    const gap = b.sd > 0 ? Math.abs(st.spot - b.ma) / b.sd : 0;
+    const toward = b.dMa * Math.sign(st.spot - b.ma) * BB_N / 3;
+    const f = 0.8 - 0.2 * (gap > 0 ? Math.min(1, Math.max(0, toward / gap)) : 0);
+    return st.spot + f * (b.ma - st.spot);
+  }
   // the planned strikes for the builder's legs: each the nearest listed strike to its level (the price, the MA or a
-  // band); the bouncing setups sell just beyond the band and buy one default width further out; a rejected setup
+  // band; back to the MA: revertTarget); the bouncing setups sell just beyond the band and buy one default width further out; a rejected setup
   // ('breakout', the other way) buys from the price to 2σ beyond it. null when they don't fit.
   function setupStrikes(plan) {
     const b = bandsAll(st.und, st.spot)[plan.tf.id];
@@ -1666,7 +1675,7 @@ export function initStrategies(loadScript, acct) {
       if (plan.dir > 0) { hi = [...ks].reverse().find((k) => k <= b.lo); lo = hi == null ? null : (nearest(ks.filter((k) => k < hi), hi - w) ?? null); }
       else { lo = ks.find((k) => k >= b.hi); hi = lo == null ? null : (nearest(ks.filter((k) => k > lo), lo + w) ?? null); }
     } else {
-      const tgt = plan.setup === 'breakout' ? st.spot + plan.dir * BB_K * b.sd : plan.setup === 'trend' ? (plan.dir > 0 ? b.hi : b.lo) : b.ma;
+      const tgt = plan.setup === 'breakout' ? st.spot + plan.dir * BB_K * b.sd : plan.setup === 'trend' ? (plan.dir > 0 ? b.hi : b.lo) : revertTarget(b);
       const at = nearest(ks, st.spot);
       let to = nearest(ks, tgt);
       if (plan.dir > 0 && !(to > at)) to = above(at);
