@@ -37,7 +37,7 @@ pub struct Bundle {
     /// underlying -> [low, high] over the last day (latest extended-hours session, plus the current one while it trades)
     pub day_range: Value,
     /// option contract -> the price its open position is valued at instead of the quote mid (the Pricing setting's
-    /// model values, kept within the bid/ask; filled in by ``build_reports``, empty = value at mids)
+    /// model values; filled in by ``build_reports``, empty = value at mids)
     pub value_at: HashMap<String, f64>,
     /// multi-leg orders' leg order id -> the order's id (the web app keeps it from closed and open orders): ties a
     /// multi-leg order's leg fills (each leg has its own order id) to the one order that placed them

@@ -124,7 +124,7 @@ pub fn rebuild(dates: &[NaiveDate], ledger: &Ledger, b: &Bundle, open_pos: &[Ope
         }
         let iv = o.ivs.range(..=d).next_back().or_else(|| o.ivs.iter().next()).map(|(_, v)| *v);
         match iv {
-            Some(v) => bs(s, o.c.strike, years(&crate::hours::regular_close(d), o.c.expiry), v, o.c.right).clamp(lo, hi),
+            Some(v) => bs(s, o.c.strike, years(&crate::hours::regular_close(d), o.c.expiry), v, o.c.right),
             // no print ever implied a volatility: the last price seen, kept within what the contract can be worth
             None => at_or_before(&o.closes, d).unwrap_or(lo).clamp(lo, hi),
         }

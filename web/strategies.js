@@ -550,11 +550,10 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now(), api
     x.band = Math.abs(vega(spot, k, T, e[0])) * e[1];
   }
 }
-/** One contract's model price (`q`: bid, ask, model): its model value kept within its bid/ask (no fill
- *  happens outside them); null without a model value. */
+/** One contract's model price (`q`: model): its model value; null without one. */
 export function modelPx(q) {
   if (!q || !(q.model > 0)) return null;
-  return q.bid != null && q.ask != null ? Math.min(Math.max(q.model, q.bid), q.ask) : q.model;
+  return q.model;
 }
 /** One contract's entry price: its model price when pricing at the model and it has one, else the mid; null
  *  without a bid and ask. */

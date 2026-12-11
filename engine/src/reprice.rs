@@ -126,7 +126,7 @@ pub struct Market {
 }
 
 impl Market {
-    /// Whether entry prices are model values (``model_value``, kept within the bid/ask) rather than mids.
+    /// Whether entry prices are model values (``model_value``) rather than mids.
     pub fn use_model(&self) -> bool {
         match self.pricing {
             Pricing::Model => true,
