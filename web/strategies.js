@@ -1149,6 +1149,7 @@ export function initStrategies(loadScript, acct) {
         b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
         return b;
       }));
+      orderBadges();
       $('sActiveL').hidden = !syms.length;
       activeSyms = syms.map((x) => x.symbol);
       // each list again only when its symbols changed; otherwise only the loaded symbol's chip is marked
@@ -1234,7 +1235,7 @@ export function initStrategies(loadScript, acct) {
         bbChips.set(c, { s, tf: plan?.tf || tf, plan, px: px[s] });
         return c;
       })));
-    }).filter(Boolean));
+    }).filter(Boolean));    orderBadges();
   }
   $('sSetupsL').addEventListener('toggle', () => { if ($('sSetupsL').open) fillSetups(); });
   // A setup chip's tooltip, shown on hover or focus as the tickers' chart icons show theirs (the report's #tvpop): the
@@ -1526,7 +1527,7 @@ export function initStrategies(loadScript, acct) {
         c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
         return c;
       })));
-    }));
+    }));    orderBadges();
   }
   $('sFactL').addEventListener('toggle', () => { if ($('sFactL').open) fillFactors(); });
   // the Factors line once the engine has read the loaded symbol
@@ -1537,8 +1538,26 @@ export function initStrategies(loadScript, acct) {
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
     return { held: [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort(), counts };
   }
+  // the other lists' chips (most active, setups, breaking from their group) get the Held row's open order badge too
+  let orderN = {};
+  const ORD_TIP = /\n?\d+ open orders? to open a position$/;
+  function orderBadges() {
+    for (const id of ['sActive', 'sSetups', 'sFact']) {
+      for (const c of $(id).querySelectorAll('button.chip')) {
+        c.querySelector('.sbadge[data-ord]')?.remove();
+        const s = c.firstChild.textContent, n = orderN[s];
+        const t = (c.title || '').replace(ORD_TIP, '');
+        if (n) c.append(el('span', { class: 'sbadge', 'data-ord': '', text: String(n) }));
+        // a setup chip's tooltip is its chart (bbPop), so only the others' tooltips name the orders
+        const tip = n && !bbChips.has(c) ? `${n} open order${n > 1 ? 's' : ''} to open a position` : '';
+        if (t || tip) c.title = [t, tip].filter(Boolean).join('\n'); else c.removeAttribute('title');
+      }
+    }
+  }
   async function fillSymbols() {
     const { held, counts } = await heldOf();
+    orderN = counts;
+    orderBadges();
     const posN = {};
     if (st.showPos) for (const u of held) { const n = positionGroups(u).length; if (n) posN[u] = n; }
     $('sHeld').replaceChildren(...held.map((s) => {
