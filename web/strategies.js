@@ -562,6 +562,19 @@ export function entryPx(q, closed) {
   if (!q || q.bid == null || q.ask == null) return null;
   return (useModel(closed) && modelPx(q)) || (q.bid + q.ask) / 2;
 }
+/** Several contracts' net prices together (`legs`: [r, q], r the signed ratio, debit positive): the model price
+ *  (`model`: the legs' model values added up) and the entry price (`entry`: each leg at its model value when pricing
+ *  at the model and it has one, else its mid), each null when a leg lacks its price. */
+export function netPx(legs, closed) {
+  let model = 0, entry = 0;
+  for (const [r, q] of legs) {
+    const m = q && q.model > 0 ? q.model : null;
+    model = model === null || m === null ? null : model + r * m;
+    if (!q || q.bid == null || q.ask == null) { entry = null; continue; }
+    if (entry !== null) entry += r * (useModel(closed) && m !== null ? m : (q.bid + q.ask) / 2);
+  }
+  return { model, entry };
+}
 const intrinsic = (t, k, x) => (t === 'C' ? Math.max(x - k, 0) : Math.max(k - x, 0));
 const gcd = (a, b) => (b ? gcd(b, a % b) : Math.abs(a));
 
@@ -1490,9 +1503,12 @@ export function initStrategies(loadScript, acct) {
         if (!q || q.bid == null || q.ask == null || mid === null) { mid = nat = ent = legsVal = null; continue; }
         const e = entryPx(q, st.closed);
         if (useModel(st.closed) && modelPx(q)) nModel++;
-        mid -= l.r * (q.bid + q.ask) / 2; nat -= l.r * (l.r > 0 ? q.bid : q.ask); ent -= l.r * e;
+        mid -= l.r * (q.bid + q.ask) / 2; nat -= l.r * (l.r > 0 ? q.bid : q.ask);
         legsVal += l.n * e * 100;
       }
+      // the entry price of closing it: the legs' added up (netPx)
+      if (ent !== null && mid !== null) ent = netPx(opt.map((l) => [-l.r, st.quotes[l.symbol]]), st.closed).entry;
+      else ent = null;
       x.close = { mid, nat, ent, value: legsVal };
       const entName = !nModel ? 'mid' : nModel === opt.length ? 'model' : 'model/mid';
       const m = matchStrategy(x.legs);
@@ -1804,20 +1820,21 @@ export function initStrategies(loadScript, acct) {
   // value, as the header's Pricing says)
   // (far: the other side of every leg, the best price the market shows)
   function nets(legs = st.legs) {
-    let mid = 0, nat = 0, far = 0, model = 0, entry = 0, band = new Map();
+    let mid = 0, nat = 0, far = 0, band = new Map();
+    const opt = [];
     for (const l of legs) {
       if (l.t === 'S') continue;
       const q = legQuote(l);
-      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask, e = entryPx(q, st.closed);
+      opt.push([l.r, q]);
+      const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask;
       mid = mid === null || m === null ? null : mid + l.r * m;
-      entry = entry === null || e === null ? null : entry + l.r * e;
-      const mp = modelPx(q);
-      model = model === null || mp === null ? null : model + l.r * mp;
       const ex = OCC.exec(q.sym || '')?.[2] ?? '';
       band = band === null || q.band == null ? null : band.set(ex, (band.get(ex) || 0) + l.r * q.band);
       nat = nat === null || n == null ? null : nat + l.r * n;
       far = far === null || f == null ? null : far + l.r * f;
     }
+    // at the model value and the entry price: the legs' added up (netPx)
+    const { model, entry } = netPx(opt, st.closed);
     // the model value's error band at Model: Kalman filter: the legs' bands with their signs within an expiration
     // (its contracts move together, a spread's legs largely offsetting), expirations as independent errors
     return { mid, nat, far, model, entry, band: model === null || band === null ? null : Math.hypot(...band.values()) };
@@ -2443,12 +2460,11 @@ export function initStrategies(loadScript, acct) {
           const sign = side === 'buy' ? 1 : -1;
           // defined risk: every sold call and every sold put is covered by a bought one
           if (['C', 'P'].some((t) => s0.legs.reduce((a, l) => a + (l.t === t ? l.q * sign : 0), 0) < 0)) continue;
-          // priced at the entry price (entryPx); the natural price (buy at the ask, sell at the bid) and each leg's bid/ask
-          // width as a share of its mid, for the Natural, Spread and Max spread figures
-          let net = 0, nat = 0, exp0 = 0, expRv = 0, wide = 0, band = kModel ? 0 : null;
+          // the natural price (buy at the ask, sell at the bid) and each leg's bid/ask width as a share of its mid,
+          // for the Natural, Spread and Max spread figures
+          let nat = 0, exp0 = 0, expRv = 0, wide = 0, band = kModel ? 0 : null;
           const legs = s0.legs.map((l, i) => {
             const x = q(l.t, ksets[i]), r = l.q * sign, mid = (x.bid + x.ask) / 2;
-            net += r * entryPx(x, closed);
             // at Model: Kalman filter, priced at the model: its error band (the legs' with their signs: one
             // expiration's contracts move together, like Premium's)
             if (band !== null && modelPx(x) !== null && x.band != null) band += r * x.band; nat += r * (r > 0 ? x.ask : x.bid); exp0 += r * ev0(l.t, ksets[i]);
@@ -2456,6 +2472,8 @@ export function initStrategies(loadScript, acct) {
             wide += (x.ask - x.bid) / mid / s0.legs.length;
             return { t: l.t, q: r, strike: ksets[i], cost: 0 };
           });
+          // priced at the legs' entry prices added up (netPx)
+          const net = netPx(s0.legs.map((l, i) => [l.q * sign, q(l.t, ksets[i])]), closed).entry;
           const a = analyze(legs, -net * 100);
           if (a.maxL === null || !(a.maxP === null || a.maxP > 0.5) || a.maxL > -0.5) continue;
           // reward for reward/risk: the best P/L with the underlying at most 10% a session up or down

@@ -80,7 +80,7 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Mid (quoted)" => "Midpoint of the legs' last bid/ask quotes (frozen while the market is closed).",
         "Natural" => "The price if you paid the ask on buys and took the bid on sells: the 'fill now' price.",
         "Edge vs mid" => "Dollars your limit is better (blue) or worse (red) than the mid. Blue: better price, less likely to fill.",
-        "Edge vs model" => "Dollars your limit is better (blue) or worse (red) than the model value (each leg's Black-Scholes value from its last trade in the latest session, kept within its bid/ask). Blue: better price, less likely to fill.",
+        "Edge vs model" => "Dollars your limit is better (blue) or worse (red) than the model value (the legs' Black-Scholes values from their last trades in the latest session, added up). Blue: better price, less likely to fill.",
         "Est. at open" => "Model value of the spread at the next open, at the price for estimates (see the re-pricing card).",
         "Est. now" => "Model value of the spread now, at the price for estimates.",
         "Edge vs est." => "Dollars your limit is better (blue) or worse (red) than the estimated value. Blue: less likely to fill.",
