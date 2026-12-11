@@ -2097,13 +2097,16 @@ export function initStrategies(loadScript, acct) {
   // (pay the ask, take the bid), at the model value, and at the entry price (entryPx: the mid or the model
   // value, as the header's Pricing says)
   // (far: the other side of every leg, the best price the market shows)
-  function nets(legs = st.legs) {
+  // `est`: a leg's missing bid or ask taken as its model value (for the charts, which then still draw; the figures,
+  // the entry price and the order use the market's quotes alone)
+  function nets(legs = st.legs, est = false) {
     let mid = 0, nat = 0, far = 0, band = new Map();
     const opt = [];
     for (const l of legs) {
       if (l.t === 'S') continue;
-      const q = legQuote(l);
-      opt.push([l.r, q]);
+      const q0 = legQuote(l);
+      opt.push([l.r, q0]);
+      const q = est && q0.model > 0 ? { ...q0, bid: q0.bid ?? q0.model, ask: q0.ask ?? q0.model } : q0;
       const m = midOf(q), n = l.r > 0 ? q.ask : q.bid, f = l.r > 0 ? q.bid : q.ask;
       mid = mid === null || m === null ? null : mid + l.r * m;
       const ex = OCC.exec(q.sym || '')?.[2] ?? '';
@@ -2232,13 +2235,15 @@ export function initStrategies(loadScript, acct) {
   }
 
   function update() {
-    const n = nets();
-    if (st.chain) sample(n);
+    const n = nets(), ne = nets(st.legs, true);
+    if (st.chain) sample(ne);
     const optLegs = optLegsOf();
     const missing = st.chain ? optLegs.filter((l) => { const q = legQuote(l); return q.bid == null || q.ask == null; }) : [];
     const lim = limitOf(n);
     const at = { mid: tradeAt(n.mid), nat: tradeAt(n.nat), model: n.model === null ? null : tradeAt(n.model), lim: st.limit !== null && n.mid !== null && Math.abs(lim - n.mid) > 1e-9 ? tradeAt(lim) : null };
-    st.view = { at };
+    // the charts' prices: a leg's missing bid or ask taken as its model value (nets' est)
+    const chartAt = { mid: tradeAt(ne.mid), nat: tradeAt(ne.nat), model: at.model, lim: st.limit !== null && ne.mid !== null && Math.abs(lim - ne.mid) > 1e-9 ? tradeAt(lim) : null };
+    st.view = { at, chartAt };
     // every figure at your limit (when it isn't the mid), at the mid, at the natural price and at the model value
     const limName = st.limitName || 'your limit';
     // model: Black-Scholes at the stock's latest price with the volatility each leg's last trade implies (see modelExp)
@@ -2295,7 +2300,7 @@ export function initStrategies(loadScript, acct) {
       ? `${st.und} doesn't list enough strikes near the money on ${expLabel(st.exp)} for ${an(name)}: try another expiration.`
       : !shapeOk() ? `These strikes don't make ${an(name)}: each leg needs its own strike in order${st.pick.legs.some((l, i, a) => a.findIndex((x) => x.k === l.k && x !== l) >= 0) ? ', and the body legs one shared strike' : ''}. Reset strikes to fix it.`
       : missing.length
-      ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: ${lim === null ? 'pick another strike to price and place this strategy.' : "there's no mid or natural price, so the order goes at your limit."}`
+      ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: ${lim === null ? 'pick another strike to price and place this strategy.' : "there's no mid or natural price, so the order goes at your limit. The charts take the model value in its place."}`
       : (st.legs.some((l) => l.t === 'S') ? 'The order covers the option legs only: the shares are bought or held separately.' : '') +
         (wide ? ` The bid/ask is very wide (${usd(Math.abs(n.nat - n.far))} from natural to far side): the mid is only a guess at a fill.` : '') + stale;
     draw();
@@ -2355,7 +2360,7 @@ export function initStrategies(loadScript, acct) {
     if (!plotly) {
       try { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; } catch (e) { say('The chart library could not be loaded.'); return; }
     }
-    const { at } = st.view;
+    const at = st.view.chartAt;
     const w = at.mid || at.nat;
     if (!w) { say('No bid and ask for these contracts: pick other strikes or another expiration.'); return; }
     chart.hidden = false; $('sChartMsg').hidden = true;
@@ -2383,7 +2388,7 @@ export function initStrategies(loadScript, acct) {
     if (at.nat) lines.push({ kind: 'nat', name: 'Filled at natural', y: xs.map((x) => pnlAt(at.nat.legs, x, at.nat.c)), tag: 'natural' });
     // at Model: Kalman filter, the P/L filled at the model value, in a cloud of its uncertainty (the model premium's
     // standard error, which shifts the whole curve)
-    const nm = nets();
+    const nm = nets(st.legs, true);
     if (kalmanish() && at.model && nm.band !== null) {
       lines.push({ kind: 'model', name: 'Filled at model (±2σ shaded)', y: xs.map((x) => pnlAt(at.model.legs, x, at.model.c)), sd: nm.band * st.qty * 100, tag: 'model' });
     }
@@ -2436,6 +2441,9 @@ export function initStrategies(loadScript, acct) {
     const d = dirOf(n), u = unitOf();
     const v = (x) => d * x / u;
     const parts = [`spread ${usd(Math.abs(v(last.nat) - v(last.far)))} wide (natural to far side)`];
+    // a leg's missing bid or ask is its model value here (nets' est)
+    const est = optLegsOf().flatMap((l) => { const q = legQuote(l); return [q.bid == null ? `${l.strike}${l.t}'s bid` : null, q.ask == null ? `${l.strike}${l.t}'s ask` : null].filter(Boolean); });
+    if (est.length) parts.push(`${est.join(' and ')} at the model value`);
     const win = h.filter((p) => last.t - p.t <= 60000);
     // while the market is closed nothing is downloaded (see poll): the quotes kept since the close
     if (st.liveClosed) { parts.push(`market closed, quotes from ${quoteTime()}`); return parts.join(' · '); }
@@ -2452,7 +2460,7 @@ export function initStrategies(loadScript, acct) {
     return parts.join(' · ');
   }
   async function drawQuotes(c = colors()) {
-    const n = nets();
+    const n = nets(st.legs, true);
     const live = $('sLive');
     if (!st.chain || n.mid === null || n.nat === null || n.far === null || !plotly) { live.hidden = true; return; }
     live.hidden = false;
@@ -2500,14 +2508,14 @@ export function initStrategies(loadScript, acct) {
   function onLimitDrag(ev) {
     const y = ev?.['shapes[0].y0'] ?? ev?.['shapes[0].y1'];
     if (y === undefined) return;
-    const n = nets();
+    const n = nets(st.legs, true);
     if (n.mid === null) return;
     const v = Math.max(0, Math.round(+y * 100) / 100);
     st.limit = dirOf(n) * v * unitOf(); st.limitAuto = null;     // the chart's axis is per spread on the market's side
     update();
   }
   function setLimitFromInput() {
-    const n = nets();
+    const n = nets(st.legs, true);
     const v = Number($('sLimit').value);
     if (n.mid === null || $('sLimit').value === '' || !(v >= 0)) { update(); return; }
     st.limit = fromShown(Math.round(v * 100) / 100, n); st.limitAuto = null;
@@ -2526,7 +2534,7 @@ export function initStrategies(loadScript, acct) {
       // while the market is closed the quotes kept since the close don't change: nothing to download or redraw
       const until = await closedUntil(st.und);
       const closed = !!until && syms.every((s) => closedQuotes.get(s)?.until === until);
-      if (closed !== !!st.liveClosed) { st.liveClosed = closed; $('sLiveStat').textContent = liveStats(nets()); }
+      if (closed !== !!st.liveClosed) { st.liveClosed = closed; $('sLiveStat').textContent = liveStats(nets(st.legs, true)); }
       if (closed) return;
       await loadLatest(syms);
       // at Model: Kalman filter, the new quotes go into the filters and the legs' model values follow them
@@ -3064,7 +3072,7 @@ export function initStrategies(loadScript, acct) {
   $('sEditStop').addEventListener('click', stopEditing);
   // the limit takes each keystroke (quote updates never change it: see sample)
   $('sLimit').addEventListener('input', () => {
-    const n = nets();
+    const n = nets(st.legs, true);
     const v = Number($('sLimit').value);
     if (n.mid === null || $('sLimit').value === '' || !(v >= 0)) return;
     st.limit = fromShown(Math.round(v * 100) / 100, n); st.limitAuto = null;
