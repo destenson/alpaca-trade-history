@@ -1642,14 +1642,15 @@ export function initStrategies(loadScript, acct) {
   function status(t, err) { $('sStatus').textContent = t || ''; $('sStatus').classList.toggle('err', !!err); }
 
   // A setup chip's strategy (setups list): the setup on timeframe `tf` decides the strategy and side, the expiration
-  // (the first at least a third of the MA's 72 bars away) and, once the quotes are in, the strikes (setupStrikes)
+  // (the first at least a third of the MA's 72 bars and 4 days away) and, once the quotes are in, the strikes (setupStrikes)
   const SETUP_PICK = { trend: { 1: ['call-vert', 'buy'], '-1': ['put-vert', 'buy'] }, revert: { 1: ['call-vert', 'buy'], '-1': ['put-vert', 'buy'] },
     bounce: { 1: ['put-vert', 'sell'], '-1': ['call-vert', 'sell'] }, breakout: { 1: ['call-vert', 'buy'], '-1': ['put-vert', 'buy'] } };
+  const SETUP_MIN_DAYS = 4;   // never nearer than this many days (the expiration list's "(n d)")
   function setupExp(exps, tf) {
     const perSession = tf.id === 'day' ? 1 : Math.ceil(390 / tf.min);
     const n = Math.round(BB_N / 3 / perSession);
     const live = exps.filter((e) => expClose(e) > Date.now());
-    return live.find((e) => (sessionsTo(e) ?? dteOf(e)) >= n) || live[live.length - 1] || exps[exps.length - 1];
+    return live.find((e) => (sessionsTo(e) ?? dteOf(e)) >= n && dteOf(e) >= SETUP_MIN_DAYS) || live[live.length - 1] || exps[exps.length - 1];
   }
   // back to the MA: the price and the MA tend to meet as both move toward each other, so the target is 80% of the
   // way from the price to the MA when the MA is flat or moving away, down to 60% as its slope over the expiration's

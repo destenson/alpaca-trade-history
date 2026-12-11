@@ -15,7 +15,7 @@ A chip in a setup's group loads that setup's strategy, read from the MA and band
 - Bouncing off a band: a credit vertical (bull put or bear call spread) sold just beyond the band, bought one default strike width further out.
 - Rejected (the MA's slope points against the setup): the breakout the other way, a debit vertical from the price to 2σ beyond it, because the user trades rejected setups as breakouts.
 
-The expiration is the first one at least a third of the MA's 72 bars away, in trading sessions: about 24 for Daily, 3 for 1h, 1 for 15m, the nearest for 5m and 1m. "No setup" chips and the "Breaking from their group" chips still load only the symbol, since they imply no target.
+The expiration is the first one at least a third of the MA's 72 bars away, in trading sessions (about 24 for Daily, 3 for 1h, 1 for 15m, 0 for 5m and 1m), and never less than 4 days out, as the user asked. "No setup" chips and the "Breaking from their group" chips still load only the symbol, since they imply no target.
 
 ## Alternatives considered
 
