@@ -1935,7 +1935,9 @@ export function initStrategies(loadScript, acct) {
       st.limitSet = false;     // set once, at the first entry price for these legs; after that only you (or Pricing) change it
       if (st.mode === 'pos') { st.posx = null; st.mode = null; st.stockCost = null; editingBanner(); renderPositions(false); }
     }
-    if (!st.limitSet && st.limit === null && n.entry !== null) st.limit = st.limitAuto = n.entry;
+    // a leg with no bid or ask has no entry price: the limit starts at the model value (and follows the entry price once there is one)
+    const ent = n.entry ?? (st.chain ? n.model : null);
+    if (!st.limitSet && st.limit === null && ent !== null) st.limit = st.limitAuto = ent;
     if (st.limit !== null) st.limitSet = true;
     if (n.mid === null || n.nat === null || n.far === null) return;
     const now = Date.now(), last = st.hist[st.hist.length - 1];
@@ -2077,7 +2079,7 @@ export function initStrategies(loadScript, acct) {
     $('sLimitSide').textContent = shownLim === null ? '' : `${limDir(n) > 0 ? 'debit' : 'credit'}${st.limit === null ? (useModel(st.closed) && n.model !== null ? ' (model)' : ' (mid)') : ''}`;
     $('sLimitMid').disabled = st.limit === null;
     $('sLimitModel').disabled = !st.chain || n.model === null || (st.limit !== null && Math.abs(st.limit - n.model) < 0.005);
-    $('sOrder').disabled = !(st.chain && !missing.length && optLegs.length && acct.api());
+    $('sOrder').disabled = !(st.chain && (!missing.length || lim !== null) && optLegs.length && acct.api());
     const name = nameOf(st.pick, st.side);
     const wide = st.chain && n.nat !== null && n.far !== null && Math.abs(n.nat - n.far) > Math.max(0.5 * Math.abs(n.mid ?? 0), 0.5);
     const qAge = Date.now() - Math.max(0, ...optLegs.map((l) => Date.parse(st.quotes[symOf(l.t, l.strike)]?.t || '') || 0));
@@ -2089,7 +2091,7 @@ export function initStrategies(loadScript, acct) {
       ? `${st.und} doesn't list enough strikes near the money on ${expLabel(st.exp)} for ${an(name)}: try another expiration.`
       : !shapeOk() ? `These strikes don't make ${an(name)}: each leg needs its own strike in order${st.pick.legs.some((l, i, a) => a.findIndex((x) => x.k === l.k && x !== l) >= 0) ? ', and the body legs one shared strike' : ''}. Reset strikes to fix it.`
       : missing.length
-      ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: pick another strike to price and place this strategy.`
+      ? `No live bid and ask for ${missing.map((l) => `${l.strike}${l.t}`).join(', ')}: ${lim === null ? 'pick another strike to price and place this strategy.' : "there's no mid or natural price, so the order goes at your limit."}`
       : (st.legs.some((l) => l.t === 'S') ? 'The order covers the option legs only: the shares are bought or held separately.' : '') +
         (wide ? ` The bid/ask is very wide (${usd(Math.abs(n.nat - n.far))} from natural to far side): the mid is only a guess at a fill.` : '') + stale;
     draw();
@@ -2410,7 +2412,8 @@ export function initStrategies(loadScript, acct) {
     if (st.mode === 'roll' && st.posx) { rollOrder(); return; }
     const legs = st.legs.filter((l) => l.t !== 'S');
     const n = nets(legs);
-    if (!legs.length || n.mid === null || n.nat === null) return;
+    // a leg with no bid or ask leaves no mid or natural price: the order goes at your limit alone
+    if (!legs.length || limitOf(n) === null) return;
     const g = legs.reduce((a, l) => gcd(a, Math.abs(l.r)), 0) || 1;
     const sell = (l) => l.r < 0;
     const ol = legs.map((l) => ({ symbol: symOf(l.t, l.strike), side: sell(l) ? 'sell' : 'buy', position_intent: sell(l) ? 'sell_to_open' : 'buy_to_open', ratio_qty: String(Math.abs(l.r) / g) }));
@@ -2423,10 +2426,10 @@ export function initStrategies(loadScript, acct) {
     const order = single
       ? { order_class: 'simple', symbol: ol[0].symbol, side: ol[0].side, position_intent: ol[0].position_intent, qty: String(qty) }
       : { order_class: 'mleg', qty: String(qty), legs: ol };
-    const mid = per(n.mid), nat = per(n.nat);
+    const mid = n.mid === null ? null : per(n.mid), nat = n.nat === null ? null : per(n.nat);
     const ref = {
       label: `${st.und} ${nameOf(st.pick, st.side)} · ${expLabel(st.exp)} · ${legs.map((l) => `${l.r > 0 ? 'buy' : 'sell'} ${Math.abs(l.r) / g > 1 ? Math.abs(l.r) / g + '× ' : ''}${l.strike}${l.t}`).join(', ')}`,
-      mid: single ? Math.abs(mid) : mid, natural: single ? Math.abs(nat) : nat,
+      mid: single && mid !== null ? Math.abs(mid) : mid, natural: single && nat !== null ? Math.abs(nat) : nat,
       prefill: Math.round((single ? Math.abs(per(limitOf(n))) : per(limitOf(n))) * 100) / 100,
       maxloss: pay.maxL,
     };
