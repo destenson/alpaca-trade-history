@@ -1123,10 +1123,10 @@ export function initStrategies(loadScript, acct) {
       }));
       $('sActiveL').hidden = !syms.length;
       activeSyms = syms.map((x) => x.symbol);
-      // the setups list again only when its symbols changed; otherwise only the loaded symbol's chip is marked
-      if (setupsKey() !== setupsFor) fillSetups();
-      if (facKey() !== facFor) fillFactors();
-      else for (const c of $('sSetups').querySelectorAll('button.chip')) c.setAttribute('aria-pressed', String(c.firstChild.textContent === st.und));
+      // each list again only when its symbols changed; otherwise only the loaded symbol's chip is marked
+      const mark = (id) => { for (const c of $(id).querySelectorAll('button.chip')) c.setAttribute('aria-pressed', String(c.firstChild.textContent === st.und)); };
+      if (setupsKey() !== setupsFor) fillSetups(); else mark('sSetups');
+      if (facKey() !== facFor) fillFactors(); else mark('sFact');
     });
   }
   // The held and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped like the Held row;
