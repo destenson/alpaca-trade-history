@@ -2363,6 +2363,7 @@ export function initStrategies(loadScript, acct) {
     return Payoff.thin(out, 12);
   }
   let legShapes = [];   // shape index -> leg index (the draggable strike handles)
+  let shiftShape, shiftAt;   // the shift handle's shape index, and the price it was drawn at
   let drawing = Promise.resolve();
   function draw() {
     const run = () => drawNow().catch((e) => { console.error(e); $('sChart').textContent = 'The chart could not be drawn: ' + (e.message || e); });
@@ -2435,11 +2436,14 @@ export function initStrategies(loadScript, acct) {
     if (mq?.length > 1) xc.push({ qs: mq, when: 'exp' });
     const oq = kalmanish() && st.closed ? kf.pace[st.und]?.moves?.open : null;
     if (oq?.length > 1) xc.push({ qs: oq, when: 'open' });
-    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, bands: bandsOf(st.und), xc,
+    // the shift handle: on the solid P/L line, midway between the outer strikes
+    const sx = (Math.min(...ks) + Math.max(...ks)) / 2, solid = lines.find((l) => l.kind === 'main');
+    const shift = ks.length && solid ? { x: sx, y: pnlAt((at.lim || at.mid).legs, sx, (at.lim || at.mid).c) } : null;
+    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, shift, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, bands: bandsOf(st.und), xc,
       strikes: st.legs.map((l, i) => (l.t === 'S' ? null : { k: l.strike, r: l.r, t: l.t, i })).filter(Boolean), editable: true,
       xTitle: `${st.und} price at expiration (${expLabel(st.exp)})`, yTitle: `Profit / loss ($, quantity ${st.qty})` });
     const { data, layout } = fig;
-    legShapes = fig.legShapes;
+    legShapes = fig.legShapes; shiftShape = fig.shiftShape; shiftAt = shift?.x;
     await plotly.react(chart, data, layout, { displaylogo: false, responsive: true, edits: { shapePosition: true },
       modeBarButtonsToRemove: ['select2d', 'lasso2d', 'zoom2d', 'pan2d', 'zoomIn2d', 'zoomOut2d', 'autoScale2d', 'resetScale2d'] });
     if (!chart.__stratHooked) {
@@ -2569,10 +2573,27 @@ export function initStrategies(loadScript, acct) {
     } finally { polling = false; }
   }
   setInterval(poll, 15e3);
+  // the shift handle was dragged by `dx` dollars: every option leg moves by the same number of listed strikes (its
+  // own list, calls' or puts'), the count that brings the handle's price (midway between the outer strikes) nearest
+  // where it was dropped
+  function shiftAll(dx) {
+    const legs = st.legs.filter((l) => l.t !== 'S');
+    if (!legs.length || !Number.isFinite(dx)) return;
+    const lists = legs.map((l) => strikesOf(l.t)), at = legs.map((l, i) => lists[i].indexOf(l.strike));
+    if (at.some((j) => j < 0)) return;
+    const mid = (ks) => (Math.min(...ks) + Math.max(...ks)) / 2, aim = mid(legs.map((l) => l.strike)) + dx;
+    let best = 0, gap = Math.abs(dx);
+    for (let n = -Math.min(...at); at.every((j, i) => j + n < lists[i].length); n++) {
+      const g = Math.abs(mid(at.map((j, i) => lists[i][j + n])) - aim);
+      if (g < gap) { gap = g; best = n; }
+    }
+    legs.forEach((l, i) => { l.strike = lists[i][at[i] + best]; });
+  }
   // a strike handle was dragged: snap that leg to the nearest listed strike
   function onDrag(ev) {
     let changed = false;
     for (const [key, v] of Object.entries(ev || {})) {
+      if (key === `shapes[${shiftShape}].xanchor`) { changed = true; shiftAll(+v - shiftAt); continue; }
       const m = /^shapes\[(\d+)\]\.x0$/.exec(key);
       if (!m) continue;
       changed = true;
