@@ -2349,7 +2349,8 @@ export function initStrategies(loadScript, acct) {
     const chart = $('sChart');
     if (box.offsetParent === null) return;     // its tab isn't showing; drawn when it is
     // a message instead of the chart (the chart's own element is left to Plotly)
-    const say = (t) => { if (plotly) plotly.purge(chart); chart.hidden = true; $('sChartMsg').textContent = t; $('sChartMsg').hidden = false; };
+    // (the live price panel too: hidden when these legs have no mid, natural and far side, rather than left showing the last legs')
+    const say = (t) => { if (plotly) plotly.purge(chart); chart.hidden = true; $('sChartMsg').textContent = t; $('sChartMsg').hidden = false; drawQuotes(); };
     if (!st.chain || !st.view) { say(st.chain ? '' : 'Pick a symbol above to load its option chain.'); return; }
     if (!plotly) {
       try { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; } catch (e) { say('The chart library could not be loaded.'); return; }
