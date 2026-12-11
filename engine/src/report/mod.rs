@@ -1050,6 +1050,24 @@ impl<'a> Report<'a> {
         out
     }
 
+    /// Model prices, whatever the Pricing setting: each option contract's model value under the header's Model
+    /// (``rp::model_value``, never clamped to its quote), and each option underlying at its latest price.
+    pub fn model_prices(&mut self) -> std::collections::HashMap<String, f64> {
+        let mut out = std::collections::HashMap::new();
+        let Some(m) = self.market().cloned() else { return out };
+        for sym in m.trade_iv.keys() {
+            if let Some(v) = rp::model_value(&m, sym) {
+                out.insert(sym.clone(), v);
+            }
+        }
+        for (u, x) in &m.underlyings {
+            if let Some(s) = x.spot.filter(|s| *s > 0.0) {
+                out.insert(u.clone(), s);
+            }
+        }
+        out
+    }
+
     pub fn position_values(&mut self) -> std::collections::HashMap<String, f64> {
         let mut out = std::collections::HashMap::new();
         let Some(m) = self.market().filter(|m| m.use_model()).cloned() else { return out };
