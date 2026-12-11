@@ -162,7 +162,7 @@ globalThis.aaPayoff = (() => {
    *    move from spot), shaded across prices
    *  strikes: [{k, r, t, i}]: the legs (strike, signed ratio, C/P, the caller's leg index), each a labelled line;
    *  editable: the strikes can be dragged (the explorer); shift: {x, y}, a handle on the main curve that drags every strike
-   *  together. Returns {data, layout, legShapes: shape index -> i, shiftShape: the shift handle's shape index}.
+   *  together. Returns {data, layout, legShapes: shape index -> i}.
    */
   function figure(spec, c = colors()) {
     const xs = spec.x;
@@ -206,6 +206,11 @@ globalThis.aaPayoff = (() => {
     }
     for (const p of spec.points || []) {
       data.push({ x: p.x, y: p.y, mode: 'markers', name: p.name, marker: { color: c.s6, size: 10, symbol: 'diamond' }, hovertemplate: `${p.hover}<extra></extra>` });
+    }
+    // the shift handle: a dot on the main curve (the explorer drags it sideways to move the whole strategy)
+    if (spec.shift && Number.isFinite(spec.shift.x) && Number.isFinite(spec.shift.y)) {
+      data.push({ x: [spec.shift.x], y: [spec.shift.y], mode: 'markers', showlegend: false, marker: { color: c.accent, size: 16, line: { color: c.ink, width: 2 } },
+        hovertemplate: 'drag sideways to move every strike<extra></extra>' });
     }
     if (spec.mark) {
       data.push({ x: [spec.mark.x], y: [spec.mark.y], mode: 'markers', name: 'Estimated P&L at that price', marker: { color: c.accent, size: 9, symbol: 'circle-open', line: { width: 2 } },
@@ -257,13 +262,6 @@ globalThis.aaPayoff = (() => {
       shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: l.k, x1: l.k, y0: 0, y1: 1, editable: !!spec.editable,
         line: { color: rgba(col, 0.7), width: 4 }, label: { text, textposition: 'end', yanchor: 'bottom', font: { size: 11, color: col } } });
     }
-    // the shift handle: a dot on the main curve (sized in pixels, so it stays round), dragged sideways to move the whole strategy
-    let shiftShape;
-    if (spec.shift && Number.isFinite(spec.shift.x) && Number.isFinite(spec.shift.y)) {
-      shiftShape = shapes.length;
-      shapes.push({ type: 'circle', xref: 'x', yref: 'y', xsizemode: 'pixel', ysizemode: 'pixel', xanchor: spec.shift.x, yanchor: spec.shift.y,
-        x0: -7, x1: 7, y0: -7, y1: 7, editable: true, fillcolor: rgba(c.accent, 0.7), line: { color: c.accent, width: 2 } });
-    }
     const layout = {
       paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
       margin: { l: 70, r: 20, t: 34, b: 90 }, hovermode: 'x unified', height: spec.height || 480, dragmode: false, showlegend: true,
@@ -273,7 +271,7 @@ globalThis.aaPayoff = (() => {
       legend: { orientation: 'h', x: 0, y: -0.16, yanchor: 'top' }, shapes,
       annotations: spec.spot > 0 ? [{ x: spec.spot, y: 0, xref: 'x', yref: 'paper', text: spec.spotText || `spot ${usd(spec.spot)}`, showarrow: false, yanchor: 'bottom', xanchor: 'left', xshift: 3, yshift: 2, font: { size: 11, color: c.ink2 } }] : [],
     };
-    return { data, layout, legShapes, shiftShape };
+    return { data, layout, legShapes };
   }
   // after each redraw (a legend click among them): Plotly shows or hides only the price shading's band that is in the
   // legend, so the rest of its bands, and its hover, follow it

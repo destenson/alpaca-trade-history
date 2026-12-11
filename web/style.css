@@ -160,6 +160,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 :is(#strat, #bt) label.check input { width: auto; }
 :is(#strat, #bt) select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis); border-radius: 8px; padding: 8px 10px; }
 :is(#strat, #bt) .slegs select { padding: 3px 6px; font-size: 13px; }
+:is(#strat, #bt) .slegs th button { padding: 0 5px; font-size: 10px; line-height: 16px; }
 :is(#strat, #bt) .slegs .num { text-align: right; }
 :is(#strat, #bt) .slegs tr.noquote td { color: var(--muted); }
 :is(#strat, #bt) .sorder { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 14px; }

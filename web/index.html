@@ -100,7 +100,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div class="sside">
         <p id="sEditing" class="sediting" hidden><span></span> <button type="button" id="sEditStop" class="linkbtn">Stop editing</button></p>
         <h3 id="sName"></h3>
-        <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">IV</th><th class="num" title="The contract's last trade: price and when">Last</th></tr></thead><tbody id="sLegs"></tbody></table>
+        <table class="slegs"><thead><tr><th>Side</th><th>Leg</th><th>Strike <button type="button" id="sStrikeDn" title="Every strike one listed strike lower" aria-label="Every strike one listed strike lower">▼</button> <button type="button" id="sStrikeUp" title="Every strike one listed strike higher" aria-label="Every strike one listed strike higher">▲</button></th><th class="num">Bid</th><th class="num">Ask</th><th class="num">IV</th><th class="num" title="The contract's last trade: price and when">Last</th></tr></thead><tbody id="sLegs"></tbody></table>
         <div id="sStats" class="sstats"></div>
         <div class="sorder">
           <label class="slimit" title="Your limit price for the whole strategy, per spread. Follows the mid until you change it">Your limit<span class="sinline"><input id="sLimit" type="number" step="0.01" min="0" inputmode="decimal" autocomplete="off"><span id="sLimitSide" class="muted"></span></span></label>
@@ -115,7 +115,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     </div>
     <p class="fine">P/L at expiration: every option at its intrinsic value, fees and early assignment left out. Mid = halfway between
       bid and ask; natural = buying at the ask and selling at the bid. Drag a strike handle on the chart to move that leg to another
-      listed strike, or the dot on the solid P/L line to move the whole strategy to other listed strikes. The live price panel downloads these contracts' quotes every 5 seconds while this tab is open and the market is open; drag its limit line to
+      listed strike, or the dot on the solid P/L line (or the ▼ ▲ buttons by Strike) to move every leg by the same number of listed strikes. The live price panel downloads these contracts' quotes every 5 seconds while this tab is open and the market is open; drag its limit line to
       set your limit price. Not investment advice.</p>
   </div>
 

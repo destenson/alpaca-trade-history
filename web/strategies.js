@@ -2180,6 +2180,7 @@ export function initStrategies(loadScript, acct) {
       h.replaceChildren(...(st.und ? [...tickerLinks(st.und), ' · '] : []), name);
       h.dataset.und = !st.und || h.querySelector('a.tk') ? st.und || '' : '';   // plain text: try the links again next time
     } else if (h.lastChild.textContent !== name) h.lastChild.textContent = name;
+    stepButtons();
     if (!st.chain) { $('sLegs').replaceChildren(); return; }
     const rows = st.legs.map((l, i) => {
       const q = legQuote(l);
@@ -2363,7 +2364,7 @@ export function initStrategies(loadScript, acct) {
     return Payoff.thin(out, 12);
   }
   let legShapes = [];   // shape index -> leg index (the draggable strike handles)
-  let shiftShape, shiftAt;   // the shift handle's shape index, and the price it was drawn at
+  let shiftAt = null;   // the shift handle's place {x, y} as last drawn
   let drawing = Promise.resolve();
   function draw() {
     const run = () => drawNow().catch((e) => { console.error(e); $('sChart').textContent = 'The chart could not be drawn: ' + (e.message || e); });
@@ -2437,19 +2438,21 @@ export function initStrategies(loadScript, acct) {
     const oq = kalmanish() && st.closed ? kf.pace[st.und]?.moves?.open : null;
     if (oq?.length > 1) xc.push({ qs: oq, when: 'open' });
     // the shift handle: on the solid P/L line, midway between the outer strikes
-    const sx = (Math.min(...ks) + Math.max(...ks)) / 2, solid = lines.find((l) => l.kind === 'main');
-    const shift = ks.length && solid ? { x: sx, y: pnlAt((at.lim || at.mid).legs, sx, (at.lim || at.mid).c) } : null;
+    const sx = (Math.min(...ks) + Math.max(...ks)) / 2, fill = at.lim || at.mid;
+    const shift = ks.length && fill ? { x: sx, y: pnlAt(fill.legs, sx, fill.c) } : null;
     const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, shift, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, bands: bandsOf(st.und), xc,
       strikes: st.legs.map((l, i) => (l.t === 'S' ? null : { k: l.strike, r: l.r, t: l.t, i })).filter(Boolean), editable: true,
       xTitle: `${st.und} price at expiration (${expLabel(st.exp)})`, yTitle: `Profit / loss ($, quantity ${st.qty})` });
     const { data, layout } = fig;
-    legShapes = fig.legShapes; shiftShape = fig.shiftShape; shiftAt = shift?.x;
+    legShapes = fig.legShapes; shiftAt = shift;
     await plotly.react(chart, data, layout, { displaylogo: false, responsive: true, edits: { shapePosition: true },
       modeBarButtonsToRemove: ['select2d', 'lasso2d', 'zoom2d', 'pan2d', 'zoomIn2d', 'zoomOut2d', 'autoScale2d', 'resetScale2d'] });
-    if (!chart.__stratHooked) {
-      chart.__stratHooked = true;
+    if (!chart.__shiftHooked) { chart.__shiftHooked = true; hookShift(chart); }
+    // hooked again whenever Plotly has dropped the handlers (it does when it purges the chart, or plots it anew)
+    if (!chart._ev || chart.__stratHooked !== chart._ev) {
       chart.on('plotly_relayout', onDrag);
       chart.on('plotly_afterplot', () => Payoff.syncShade(chart, plotly));
+      chart.__stratHooked = chart._ev;
     }
     drawn = true;
     drawQuotes();
@@ -2573,27 +2576,72 @@ export function initStrategies(loadScript, acct) {
     } finally { polling = false; }
   }
   setInterval(poll, 15e3);
-  // the shift handle was dragged by `dx` dollars: every option leg moves by the same number of listed strikes (its
-  // own list, calls' or puts'), the count that brings the handle's price (midway between the outer strikes) nearest
-  // where it was dropped
-  function shiftAll(dx) {
-    const legs = st.legs.filter((l) => l.t !== 'S');
-    if (!legs.length || !Number.isFinite(dx)) return;
-    const lists = legs.map((l) => strikesOf(l.t)), at = legs.map((l, i) => lists[i].indexOf(l.strike));
-    if (at.some((j) => j < 0)) return;
-    const mid = (ks) => (Math.min(...ks) + Math.max(...ks)) / 2, aim = mid(legs.map((l) => l.strike)) + dx;
-    let best = 0, gap = Math.abs(dx);
+  // the shift handle, dragged: every option leg moves by the same number of listed strikes (each along its own
+  // calls' or puts' list), the count that brings the handle's price (midway between the outer strikes) nearest the
+  // pointer; the strikes follow the pointer while it moves
+  let shifting = null;
+  function shiftTo(x) {
+    const { legs, lists, at, x0 } = shifting;
+    const mid = (ks) => (Math.min(...ks) + Math.max(...ks)) / 2;
+    let best = 0, gap = Math.abs(x - x0);
     for (let n = -Math.min(...at); at.every((j, i) => j + n < lists[i].length); n++) {
-      const g = Math.abs(mid(at.map((j, i) => lists[i][j + n])) - aim);
-      if (g < gap) { gap = g; best = n; }
+      const g = Math.abs(mid(at.map((j, i) => lists[i][j + n])) - x);
+      if (g < gap - 1e-9) { gap = g; best = n; }
     }
+    if (best === shifting.n) return;
+    shifting.n = best;
     legs.forEach((l, i) => { l.strike = lists[i][at[i] + best]; });
+    renderLegs(); update();
+  }
+  // the ▼ ▲ buttons by Strike: every option leg one listed strike lower or higher (each along its own list), when all
+  // of them have one
+  function stepOf() {
+    const legs = st.chain ? st.legs.filter((l) => l.t !== 'S') : [];
+    const lists = legs.map((l) => strikesOf(l.t)), at = legs.map((l, i) => lists[i].indexOf(l.strike));
+    return legs.length && at.every((j) => j >= 0) ? { legs, lists, at } : null;
+  }
+  function stepAll(n) {
+    const s = stepOf();
+    if (!s || !s.at.every((j, i) => j + n >= 0 && j + n < s.lists[i].length)) return;
+    s.legs.forEach((l, i) => { l.strike = s.lists[i][s.at[i] + n]; });
+    renderLegs(); update();
+  }
+  function stepButtons() {
+    const s = stepOf();
+    $('sStrikeDn').disabled = !s || s.at.some((j) => j < 1);
+    $('sStrikeUp').disabled = !s || s.at.some((j, i) => j >= s.lists[i].length - 1);
+  }
+  // the chart's x-axis as it was drawn: its pixel offset and length, and its price range
+  const xAxisOf = (chart) => { const xa = chart._fullLayout?.xaxis; return xa ? { off: xa._offset, len: xa._length, r: [...xa.range] } : null; };
+  const nearHandle = (chart, e) => {
+    const xa = chart._fullLayout?.xaxis, ya = chart._fullLayout?.yaxis;
+    if (!shiftAt || !xa || !ya) return false;
+    const b = chart.getBoundingClientRect();
+    return Math.hypot(e.clientX - b.left - xa._offset - xa.l2p(shiftAt.x), e.clientY - b.top - ya._offset - ya.l2p(shiftAt.y)) <= 14;
+  };
+  function hookShift(chart) {
+    chart.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !nearHandle(chart, e)) return;
+      const legs = st.legs.filter((l) => l.t !== 'S');
+      const lists = legs.map((l) => strikesOf(l.t)), at = legs.map((l, i) => lists[i].indexOf(l.strike));
+      if (!legs.length || at.some((j) => j < 0)) return;
+      e.preventDefault(); e.stopPropagation();
+      shifting = { legs, lists, at, n: 0, x0: shiftAt.x, ax: xAxisOf(chart) };
+      chart.setPointerCapture(e.pointerId);
+    }, true);
+    chart.addEventListener('pointermove', (e) => {
+      if (!shifting) { chart.style.cursor = nearHandle(chart, e) ? 'ew-resize' : ''; return; }
+      const { off, len, r } = shifting.ax, b = chart.getBoundingClientRect();
+      shiftTo(r[0] + (e.clientX - b.left - off) / len * (r[1] - r[0]));
+    }, true);
+    const end = () => { shifting = null; };
+    chart.addEventListener('pointerup', end, true);
+    chart.addEventListener('pointercancel', end, true);
   }
   // a strike handle was dragged: snap that leg to the nearest listed strike
   function onDrag(ev) {
     let changed = false;
     for (const [key, v] of Object.entries(ev || {})) {
-      if (key === `shapes[${shiftShape}].xanchor`) { changed = true; shiftAll(+v - shiftAt); continue; }
       const m = /^shapes\[(\d+)\]\.x0$/.exec(key);
       if (!m) continue;
       changed = true;
@@ -3108,6 +3156,8 @@ export function initStrategies(loadScript, acct) {
   $('sQty').addEventListener('change', () => { const q = Math.round(Number($('sQty').value)); st.qty = q >= 1 && q <= 1000 ? q : 1; $('sQty').value = st.qty; update(); });
   $('sShowPos').addEventListener('change', () => { st.showPos = $('sShowPos').checked; fillSymbols(); update(); });
   $('sReset').addEventListener('click', () => build(true));
+  $('sStrikeDn').addEventListener('click', () => stepAll(-1));
+  $('sStrikeUp').addEventListener('click', () => stepAll(1));
   $('sOrder').addEventListener('click', placeOrder);
   $('sEditStop').addEventListener('click', stopEditing);
   // the limit takes each keystroke (quote updates never change it: see sample)
