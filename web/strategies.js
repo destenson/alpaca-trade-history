@@ -621,7 +621,7 @@ const addDays = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDa
 const dteOf = (exp) => Math.max(0, Math.round((expClose(exp) - Date.now()) / 864e5));
 const expLabel = (exp) => {
   const d = new Date(exp + 'T12:00:00Z');
-  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: d.getUTCFullYear() !== new Date().getUTCFullYear() ? 'numeric' : undefined, timeZone: 'UTC' }) + ` (${dteOf(exp)} d)`;
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: d.getUTCFullYear() !== new Date().getUTCFullYear() ? 'numeric' : undefined, timeZone: 'UTC' }) + ` (${sessionsTo(exp) ?? dteOf(exp)} d)`;
 };
 const el = (tag, attrs = {}, ...kids) => {
   const e = document.createElement(tag);
