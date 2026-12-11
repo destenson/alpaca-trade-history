@@ -9,6 +9,7 @@ import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
 import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
 import { INTRADAY_DAYS } from './data.js';
+import { timeAxis } from './backtest.js';
 export { expClose };
 
 const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js';
@@ -845,14 +846,20 @@ export function initStrategies(loadScript, acct) {
     return dayRange(hl[und], lastSnap?.und === und ? lastSnap.snaps : null);
   }
   async function loadSpot(und) {
+    const { snaps, price } = await spotOf(und);
+    lastSnap = { und, snaps };
+    return price;
+  }
+  // that price, with the snapshots it came from (default feed, overnight)
+  async function spotOf(und) {
     const api = acct.api();
     const books = await Promise.all([api.stockSnapshots([und]), api.stockSnapshots([und], 'overnight')].map((p) => p.catch(() => ({}))));
-    lastSnap = { und, snaps: books.map((b) => b?.[und] || null) };
+    const snaps = books.map((b) => b?.[und] || null);
     let best = null;
     for (const b of books) { const tr = b?.[und]?.latestTrade; if (tr?.p > 0 && (!best || Date.parse(tr.t) > Date.parse(best.t))) best = tr; }
-    if (best) return +best.p;
+    if (best) return { snaps, price: +best.p };
     const p = await api.latestPrices([und]);
-    return p[und] || null;
+    return { snaps, price: p[und] || null };
   }
   // the stock's regular-hours 1-minute closes in its latest session ([time, close] in order), for the price
   // at the minute of an option's last trade; cached for a minute
@@ -1203,7 +1210,7 @@ export function initStrategies(loadScript, acct) {
     $('sSetups').replaceChildren(...SETUP_ORDER.map(([k, d]) => {
       const list = rows.map((r) => {
         const on = tfs.filter((t) => r.all[t.id] && (k === null ? tfs.every((u) => !r.all[u.id]?.setup) && r.all[t.id] : r.all[t.id].setup === k && r.all[t.id].dir === d));
-        return on.length ? { ...r, on: k === null ? [] : on, b: r.all[on[0].id] } : null;
+        return on.length ? { ...r, on: k === null ? [] : on, tf: on[0], b: r.all[on[0].id] } : null;
       }).filter(Boolean);
       if (!list.length) return null;
       // most timeframes first, then confirmed before forming before rejected (on the shortest timeframe), then by name
@@ -1211,24 +1218,215 @@ export function initStrategies(loadScript, acct) {
       list.sort((a, b) => (b.on.length - a.on.length) || (rank(a) - rank(b)) || (a.s < b.s ? -1 : 1));
       const name = el('span', { class: 'sgname', text: setupName(list[0].b) });
       name.title = setupIdea(list[0].b);
-      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, on, all }) => {
+      return el('div', { class: 'sheld' }, name, el('span', {}, ...list.map(({ s, on, all, tf }) => {
         const c = el('button', { type: 'button', class: 'chip small', text: s });
         for (const t of on) c.append(el('span', { class: 'sbadge pos', text: t.label }));
-        c.title = `${usd(px[s] || 0)}\n${bandsLines(s, px[s]).join('\n')}`;
-        nameChip(c, s);
         c.setAttribute('aria-pressed', String(s === st.und));
         // a setup's chip loads its strategy too (setupStrikes), from its longest timeframe (rejected there: the breakout
         // the other way); No setup only loads the symbol
+        const rej = k !== null && all[on[0].id]?.state === 'rejected';
+        const plan = k === null ? null : rej ? { setup: 'breakout', dir: -d, tf: on[0] } : { setup: k, dir: d, tf: on[0] };
         c.addEventListener('click', () => {
           $('sSym').value = s;
-          const rej = k !== null && all[on[0].id]?.state === 'rejected';
-          loadUnderlying(s, k === null ? null : rej ? { setup: 'breakout', dir: -d, tf: on[0] } : { setup: k, dir: d, tf: on[0] });
+          loadUnderlying(s, plan);
         });
+        // its tooltip: the chart at that timeframe (No setup: its longest with bars) above the lines (bbPop)
+        bbChips.set(c, { s, tf: plan?.tf || tf, plan, px: px[s] });
         return c;
       })));
     }).filter(Boolean));
   }
   $('sSetupsL').addEventListener('toggle', () => { if ($('sSetupsL').open) fillSetups(); });
+  // A setup chip's tooltip, shown on hover or focus as the tickers' chart icons show theirs (the report's #tvpop): the
+  // last 144 bars at its timeframe with the 72-bar MA and Bollinger bands, the strikes its click loads (setupStrikes),
+  // the header Model's forecast of the next 12 bars in a cloud of its uncertainty, then the chip's lines (bandsLines)
+  const bbChips = new WeakMap();   // chip -> {s, tf, plan, px}
+  const BB_SHOW = 144, BB_AHEAD = 12;
+  let bbPop = null, bbCur = null, bbShowT = null, bbHideT = null, bbSeq = 0;
+  const two = (n) => String(n).padStart(2, '0');
+  const nyText = (ms) => { const m = nyMin(ms); return `${nyDay(ms)} ${two(Math.floor(m / 60))}:${two(m % 60)}`; };
+  // a timeframe's completed bars as [New York time text, close], oldest first (daily: completed sessions, as bollinger)
+  function barsOf(sym, tf) {
+    const c = bbCl.get(sym) || {};
+    if (tf.id !== 'day') return (c[tf.id] || []).map(([t, v]) => [nyText(t), v]);
+    const now = Date.now(), today = nyDay(now), done = nyMin(now) >= REGULAR_CLOSE;
+    return [...new Map((c.dayBars || []).map((b) => [nyDay(Date.parse(b.t)), +b.c]).filter(([d, v]) => d && v > 0 && (d < today || (d === today && done)))).entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  }
+  // the starts of the `n` bars after the one starting at `last` (New York time text), regular sessions only
+  function nextBars(tf, last, n) {
+    const out = [];
+    if (tf.id === 'day') {
+      for (let d = addDays(last, 1); out.length < n; d = addDays(d, 1)) if (isTradingDay(d)) out.push(d);
+      return out;
+    }
+    const step = tf.min * 6e4;
+    let day = last.slice(0, 10), t = nyAt(day, last.slice(11)) + step;
+    while (out.length < n) {
+      if (t >= sessionClose(day)) { do day = addDays(day, 1); while (!isTradingDay(day)); t = nyAt(day, '09:30'); }
+      out.push(nyText(t)); t += step;
+    }
+    return out;
+  }
+  // the header Model's forecast of the stock's log move 1 to 12 bars ahead (quantiles, as the explorer's moves), from
+  // the explorer's engine instance as its own moves are (kfExp); null at Last trade, which has no forecast of its own
+  const bbFc = new Map();          // symbol|timeframe|model|last bar -> promise of [quantiles] by bars ahead
+  function chipForecast(sym, tf, spot, last) {
+    if (!kalmanish()) return Promise.resolve(null);
+    const key = [sym, tf.id, model.mode, last].join('|');
+    if (!bbFc.has(key)) {
+      bbFc.set(key, (async () => {
+        const api = acct.api(), mod = await engineMod();
+        if (!api || !mod) return null;
+        const bars = (await api.intradayBars([sym]))[sym];
+        if (!bars?.length) return null;
+        const per = tf.id === 'day' ? 1 : tf.min / 390, id = (h) => `bb ${tf.id} ${h}`;
+        const days = {};
+        for (let h = 1; h <= BB_AHEAD; h++) days[id(h)] = h * per;
+        const req = { now: Date.now(), spots: { [sym]: spot }, quotes: [], trades: [], want: [], und: sym, bars, daily: dbars.get(sym)?.bars || [], days };
+        if (factorK()) { req.model = model.mode; const f = await kf.factorsFor(api); if (f) req.factors = f; }
+        await kf.call(mod, req);
+        const qs = Array.from({ length: BB_AHEAD }, (_, i) => kf.pace[sym]?.moves?.[id(i + 1)]);
+        return qs.every((q) => q?.length > 1) ? qs : null;
+      })().catch((e) => { bbFc.delete(key); throw e; }));
+    }
+    return bbFc.get(key);
+  }
+  // the strikes a setup chip's click loads (as loadUnderlying and setupStrikes pick them): {legs: [{k, r, t}], name, exp}, or null
+  async function chipStrikes(sym, plan, spot) {
+    const b = bandsAll(sym, spot)[plan.tf.id];
+    if (!b || !(spot > 0) || !SETUP_PICK[plan.setup]) return null;
+    const [id, side] = SETUP_PICK[plan.setup][plan.dir];
+    const pick = STRATEGIES.find((x) => x.id === id);
+    const chain = await loadContracts(sym);
+    const exps = Object.keys(chain).sort();
+    if (!exps.length) return null;
+    const exp = setupExp(exps, plan.tf), t = pick.legs[0].t;
+    const ks = [...(chain[exp]?.[t]?.keys() || [])].sort((a, c) => a - c);
+    if (ks.length < 2) return null;
+    // the bouncing setups' width takes the at-the-money volatility (width0), from the expiration's quotes
+    let iv = null;
+    if (plan.setup === 'bounce') {
+      const rows = (await acct.api().optionChain(sym, exp)).rows, cs = [...(chain[exp]?.C?.keys() || [])];
+      const k = cs.length ? nearest(cs, spot) : null;
+      for (const x of ['C', 'P']) iv = iv || (+rows[chain[exp]?.[x]?.get(k)]?.impliedVolatility > 0 ? +rows[chain[exp][x].get(k)].impliedVolatility : null);
+    }
+    const lh = planStrikes(plan, b, spot, ks, () => width0(ks, spot, iv, exp));
+    if (!lh) return null;
+    const sign = side === 'buy' ? 1 : -1;
+    return { legs: legStrikes(pick, lh).map((k, i) => ({ k, r: pick.legs[i].q * sign, t: pick.legs[i].t })), name: nameOf(pick, side), exp };
+  }
+  async function drawChipChart(div, info, seq) {
+    const { s, tf, plan } = info, spot = info.px;
+    const all = barsOf(s, tf);
+    if (all.length < BB_N + 1) { div.textContent = `Too few ${tf.label} bars to chart.`; return; }
+    if (!plotly) { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; }
+    const c = colors(), col = c.series[[6, 4, 3, 7, 2][TIMEFRAMES.indexOf(tf) % 5]] || '#6250d6';
+    const cl = all.map((x) => x[1]), n = cl.length, first = Math.max(BB_N - 1, n - BB_SHOW);
+    // the MA and bands at each bar, from the 72 closes up to it (bbCore's)
+    const xs = [], ma = [], lo = [], hi = [];
+    for (let i = first; i < n; i++) {
+      let sm = 0, ss = 0;
+      for (let j = i - BB_N + 1; j <= i; j++) { sm += cl[j]; ss += cl[j] * cl[j]; }
+      const m = sm / BB_N, sd = Math.sqrt(Math.max(ss / BB_N - m * m, 0));
+      xs.push(all[i][0]); ma.push(m); lo.push(m - BB_K * sd); hi.push(m + BB_K * sd);
+    }
+    // the stock's price as a click takes it (loadSpot), so the strikes are the ones it loads
+    const now = await spotOf(s).then((r) => r.price, () => null);
+    if (seq !== bbSeq) return;
+    const last = all[n - 1][0], p0 = now > 0 ? now : spot > 0 ? spot : cl[n - 1];
+    const [fc, sk] = await Promise.all([chipForecast(s, tf, p0, last).catch(() => null), plan ? chipStrikes(s, plan, p0).catch(() => null) : null]);
+    if (seq !== bbSeq) return;
+    const bb = (y, name, dash, lead) => ({ x: xs, y, mode: 'lines', name, line: { color: col, width: 1.5, dash }, legendgroup: 'bb', showlegend: lead, hovertemplate: `%{y:$.2f}<extra>${name}</extra>` });
+    const data = [bb(lo, 'lower band', 'dot', false), bb(hi, 'upper band', 'dot', false), bb(ma, `${tf.label} 72-bar MA`, 'dash', true),
+      { x: xs, y: cl.slice(first), mode: 'lines', name: `${s} close`, line: { color: c.ink, width: 1.6 }, hovertemplate: '%{y:$.2f}<extra>close</extra>' }];
+    const ys = [...cl.slice(first), ...lo, ...hi];
+    if (fc) {
+      const fx = [last, ...nextBars(tf, last, BB_AHEAD)];
+      const at = (p) => [p0, ...fc.map((q) => moveAt(q, p0, p))];
+      const band = (z) => [at(Payoff.N(-z)), at(Payoff.N(z))];
+      const mid = at(0.5), [dn, up] = band(2);
+      data.push(...Payoff.qcloud(fx, band, c.s3, 'fc'), { x: fx, y: mid, mode: 'lines', name: 'Model forecast (±2σ shaded)', line: { color: c.s3, width: 1.5, dash: 'dashdot' }, legendgroup: 'fc',
+        customdata: dn.map((v, i) => [v, up[i]]), hovertemplate: '%{y:$.2f} (±2σ %{customdata[0]:$.2f}–%{customdata[1]:$.2f})<extra>forecast</extra>' });
+      ys.push(...dn, ...up);
+    }
+    // the strikes as the payoff chart draws them (Payoff.figure): bought in the accent color, sold in the loss color
+    const shapes = [];
+    const tag = (l) => `${l.r > 0 ? '+' : '−'}${l.k}${l.t}`;
+    for (const l of sk?.legs || []) {
+      const lc = l.r > 0 ? c.accent : c.loss;
+      shapes.push({ type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: l.k, y1: l.k, line: { color: rgba(lc, 0.7), width: 4 },
+        label: { text: tag(l), textposition: 'start', yanchor: 'bottom', font: { size: 11, color: lc } } });
+      ys.push(l.k);
+    }
+    let y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const pad = (y1 - y0) * 0.06;
+    y0 -= pad; y1 += pad;
+    const daily = tf.id === 'day';
+    const layout = {
+      paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { family: 'system-ui, sans-serif', size: 12, color: c.ink2 },
+      margin: { l: 56, r: 12, t: 18, b: 30 }, height: 260, dragmode: false, hovermode: 'x unified', showlegend: false,
+      hoverlabel: { bgcolor: c.surface, bordercolor: c.axis, font: { color: c.ink } },
+      xaxis: { ...timeAxis([xs[0], ...(fc ? nextBars(tf, last, BB_AHEAD) : [last])], daily), gridcolor: c.grid, linecolor: c.axis, fixedrange: true },
+      yaxis: { gridcolor: c.grid, linecolor: c.axis, tickformat: '$,.2f', range: [y0, y1], fixedrange: true, zeroline: false }, shapes,
+    };
+    div.textContent = '';
+    await plotly.react(div, data, layout, { displaylogo: false, displayModeBar: false, responsive: true });
+    if (seq !== bbSeq) return;
+    // what the chart shows, above it
+    const what = [`${s} ${tf.label}: the last ${xs.length} bars, the 72-bar MA (dashed) and Bollinger bands (dotted)`];
+    if (sk) what.push(`the strikes a click loads (${sk.name}, ${expLabel(sk.exp)})`);
+    what.push(fc ? `the Model's forecast of the next ${BB_AHEAD} bars (dash-dotted, ±2σ shaded)` : kalmanish() ? 'no forecast: too few bars for the Model' : 'no forecast at Model: Last trade (pick Kalman filter or a factor model in the header\'s Model)');
+    div.previousSibling.textContent = what.join(', ');
+  }
+  function showChip(chip) {
+    clearTimeout(bbHideT);
+    if (bbCur === chip) return;
+    const info = bbChips.get(chip);
+    if (!info) return;
+    bbCur = chip;
+    const seq = ++bbSeq;
+    if (!bbPop) {
+      bbPop = el('div', { id: 'bbpop', role: 'tooltip' });
+      bbPop.hidden = true;
+      bbPop.addEventListener('mouseenter', () => clearTimeout(bbHideT));
+      bbPop.addEventListener('mouseleave', hideChipSoon);
+    }
+    // inside the report's root, whose styles it takes (#tvpop's frame); again after a redraw of the report
+    if (!bbPop.isConnected) (box.closest('#report') || document.body).append(bbPop);
+    const lines = el('div', { class: 'muted sstatus' }, ...[usd(info.px || 0), ...bandsLines(info.s, info.px)].map((l) => el('div', { text: l })));
+    asset(info.s).then((a) => { if (a?.name && bbCur === chip) lines.prepend(el('div', { text: a.name })); }).catch(() => {});
+    const plot = el('div', { text: 'Loading the chart…', class: 'muted' });
+    bbPop.replaceChildren(el('div', { class: 'muted sstatus', text: `${info.s} ${info.tf.label}` }), plot, lines);
+    bbPop.hidden = false;
+    placeChip();
+    drawChipChart(plot, info, seq).then(() => { if (seq === bbSeq) placeChip(); })
+      .catch((e) => { if (seq === bbSeq) plot.textContent = `The chart could not be drawn: ${e.message || e}`; });
+  }
+  // under the chip, or above it when it doesn't fit below (as #tvpop)
+  function placeChip() {
+    if (!bbCur || !bbPop) return;
+    const r = bbCur.getBoundingClientRect(), w = bbPop.offsetWidth, h = bbPop.offsetHeight;
+    bbPop.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
+    bbPop.style.top = (r.bottom + h + 12 < innerHeight ? r.bottom + 6 : Math.max(8, r.top - h - 6)) + 'px';
+  }
+  function hideChip() {
+    bbCur = null; bbSeq++;
+    if (bbPop) { if (plotly) bbPop.querySelectorAll('.js-plotly-plot').forEach((d) => plotly.purge(d)); bbPop.hidden = true; bbPop.replaceChildren(); }
+  }
+  function hideChipSoon() { clearTimeout(bbShowT); clearTimeout(bbHideT); bbHideT = setTimeout(hideChip, 250); }
+  const chipOf = (e) => e.target.closest?.('#sSetups button.chip');
+  $('sSetups').addEventListener('mouseover', (e) => {
+    const c = chipOf(e);
+    if (!c) return;
+    clearTimeout(bbShowT); clearTimeout(bbHideT);
+    bbShowT = setTimeout(() => showChip(c), 150);     // not for every chip the pointer sweeps past
+  });
+  $('sSetups').addEventListener('mouseout', (e) => { const c = chipOf(e); if (c && !c.contains(e.relatedTarget)) hideChipSoon(); });
+  $('sSetups').addEventListener('focusin', (e) => { const c = chipOf(e); if (c) showChip(c); });
+  $('sSetups').addEventListener('focusout', (e) => { if (chipOf(e)) hideChipSoon(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && bbCur) hideChip(); });
+  window.addEventListener('scroll', () => { if (bbCur) hideChip(); }, { passive: true, capture: true });
   // ---- Breaking from their group (at 3-factor and 5-factor): the held and most active symbols by their own move,
   // what their factors don't explain (the engine's factors module), on each timeframe turned on with its badges
   const FAC_TFS = [{ id: '5m', label: '5m' }, { id: '15m', label: '15m' }, { id: '1h', label: '1h' }, { id: 'day', label: 'Daily' }];
@@ -1664,11 +1862,11 @@ export function initStrategies(loadScript, acct) {
   // a move to a level (the MA, or a band with the trend): the price and the level tend to meet as both move, so the
   // target is 80% of the way from the price to the level when the level is flat or moving away, down to 60% as its
   // slope (the MA's; a band moves with it) over the expiration's bars (a third of 72) would cover the whole gap
-  function moveTarget(b, level) {
-    const gap = b.sd > 0 ? Math.abs(st.spot - level) / b.sd : 0;
-    const toward = b.dMa * Math.sign(st.spot - level) * BB_N / 3;
+  function moveTarget(b, level, spot = st.spot) {
+    const gap = b.sd > 0 ? Math.abs(spot - level) / b.sd : 0;
+    const toward = b.dMa * Math.sign(spot - level) * BB_N / 3;
     const f = 0.8 - 0.2 * (gap > 0 ? Math.min(1, Math.max(0, toward / gap)) : 0);
-    return st.spot + f * (level - st.spot);
+    return spot + f * (level - spot);
   }
   // the planned strikes for the builder's legs: each the nearest listed strike to its level (the price, the MA or a
   // band, 60 to 80% of the way: moveTarget); the bouncing setups sell just beyond the band and buy one default width further out; a rejected setup
@@ -1678,24 +1876,31 @@ export function initStrategies(loadScript, acct) {
     if (!b || !st.spot) return null;
     const t = st.pick.legs[0].t, ks = strikesOf(t);
     if (ks.length < 2) return null;
+    const lh = planStrikes(plan, b, st.spot, ks, () => width0(ks));
+    return lh && legStrikes(st.pick, lh);
+  }
+  // the lower and higher strike of a setup's vertical (setupStrikes) among listed strikes `ks` with the stock at
+  // `spot`, `width()` the default width (the bouncing setups'); null when they don't fit
+  function planStrikes(plan, b, spot, ks, width) {
     const above = (x) => ks.find((k) => k > x), below = (x) => [...ks].reverse().find((k) => k < x);
     let lo, hi;     // the lower and higher strike
     if (plan.setup === 'bounce') {
-      const w = width0(ks);
+      const w = width();
       if (plan.dir > 0) { hi = [...ks].reverse().find((k) => k <= b.lo); lo = hi == null ? null : (nearest(ks.filter((k) => k < hi), hi - w) ?? null); }
       else { lo = ks.find((k) => k >= b.hi); hi = lo == null ? null : (nearest(ks.filter((k) => k > lo), lo + w) ?? null); }
     } else {
-      const tgt = plan.setup === 'breakout' ? st.spot + plan.dir * BB_K * b.sd : plan.setup === 'trend' ? moveTarget(b, plan.dir > 0 ? b.hi : b.lo) : moveTarget(b, b.ma);
-      const at = nearest(ks, st.spot);
+      const tgt = plan.setup === 'breakout' ? spot + plan.dir * BB_K * b.sd : plan.setup === 'trend' ? moveTarget(b, plan.dir > 0 ? b.hi : b.lo, spot) : moveTarget(b, b.ma, spot);
+      const at = nearest(ks, spot);
       let to = nearest(ks, tgt);
       if (plan.dir > 0 && !(to > at)) to = above(at);
       if (plan.dir < 0 && !(to < at)) to = below(at);
       [lo, hi] = plan.dir > 0 ? [at, to] : [to, at];
     }
     if (lo == null || hi == null) return null;
-    // the verticals' legs: offset 0 the lower strike for calls, the higher for puts
-    return st.pick.legs.map((l) => (t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
+    return [lo, hi];
   }
+  // the verticals' legs' strikes from the lower and higher strike: offset 0 the lower strike for calls, the higher for puts
+  const legStrikes = (pick, [lo, hi]) => pick.legs.map((l) => (l.t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
   async function loadUnderlying(sym, plan = null) {
     const und = String(sym || '').trim().toUpperCase();
     if (!TICKER.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
@@ -1804,11 +2009,10 @@ export function initStrategies(loadScript, acct) {
   // target, and contracts with a live bid and ask. Offsets stay strictly in order; equal offsets share a
   // strike. null when no listed set keeps the shape.
   // the default strikes' width: about half an expected move (3% of the price without an IV), at least a strike step
-  function width0(all) {
-    const spot = st.spot || 0, iv = atmIv();
+  function width0(all, spot = st.spot || 0, iv = atmIv(), exp = st.exp) {
     const i0 = all.indexOf(nearest(all, spot));
     const step = all.length > 1 ? Math.abs(all[Math.min(i0 + 1, all.length - 1)] - all[Math.max(i0 - 1, 0)]) / (Math.min(i0 + 1, all.length - 1) - Math.max(i0 - 1, 0)) : 1;
-    return Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(yearsTo(st.exp), 1 / 252)) : 0.03 * spot, step);
+    return Math.max(iv ? 0.5 * spot * iv * Math.sqrt(Math.max(yearsTo(exp), 1 / 252)) : 0.03 * spot, step);
   }
   function defaultStrikes() {
     const spot = st.spot || 0;

@@ -81,9 +81,14 @@ globalThis.aaPayoff = (() => {
   // the legend group it shows and hides with (its line's)
   function cloud(xs, ys, sd, col, group) {
     const sds = Array.isArray(sd) ? sd : ys.map(() => sd);
+    return qcloud(xs, (z) => [ys.map((y, i) => y - z * sds[i]), ys.map((y, i) => y + z * sds[i])], col, group);
+  }
+  // the same cloud between any two curves at each of its standard deviations: `band(z)` -> [lower ys, upper ys] (a
+  // forecast's quantiles, which needn't be symmetric)
+  function qcloud(xs, band, col, group) {
     return Z.map((z) => {
-      const up = ys.map((y, i) => y + z * sds[i]), dn = ys.map((y, i) => y - z * sds[i]);
-      return { x: [...xs, ...[...xs].reverse()], y: [...up, ...dn.reverse()], mode: 'lines', line: { width: 0, shape: 'linear' }, fill: 'toself',
+      const [dn, up] = band(z);
+      return { x: [...xs, ...[...xs].reverse()], y: [...up, ...[...dn].reverse()], mode: 'lines', line: { width: 0, shape: 'linear' }, fill: 'toself',
         fillcolor: rgba(col, 0.06), hoverinfo: 'skip', showlegend: false, legendgroup: group };
     });
   }
@@ -281,5 +286,5 @@ globalThis.aaPayoff = (() => {
     });
     if (tips.length) plotly.restyle(el, { visible: vis }, tips);
   }
-  return { Z, bs, N, pnl, band, moveAt, thin, colors, rgba, cloud, figure, syncShade };
+  return { Z, bs, N, pnl, band, moveAt, thin, colors, rgba, cloud, qcloud, figure, syncShade };
 })();

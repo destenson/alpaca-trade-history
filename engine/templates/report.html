@@ -157,9 +157,11 @@ button.ord-edit { font: inherit; color: inherit; background: none; border: 0; pa
 a.tk:hover, a.tk:focus-visible { color: var(--series-1); border-bottom-color: currentColor; }
 a.tv { text-decoration: none; font-size: 0.85em; margin-left: 0.3em; opacity: 0.6; }
 a.tv:hover, a.tv:focus-visible { opacity: 1; }
-#tvpop { position: fixed; z-index: 60; width: 380px; height: 230px; max-width: calc(100vw - 16px); border-radius: 10px;
+#tvpop, #bbpop { position: fixed; z-index: 60; width: 380px; height: 230px; max-width: calc(100vw - 16px); border-radius: 10px;
   overflow: hidden; background: var(--surface); border: 1px solid var(--grid); box-shadow: 0 8px 28px rgba(0,0,0,.25); }
-#tvpop[hidden] { display: none; }
+#tvpop[hidden], #bbpop[hidden] { display: none; }
+/* the web app's setup chip popup (the explorer's setups list): the same frame, wide enough for its chart and lines */
+#bbpop { width: 520px; height: auto; padding: 6px 10px 8px; }
 #tvpop iframe { width: 100%; height: 100%; border: 0; display: block; }
 .tilelink { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 figure.card[id], figure.card:has(select.interp) { scroll-margin-top: var(--nav-h, 64px); }

@@ -24,6 +24,22 @@ function el(tag, attrs = {}, ...kids) {
   return e;
 }
 
+/** A chart's time axis without nights, weekends and holidays: `times` are New York wall-clock text, oldest first
+ *  ("YYYY-MM-DD HH:MM", or "YYYY-MM-DD" for daily bars: `daily`, which leaves the nights in). */
+export function timeAxis(times, daily = false) {
+  const breaks = [{ bounds: ['sat', 'mon'] }, ...(daily ? [] : [{ bounds: [16.01, 9.5], pattern: 'hour' }])];
+  if (times.length) {
+    const hol = [];
+    for (let d = times[0].slice(0, 10), end = times[times.length - 1].slice(0, 10); d < end;) {
+      const n = new Date(d + 'T12:00:00Z'); n.setUTCDate(n.getUTCDate() + 1); d = n.toISOString().slice(0, 10);
+      const wd = n.getUTCDay();
+      if (wd > 0 && wd < 6 && !isTradingDay(d)) hol.push(d);
+    }
+    if (hol.length) breaks.push({ values: hol, dvalue: 864e5 });
+  }
+  return { type: 'date', rangebreaks: breaks, hoverformat: daily ? '%a %b %-d' : '%a %b %-d, %H:%M' };
+}
+
 /** `acct`: api() (the Alpaca client), engine() (the compiled engine), call(which, req) (the backtest worker),
  *  traded() (every symbol in the trade history), explorer (the Strategy explorer, for its symbol lists). */
 export function initBacktest(acct) {
@@ -177,20 +193,6 @@ export function initBacktest(acct) {
       legend: { orientation: 'h', y: 1.02, yanchor: 'bottom', x: 0, font: { color: tok('ink-2'), size: 12 } },
       hoverlabel: { bgcolor: tok('surface'), bordercolor: tok('axis'), font: { color: tok('ink'), size: 12 } },
       ...l, xaxis: axis(l.xaxis), yaxis: axis(l.yaxis) };
-  }
-  // the time axis without nights, weekends and holidays (the charts' times are New York's, bars' closes)
-  function timeAxis(times) {
-    const breaks = [{ bounds: ['sat', 'mon'] }, { bounds: [16.01, 9.5], pattern: 'hour' }];
-    if (times.length) {
-      const hol = [];
-      for (let d = times[0].slice(0, 10), end = times[times.length - 1].slice(0, 10); d < end;) {
-        const n = new Date(d + 'T12:00:00Z'); n.setUTCDate(n.getUTCDate() + 1); d = n.toISOString().slice(0, 10);
-        const wd = n.getUTCDay();
-        if (wd > 0 && wd < 6 && !isTradingDay(d)) hol.push(d);
-      }
-      if (hol.length) breaks.push({ values: hol, dvalue: 864e5 });
-    }
-    return { type: 'date', rangebreaks: breaks, hoverformat: '%a %b %-d, %H:%M' };
   }
   const line = (y, color) => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color, width: 1, dash: 'dot' } });
   function plot(id, data, l) {
