@@ -225,8 +225,11 @@ export const feed = { mode: (() => { try { const v = localStorage.getItem(FEED_K
  *  moved at least 1σ and at least 58 of those 72 closes were on that side of their bar's MA. Near: within 0.5σ of the MA, or of a band (inside or outside it). Wide / narrow: the top /
  *  bottom 20% of the widths. Setups, in this order: a strong trend near the MA ('trend', with it); a weak trend near a
  *  band with wide bands ('revert', back to the MA); narrow bands near a band ('bounce', off the band until it breaks
- *  out). A setup is rejected when the MA's slope points against the trade, confirmed when the last bar's close moved
+ *  out). A setup is rejected when the MA has turned against the trade for a while: over the last REJECT_BARS bars it moved
+ *  at least 0.5σ against it and at least REJECT_SIDE of their closes sat on the far side of their bar's MA (a tick
+ *  against it is still flat). Confirmed when the last bar's close moved
  *  the trade's way (and, bouncing off a band, the bands aren't widening as the price pushes out: a breakout), else forming. */
+const REJECT_BARS = 18, REJECT_SIDE = 12;   // a quarter of the MA's 72 bars, two thirds of them
 export function bbCore(c, price = null) {
   const n = c.length, N = BB_N;
   if (n < N + 1) return null;
@@ -265,7 +268,13 @@ export function bbCore(c, price = null) {
   let state = null, breakout = false;
   if (setup) {
     breakout = setup === 'bounce' && widening && Math.sign(dz) === Math.sign(z);
-    state = Math.sign(dMa) === -dir ? 'rejected' : dz * dir > 0 && !breakout ? 'confirmed' : 'forming';
+    let against = false;
+    if (n >= N + REJECT_BARS) {
+      let far = 0;
+      for (let end = n - REJECT_BARS + 1; end <= n; end++) if ((c[end - 1] - at(end).m) * dir < 0) far++;
+      against = (ma - at(n - REJECT_BARS).m) * dir <= -0.5 * sd && far >= REJECT_SIDE;
+    }
+    state = against ? 'rejected' : dz * dir > 0 && !breakout ? 'confirmed' : 'forming';
   }
   return { ma, sd, lo: ma - BB_K * sd, hi: ma + BB_K * sd, price: p, z, width, pct, trend, strong, near, wide, narrow, dMa, dz, widening, setup, dir, state, breakout };
 }
@@ -305,7 +314,7 @@ export function setupName(b) {
  *  points against it); a possible breakout when the bands widen as the price pushes out. */
 export function setupState(b) {
   if (!b?.setup) return '';
-  if (b.state === 'rejected') return 'rejected: the MA slopes against it';
+  if (b.state === 'rejected') return `rejected: the MA turned against it (0.5σ over the last ${REJECT_BARS} bars, ${REJECT_SIDE} of their closes on the far side)`;
   if (b.breakout) return 'forming, possible breakout: the bands are widening as the price pushes out';
   return b.state === 'confirmed' ? 'confirmed: the last bar moved its way' : 'forming';
 }
