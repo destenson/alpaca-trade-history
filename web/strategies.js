@@ -1690,7 +1690,8 @@ export function initStrategies(loadScript, acct) {
       status(`${und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(exp)} · quotes as of ${quoteTime()}${regimeTxt(und)}`);
     };
     try {
-      const q = await loadQuotes(und, exp);
+      // the default strikes are placed with the pricing core (yearsTo), so it is loaded before the card is built
+      const [q] = await Promise.all([loadQuotes(und, exp), engineMod().then(pricingReady)]);
       if (seq !== st.loading) return;
       st.quotes = q;
       done();
