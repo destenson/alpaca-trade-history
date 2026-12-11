@@ -2204,7 +2204,11 @@ export function initStrategies(loadScript, acct) {
       }
       return tr;
     });
-    $('sLegs').replaceChildren(...rows);
+    // a strike dropdown that had the keyboard keeps it through the redraw, so the arrow keys go on stepping strikes
+    const box = $('sLegs'), act = document.activeElement;
+    const had = act?.tagName === 'SELECT' && box.contains(act) ? [...box.children].indexOf(act.closest('tr')) : -1;
+    box.replaceChildren(...rows);
+    if (had >= 0) rows[had]?.querySelector('select')?.focus({ preventScroll: true });
   }
   // a contract's last trade: price · when (weekday and time this week, else the date)
   function lastTxt(x) {
