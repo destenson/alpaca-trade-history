@@ -250,6 +250,12 @@ function note(text) {
 // ----------------------------------------------------------------------- Alpaca client
 const closedSeen = new Map();   // dataKey -> the last closed-orders download {at, from, list}
 const OPTION_ROOTS = new Map();     // underlying -> its contracts' roots, when the explorer has listed them (fetchChain)
+// Option quotes are asked for from OPRA by name: with no feed named, Alpaca answers an account without OPRA from the
+// indicative feed without saying so. false once OPRA refused (403), so the page asks the indicative feed directly after that.
+let opraOk = null;
+const optionFeeds = () => (opraOk === false ? ['indicative'] : ['opra', 'indicative']);
+const opraRefused = (e) => { if (e?.status === 403) opraOk = false; };
+const opraAnswered = (feed) => { if (feed === 'opra') opraOk = true; };
 
 class Alpaca {
   constructor({ key, secret, env }) {
@@ -509,14 +515,24 @@ class Alpaca {
     for (let i = 0; i < symbols.length; i += 100) {
       const syms = symbols.slice(i, i + 100).join(',');
       let r;
-      try { r = await this.get(`${DATA}/v1beta1/options/snapshots`, { symbols: syms }); }
-      catch (e) {
-        try { r = await this.get(`${DATA}/v1beta1/options/snapshots`, { symbols: syms, feed: 'indicative' }); }
-        catch (_) { continue; }
+      for (const feed of optionFeeds()) {
+        try { r = await this.get(`${DATA}/v1beta1/options/snapshots`, { symbols: syms, feed }); opraAnswered(feed); break; }
+        catch (e) { if (feed === 'opra') opraRefused(e); }
       }
+      if (!r) continue;
       Object.assign(out, r.snapshots || {});
     }
     return out;
+  }
+
+  // The option quotes' feed ('opra' or 'indicative'): known once any option quote was downloaded this page load,
+  // else asked once with `sample` (an option contract); null when it can't be told.
+  async optionFeed(sample) {
+    if (opraOk === null && sample) {
+      try { await this.get(`${DATA}/v1beta1/options/snapshots`, { symbols: sample, feed: 'opra' }); opraOk = true; }
+      catch (e) { opraRefused(e); }
+    }
+    return opraOk === null ? null : opraOk ? 'opra' : 'indicative';
   }
 
   // Raw stock snapshots (latest trade with time/size/conditions + daily bar). `feed` 'overnight' needs a
@@ -556,7 +572,7 @@ class Alpaca {
   }
 
   // One expiration's option chain snapshots (`range`: {gte, lte} strikes, optional), through the shared cache
-  // (data.js): {rows: {contract: snapshot}, feed: undefined (OPRA) or 'indicative'}. The account's own feed when it
+  // (data.js): {rows: {contract: snapshot}, feed: 'opra' or 'indicative'}. The account's own feed when it
   // has one, else the indicative feed; throws when neither answers.
   optionChain(und, exp, range = null) {
     return data.optionChain(this, und, exp, range, () => this.fetchChain(und, { expiration_date: exp, strike_price_gte: range?.gte, strike_price_lte: range?.lte }));
@@ -570,7 +586,7 @@ class Alpaca {
   setOptionRoots(und, roots) { const r = [...roots].sort(); if (r.length) OPTION_ROOTS.set(und, r); }
   async fetchChain(und, query) {
     let err;
-    for (const feed of [undefined, 'indicative']) {
+    for (const feed of optionFeeds()) {
       try {
         const rows = {};
         for (const root of OPTION_ROOTS.get(und) || [und]) {
@@ -582,8 +598,9 @@ class Alpaca {
             params.page_token = r.next_page_token;
           }
         }
+        opraAnswered(feed);
         return { rows, feed };
-      } catch (e) { err = e; }
+      } catch (e) { err = e; if (feed === 'opra') opraRefused(e); }
     }
     throw err;
   }
@@ -890,7 +907,9 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
         Object.assign(option_snapshots, await api.optionSnapshots(need));
       }
     }
-    return { clock, final, option_snapshots };
+    // the Orders tab marks mid and natural prices from Alpaca's indicative feed "(ind)"
+    const option_feed = openOpts.length ? await api.optionFeed(openOpts[0]) ?? prev?.option_feed ?? null : null;
+    return { clock, final, option_snapshots, option_feed };
   };
   // stock order symbols with no price history (never traded), for the Orders tab's Price now
   const orderStocks = orders.filter((o) => o.symbol && !OCC.test(o.symbol) && !(o.legs || []).some((l) => OCC.test(l.symbol || '')) && !bars[o.symbol]).map((o) => o.symbol);
@@ -924,8 +943,8 @@ async function fetchSnapshots(api, positions, orders, unds, bars, prev) {
     }
     return { prices, stock_snapshots };
   };
-  const [{ clock, final, option_snapshots }, { prices, stock_snapshots }] = await Promise.all([options(), stocks()]);
-  const out = { option_snapshots, prices, clock, stock_snapshots, last_trades: null, option_quotes_final: final || closingQuotesFrom(clock, Date.now(), 15, optUnds),
+  const [{ clock, final, option_snapshots, option_feed }, { prices, stock_snapshots }] = await Promise.all([options(), stocks()]);
+  const out = { option_snapshots, option_feed, prices, clock, stock_snapshots, last_trades: null, option_quotes_final: final || closingQuotesFrom(clock, Date.now(), 15, optUnds),
     stocks_quiet_at: quiet ? quiet.stocks_quiet_at : !stockSessionLive(new Date(now - 5 * 6e4)) && !stockSessionLive(new Date(now)) ? now : null };
   [out.last_trades] = await Promise.all([lastTradeData(api, clock, openOpts, prev, option_snapshots), addDayRanges(api, out, prev, rpUnds)]);
   return out;
@@ -1001,6 +1020,7 @@ async function fetchBundle(creds, benchmarks, force = false) {
         step(`Loading quotes and Greeks for ${newOpts.length} option contracts…`);
         Object.assign(b.option_snapshots, await api.optionSnapshots(newOpts));
       }
+      if (allOpts.length) b.option_feed = await api.optionFeed(allOpts[0]) ?? b.option_feed ?? null;
       b.option_quotes_final = final || closingQuotesFrom(b.clock, Date.now(), 15, optUnds);
       const rpUnds = [...new Set([...orderOptionSymbols(orders)].map((s) => OCC.exec(s)[1]))];
       const newUnds = rpUnds.filter((u) => !(b.stock_snapshots?.default || {})[u]);
@@ -1388,7 +1408,7 @@ let liveBusy = false;
 let lastLiveAt = 0;
 // The bundle as JSON: the history part (activities, bars, equity history...) only changes on a full
 // refresh, so its text is kept and the live part (positions, orders, quotes, clock) is spliced in.
-const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'stock_snapshots', 'prices', 'clock', 'last_trades', 'day_range'];
+const LIVE_KEYS = ['positions', 'orders', 'option_snapshots', 'option_feed', 'stock_snapshots', 'prices', 'clock', 'last_trades', 'day_range'];
 let histJson = { acts: null, bars: null, text: '' };
 function bundleJson(b) {
   if (histJson.acts !== b.activities || histJson.bars !== b.bars) {

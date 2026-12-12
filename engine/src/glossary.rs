@@ -80,6 +80,8 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "Limit" => "Your limit price per spread: debit you'd pay or credit you'd receive.",
         "Mid (quoted)" => "Midpoint of the legs' last bid/ask quotes (frozen while the market is closed).",
         "Natural" => "The price if you paid the ask on buys and took the bid on sells: the 'fill now' price.",
+        "Mid (ind)" => "Midpoint of the legs' last bid/ask from Alpaca's indicative feed: an estimate of the quotes that runs 15 minutes late, not the exchanges' real bid/ask (frozen while the market is closed). It can cross your limit without your order filling.",
+        "Natural (ind)" => "Paying the ask on buys and taking the bid on sells, at the bid/ask from Alpaca's indicative feed: an estimate of the quotes that runs 15 minutes late, not the exchanges' real bid/ask. It can cross your limit without your order filling.",
         "Edge vs mid" => "Dollars your limit is better (blue) or worse (red) than the mid. Blue: better price, less likely to fill.",
         "Edge vs model" => "Dollars your limit is better (blue) or worse (red) than the model value (the legs' Black-Scholes values from their last trades in the latest session, added up). Blue: better price, less likely to fill.",
         "Est. at open" => "Model value of the spread at the next open, at the price for estimates (see the re-pricing card).",

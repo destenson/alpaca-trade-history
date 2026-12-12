@@ -165,6 +165,11 @@ fn with_basis(c: Cell, basis: f64, scale: f64, profit: bool) -> Cell {
     }
 }
 
+/// The Mid and Natural columns' headers: marked "(ind)" when the quotes are from Alpaca's indicative feed.
+fn quote_cols(a: &crate::analysis::Analysis) -> (&'static str, &'static str) {
+    if a.bundle.option_indicative { ("Mid (ind)", "Natural (ind)") } else { ("Mid (quoted)", "Natural") }
+}
+
 fn name(o: &PendingOrder) -> String {
     match o.expiry {
         Some(e) => format!("{} {} {}", o.underlying, o.strategy, e.format("%m/%d")),
@@ -341,13 +346,14 @@ impl<'a> Report<'a> {
             None => Cell::s("–"),
         };
         let edge_col = format!("Edge vs {}", ep);
-        let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", "Mid (quoted)", "Natural", &edge_col, est_col, "Edge vs est.", "Margin required", "TIF", "Placed"])
+        let (mid_col, nat_col) = quote_cols(a);
+        let mut entry = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "DTE", "Limit", mid_col, nat_col, &edge_col, est_col, "Edge vs est.", "Margin required", "TIF", "Placed"])
             .f("Margin required", super::fm(false, 2))
             .tip("Margin required", "What this order would require under Reg T at the close of the session it fills in: its bought legs that open positions in full (long options have no loan value), at the price each would fill at when the order fills at your limit (each leg starts at its mid, and the gap to your limit is shared out in proportion to each leg's bid/ask spread). These add up to the Overview tab's Reg T for open orders.")
             .f(&edge_col, super::fm(true, 2))
             .f("Edge vs est.", super::fm(true, 2))
             .priced(self.priced_cols(&[&edge_col, est_col, "Edge vs est."]));
-        let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", "Natural", "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])
+        let mut payoff = Tbl::new(&["#", "Underlying", "Strategy", "Legs", "Expires", "Limit", nat_col, "Max profit", "Max loss", "Reward/risk", "Profit zone", "Prob. profit", "Fill", "Exp. profit"])
             .f("Max profit", super::flim())
             .f("Max loss", super::flim_loss())
             .f("Reward/risk", |c: &Cell| rr_text(c.f(), 2))
@@ -767,10 +773,12 @@ impl<'a> Report<'a> {
             label = format!("#{} {} @ {}", k, name(o), px(o.net, o.net_is_estimate));
             cur = o.curves.clone().unwrap();
             stats = format!(
-                "{} · limit {} (quoted mid {}, natural {}) · max profit {} · max loss {} · reward/risk {} · profit zone {}{}",
+                "{} · limit {} ({} {}, {} {}) · max profit {} · max loss {} · reward/risk {} · profit zone {}{}",
                 o.legs_label(),
                 order_btn(o, o.net, None, o.net_is_estimate),
+                if a.bundle.option_indicative { "mid (ind)" } else { "quoted mid" },
                 order_btn(o, o.mid_now, o.mid_now, false),
+                if a.bundle.option_indicative { "natural (ind)" } else { "natural" },
                 order_btn(o, o.natural, o.natural, false),
                 lim(o.max_gain),
                 super::lim_loss(o.max_loss),
@@ -1259,7 +1267,8 @@ impl<'a> Report<'a> {
         O::evaluate(&mut allo, &a.ledger, &a.open_positions, &a.bundle.option_snapshots, &|u| spot_from(a, u), &self.now, market.as_ref());
         let pos_of = |sym: &str| a.open_positions.iter().find(|p| p.symbol == sym && p.qty != 0.0);
         let bands = self.position_bands();
-        let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", "Mid (quoted)", "Natural", "Cost basis", "Unrealized", "P&L at natural", "P&L if filled"])
+        let (mid_col, nat_col) = quote_cols(a);
+        let mut tb = Tbl::new(&["#", "Underlying", "Legs", "Order", "Limit", mid_col, nat_col, "Cost basis", "Unrealized", "P&L at natural", "P&L if filled"])
             .priced(self.priced_cols(&["Unrealized"]))
             .f("Cost basis", super::fm(false, 2))
             .f("Unrealized", super::fm(true, 2))

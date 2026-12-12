@@ -29,6 +29,9 @@ pub struct Bundle {
     pub trend_bars: Value,
     pub prices: IndexMap<String, f64>,
     pub option_snapshots: Value,
+    /// the option quotes are from Alpaca's indicative feed (an estimate, 15 minutes late), not OPRA: the Orders tab
+    /// marks their mid and natural prices "(ind)"
+    pub option_indicative: bool,
     pub orders: Vec<Value>,
     pub stock_snapshots: Value,
     pub clock: Option<Value>,

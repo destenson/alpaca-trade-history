@@ -67,6 +67,7 @@ pub fn bundle_from_json(d: &Value) -> Bundle {
         trend_bars: obj_or_empty("trend_bars"),
         prices,
         option_snapshots: obj_or_empty("option_snapshots"),
+        option_indicative: d.get("option_feed").and_then(|v| v.as_str()) == Some("indicative"),
         orders: arr("orders"),
         stock_snapshots: obj_or_empty("stock_snapshots"),
         clock: opt("clock"),

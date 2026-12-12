@@ -823,6 +823,11 @@ export function initStrategies(loadScript, acct) {
     }
     return q;
   }
+  // Alpaca's indicative feed (an account without OPRA): its bid and ask are Alpaca's estimate, so a mid or natural
+  // price built from them is marked "(ind)"
+  const indicative = () => st.feed === 'indicative';
+  const IND_TIP = "(ind): from Alpaca's indicative feed, an estimate of the bid and ask that runs 15 minutes late, not the exchanges' real quotes. It can cross your limit without your order filling.";
+  const indName = (name) => (indicative() && (name === 'mid' || name === 'natural') ? `${name} (ind)` : name);
   // latest quotes for the given contracts, merged into st.quotes (same feed as the chain)
   async function loadLatest(syms) {
     const api = acct.api();
@@ -2376,9 +2381,10 @@ export function initStrategies(loadScript, acct) {
     // what it can cost): usually a very wide or stale quote
     const hopeless = cols.filter((x) => !x.pos && x.s && x.s.maxP !== null && x.s.maxP <= 0.5);
     $('sStats').replaceChildren(...(!rows.length ? [] : [el('table', { class: 'sstat' },
-      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.hl ? ' lim' : ''), text: x.name,
+      el('thead', {}, el('tr', {}, el('th', { text: 'At expiration, filled at' }), ...cols.map((x) => el('th', { class: 'num' + (x.hl ? ' lim' : ''), text: indName(x.name),
         // a limit still following the entry price (nobody set it) moves with the header's Pricing
-        ...(x.hl && !x.pos && st.limit !== null && st.limit === st.limitAuto ? { title: "Your limit follows the entry price. Depends on the header's Pricing: switching Mid / Model changes it." } : {}) })))),
+        ...(x.hl && !x.pos && st.limit !== null && st.limit === st.limitAuto ? { title: "Your limit follows the entry price. Depends on the header's Pricing: switching Mid / Model changes it." }
+          : indName(x.name) !== x.name ? { title: IND_TIP } : {}) })))),
       el('tbody', {}, ...rows.map(([k, vs, cls]) => el('tr', {}, el('th', { text: k }),
         ...vs.map((v, i) => el('td', { class: 'num' + (cls && v !== 'none' && v !== '–' ? ' ' + cls : '') + (cols[i].hl ? ' lim' : ''), text: v })))))),
     ]));
@@ -2573,6 +2579,7 @@ export function initStrategies(loadScript, acct) {
     if (!st.chain || n.mid === null || n.nat === null || n.far === null || !plotly) { live.hidden = true; return; }
     live.hidden = false;
     $('sLiveStat').textContent = liveStats(n);
+    $('sLiveStat').title = indicative() ? IND_TIP : '';
     if (dragging) return;     // don't redraw under the pointer
     const d = dirOf(n), u = unitOf(), v = (x) => d * x / u;
     // one sample (always, while the market is closed: nothing new comes in) is drawn as a flat line over 15 seconds
@@ -2589,8 +2596,8 @@ export function initStrategies(loadScript, acct) {
     const word = d > 0 ? 'debit' : 'credit';
     const step = { shape: 'hv', width: 1.5 };
     const data = [
-      { x: xs, y: h.map((p) => v(p.nat)), mode: 'lines', name: `Natural (fills now)`, line: { ...step, color: c.s2, dash: 'dash' }, hovertemplate: '%{y:$.2f}<extra>natural</extra>' },
-      { x: xs, y: h.map((p) => v(p.mid)), mode: 'lines', name: 'Mid', line: { ...step, color: c.accent, width: 2.5 }, hovertemplate: '%{y:$.2f}<extra>mid</extra>' },
+      { x: xs, y: h.map((p) => v(p.nat)), mode: 'lines', name: indicative() ? 'Natural (ind)' : `Natural (fills now)`, line: { ...step, color: c.s2, dash: 'dash' }, hovertemplate: `%{y:$.2f}<extra>${indName('natural')}</extra>` },
+      { x: xs, y: h.map((p) => v(p.mid)), mode: 'lines', name: indicative() ? 'Mid (ind)' : 'Mid', line: { ...step, color: c.accent, width: 2.5 }, hovertemplate: `%{y:$.2f}<extra>${indName('mid')}</extra>` },
       { x: xs, y: h.map((p) => v(p.far)), mode: 'lines', name: 'Far side', line: { ...step, color: c.muted, dash: 'dot' }, hovertemplate: '%{y:$.2f}<extra>far side</extra>' },
     ];
     if (km.length) {
