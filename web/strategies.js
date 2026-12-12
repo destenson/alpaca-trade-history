@@ -841,6 +841,33 @@ export function initStrategies(loadScript, acct) {
       if (until) closedQuotes.set(sym, { until, bid, ask, t: q?.t || null });
     }
   }
+  // An index (VIX, SPX) has no stock price at Alpaca: its price is implied by each expiration's own quotes, by
+  // put-call parity (call less put, plus the strike discounted at the engine's rate) at the strikes where the
+  // call and put mids are closest, which for VIX is the future that expiration settles against. Null without a
+  // strike quoted on both sides.
+  function impliedSpot(e, q, exp) {
+    const T = yearsTo(exp);
+    if (!e || !(T >= 0)) return null;
+    const mid = (sym) => { const x = q[sym]; return x?.bid > 0 && x?.ask > 0 ? (x.bid + x.ask) / 2 : null; };
+    const pts = [];
+    for (const [k, c] of e.C) {
+      const cm = mid(c), pm = e.P.has(k) ? mid(e.P.get(k)) : null;
+      if (cm === null || pm === null) continue;
+      const kd = k - (bs(k, k, T, 0.3, 'C') - bs(k, k, T, 0.3, 'P'));     // the strike discounted, as the model discounts it
+      if (Number.isFinite(kd)) pts.push([Math.abs(cm - pm), cm - pm + kd]);
+    }
+    if (!pts.length) return null;
+    const near = pts.sort((a, b) => a[0] - b[0]).slice(0, 3).map((x) => x[1]).sort((a, b) => a - b);
+    const v = near[Math.floor(near.length / 2)];
+    return v > 0 ? v : null;
+  }
+  // An index has no minute bars either: its model values solve each contract's last trade at the implied price,
+  // in the session of the expiration's latest trade (in place of loadMinuteBars' answer for modelExp)
+  function flatBars(q, spot) {
+    let last = null;
+    for (const x of Object.values(q)) { const t = Date.parse(x?.last?.t || ''); if (Number.isFinite(t) && (last === null || t > last)) last = t; }
+    return last === null || !(spot > 0) ? null : { und: st.und, session: nyDay(last), bars: [[0, spot]], flat: true };
+  }
   // the stock's latest print on any feed, after-hours and overnight included (the overnight feed comes back
   // empty without a subscription for it); the usual price when there's none
   let lastSnap = null;      // the stock snapshot (default feed) loadSpot got last
@@ -1829,7 +1856,11 @@ export function initStrategies(loadScript, acct) {
     if (exp !== st.exp) {
       const seq = ++st.loading;
       status(`Loading ${st.und} quotes for ${expLabel(exp)}…`);
-      try { st.quotes = await withModel(exp, await loadQuotes(st.und, exp)); } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
+      try {
+        const q = await loadQuotes(st.und, exp);
+        if (st.implied) st.spot = impliedSpot(st.chain[exp], q, exp) || st.spot;
+        st.quotes = await withModel(exp, q);
+      } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
       if (seq !== st.loading) return;
       st.exp = exp; $('sExp').value = exp;
       status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}`);
@@ -1936,6 +1967,7 @@ export function initStrategies(loadScript, acct) {
       if (!exps.length) { status(`Alpaca lists no option contracts for ${und}.`, true); return; }
       if (st.order && st.order.x.und !== und) stopEditing();
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null; st.ready = null;
+      st.implied = !(spot > 0);       // an index: its price comes from each expiration's quotes (impliedSpot)
       if (st.mb?.und !== und) st.mb = null;
       acct.want?.({ stocks: [und] });
       renderBands();
@@ -1965,6 +1997,7 @@ export function initStrategies(loadScript, acct) {
     let mb = null;
     try { st.closed = (await acct.api().clock())?.is_open === false; } catch (_) { /* unknown: keep what we had */ }
     try { mb = await loadMinuteBars(st.und); } catch (_) { /* no model values */ }
+    if (st.implied && !mb?.bars?.length) mb = flatBars(q, st.spot);
     if (st.chain?.[exp] && st.spot) {
       await pricingReady(await engineMod());
       modelExp(st.chain[exp], q, st.spot, mb);
@@ -1990,6 +2023,7 @@ export function initStrategies(loadScript, acct) {
       const [q] = await Promise.all([loadQuotes(und, exp), engineMod().then(pricingReady)]);
       if (seq !== st.loading) return;
       st.quotes = q;
+      if (st.implied) st.spot = impliedSpot(st.chain[exp], q, exp) || st.spot;
       done();
       renderBands();
       build(reset);
@@ -2946,7 +2980,9 @@ export function initStrategies(loadScript, acct) {
     const rows = [];
     for (const exp of inp.exps) {
       const quotes = sc.qcache[inp.und + exp];
-      if (quotes && st.chain[exp]) rows.push(...scanExp(exp, quotes, inp.spot, inp.closed, inp.rv));
+      if (!quotes || !st.chain[exp]) continue;
+      const spot = st.implied ? impliedSpot(st.chain[exp], quotes, exp) || inp.spot : inp.spot;     // an index: as the scan priced it
+      rows.push(...scanExp(exp, quotes, spot, inp.closed, inp.rv));
     }
     finishScan(rows, inp);
   }
@@ -2982,6 +3018,7 @@ export function initStrategies(loadScript, acct) {
         const quotes = await loadQuotes(und, exp, chains[exp]);
         sc.qcache[und + exp] = quotes;
         if (run !== sc.run) return;
+        if (st.implied) { spot = impliedSpot(st.chain[exp], quotes, exp) || spot; mb = flatBars(quotes, spot); }
         modelExp(st.chain[exp], quotes, spot, mb);
         await loadPaceBars(und);
         await kfExp(await engineMod(), st.chain[exp], quotes, spot, und, Date.now(), acct.api());
@@ -3255,8 +3292,10 @@ export function initStrategies(loadScript, acct) {
         for (const exp of inp.exps) {
           const quotes = sc.qcache[inp.und + exp];
           if (!quotes || !st.chain[exp]) continue;
-          modelExp(st.chain[exp], quotes, inp.spot, inp.mb);
-          await kfExp(mod, st.chain[exp], quotes, inp.spot, inp.und, Date.now(), acct.api());
+          // (an index: each expiration at its own implied price, as the scan priced it)
+          const spot = st.implied ? impliedSpot(st.chain[exp], quotes, exp) || inp.spot : inp.spot;
+          modelExp(st.chain[exp], quotes, spot, st.implied ? flatBars(quotes, spot) : inp.mb);
+          await kfExp(mod, st.chain[exp], quotes, spot, inp.und, Date.now(), acct.api());
         }
       }
       if (useModel(sc.inputs?.closed)) repriceScan();
