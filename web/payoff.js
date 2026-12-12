@@ -156,7 +156,7 @@ globalThis.aaPayoff = (() => {
    *    whole and group (the Options tab's whole position and each strategy in it), close (a closing order's P&L)
    *  points: [{name, x, y, hover}] marked spots on a 'close' line (where it fills); mark: {x, y} the estimated P&L
    *  at the current price; be: the breakevens (default: where the main curve crosses zero)
-   *  spot, spotText: the current price and its label; dayRange: [lo, hi], the last day's range; bands: {ma, lo, hi, name, tf, k} or a list of them,
+   *  spot, spotText: the current price and its label; close: {x, text, name}, an index's latest daily close; dayRange: [lo, hi], the last day's range; bands: {ma, lo, hi, name, tf, k} or a list of them,
  *    moving averages and their Bollinger bands
    *  xc: [{qs, when: 'exp' | 'open'}]: where the stock may be at expiration / at the next open (quantiles of its log
    *    move from spot), shaded across prices
@@ -249,6 +249,10 @@ globalThis.aaPayoff = (() => {
       shapes.push(ln(bb.ma, say(bb.ma, `${tag}MA ${usd(bb.ma)}`), true, 'dash'), ln(bb.lo, say(bb.lo, `${tag}lower ${usd(bb.lo)}`), false, 'dot'),
         ln(bb.hi, say(bb.hi, `${tag}upper ${usd(bb.hi)}`), false, 'dot'));
     });
+    // an index's latest daily close (the explorer: its price is implied by its options), a dotted line in the legend
+    if (spec.close?.x > 0) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: spec.close.x, x1: spec.close.x, y0: 0, y1: 1, editable: false,
+      showlegend: true, name: spec.close.name, line: { color: c.ink2, width: 1.5, dash: 'dot' },
+      label: { text: spec.close.text, textangle: 0, textposition: 'end', xanchor: 'left', yanchor: 'top', font: { size: 11, color: c.ink2 } } });
     if (spec.spot > 0) shapes.push({ type: 'line', xref: 'x', yref: 'paper', x0: spec.spot, x1: spec.spot, y0: 0, y1: 1, editable: false, line: { color: c.ink2, width: 1, dash: 'dash' } });
     const legShapes = [];
     const tag = (l) => `${l.r > 0 ? '+' : '−'}${Math.abs(l.r) > 1 ? Math.abs(l.r) + '×' : ''}${l.k}${l.t}`;

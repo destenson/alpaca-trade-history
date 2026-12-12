@@ -13,6 +13,9 @@ site/
   factors.json                       <- Fama and French's daily 3- and 5-factor returns from Kenneth French's data
                                         library, for the header's Model at 3-factor and 5-factor (best effort, the same
                                         way as active.json)
+  indices.json                       <- the latest daily close of each index Alpaca lists options on (SPX, XSP, VIX, DJX),
+                                        from Yahoo Finance's chart API, shown in the Strategy explorer beside the price
+                                        their options imply (best effort, the same way as active.json)
 
 <build> is a hash of everything deployed, so every deployment has new file names: browsers can't serve a
 stale cached copy, and the running page can tell (via manifest.json) that a newer version is live.
@@ -27,10 +30,13 @@ import shutil
 import time
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 import zipfile
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 root = Path(__file__).resolve().parents[1]
 out = Path(sys.argv[1] if len(sys.argv) > 1 else root / "site").resolve()
@@ -145,6 +151,36 @@ def fama_french():
 factors = fama_french() or deployed("factors.json", "Fama-French factors", lambda d: isinstance(d.get("ff3"), list) and d["ff3"])
 if factors:
     (out / "factors.json").write_text(json.dumps(factors, separators=(",", ":")))
+
+# The indexes Alpaca lists options on, by their symbol on Yahoo Finance's chart API
+INDEXES = {"SPX": "^SPX", "XSP": "^XSP", "VIX": "^VIX", "DJX": "^DJX"}
+
+
+def index_closes():
+    """Each index's latest daily close from Yahoo Finance's chart API: Alpaca has no price for an index, and the
+    explorer shows this next to the price its options imply. {"date", "closes": {symbol: {"date", "close"}}}, or
+    None when Yahoo can't be reached; an index it doesn't answer for is left out."""
+    closes = {}
+    for sym, ysym in INDEXES.items():
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ysym)}?range=10d&interval=1d"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30) as r:
+                res = json.load(r)["chart"]["result"][0]
+            tz = ZoneInfo(res["meta"].get("exchangeTimezoneName") or "America/New_York")
+            # the latest day with a close (the day itself in the exchange's own time zone)
+            rows = [(t, c) for t, c in zip(res["timestamp"], res["indicators"]["quote"][0]["close"]) if isinstance(c, (int, float)) and c > 0]
+            t, c = rows[-1]
+            closes[sym] = {"date": datetime.fromtimestamp(t, tz).date().isoformat(), "close": round(c, 2)}
+        except Exception as e:  # noqa: BLE001 - that index is just left out
+            print(f"index close {sym}: not included ({e})")
+    if not closes:
+        return None
+    return {"date": max(x["date"] for x in closes.values()), "closes": closes}
+
+
+indexes = index_closes() or deployed("indices.json", "index closes", lambda d: isinstance(d.get("closes"), dict) and d["closes"])
+if indexes:
+    (out / "indices.json").write_text(json.dumps(indexes))
 h = hashlib.sha256()
 for f in sorted([p for p in out.rglob("*") if p.is_file()] + [wasm]):
     h.update(f.name.encode())

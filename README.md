@@ -41,6 +41,8 @@ P/L-at-expiration chart can be dragged and snap to listed strikes. Max profit an
 reward/risk are shown both at the mid and at the natural price (pay the ask, take the bid). A checkbox adds
 your open position in that name to the chart, kept separate from the new trade.
 
+Index options (VIX, SPX, XSP, DJX) load like any symbol; their weekly roots (VIXW, SPXW, SPXO, DJXW) load and count as their index. Alpaca has no price for an index, so each expiration's price is implied by its own quotes (put-call parity at the strikes where the call and put mids are closest; for VIX, the future that expiration settles against), and the model values solve each contract's last trade at that price. The status line marks it **(implied)** and shows the index's latest daily close beside it, which the chart marks with a dotted line; the closes come from Yahoo Finance with each deployment (`indices.json`).
+
 Under the chart, the live price panel downloads the chosen contracts' quotes every 15 seconds while the tab
 is open and the market is open (it stays still while the market is closed) and plots the strategy's natural, mid and far-side price over time, with the bid/ask spread and how
 much the mid has moved in the last minute. Your limit price follows the mid until you type one or drag the

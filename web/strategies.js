@@ -873,6 +873,17 @@ export function initStrategies(loadScript, acct) {
     for (const x of Object.values(q)) { const t = Date.parse(x?.last?.t || ''); if (Number.isFinite(t) && (last === null || t > last)) last = t; }
     return last === null || !(spot > 0) ? null : { und: st.und, session: nyDay(last), bars: [[0, spot]], flat: true };
   }
+  // An index's latest daily close (indices.json, saved with each deployment), shown beside its implied price
+  let indexList;
+  async function indexClose(und) {
+    indexList ||= fetch('indices.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const c = (await indexList)?.closes?.[und];
+    return c?.close > 0 && /^\d{4}-\d{2}-\d{2}$/.test(c.date || '') ? c : null;
+  }
+  const closeDay = (c) => new Date(c.date + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' });
+  // the price in the status line: an index's says it's implied, with its latest close
+  const priceTxt = () => (!st.spot ? '' : !st.implied ? usd(st.spot)
+    : `${usd(st.spot)} (implied)${st.close ? ` · close ${usd(st.close.close)} ${closeDay(st.close)}` : ''}`);
   // the stock's latest print on any feed, after-hours and overnight included (the overnight feed comes back
   // empty without a subscription for it); the usual price when there's none
   let lastSnap = null;      // the stock snapshot (default feed) loadSpot got last
@@ -1868,7 +1879,7 @@ export function initStrategies(loadScript, acct) {
       } catch (e) { if (seq === st.loading) status(`Could not load quotes: ${e.message || e}`, true); return; }
       if (seq !== st.loading) return;
       st.exp = exp; $('sExp').value = exp;
-      status(`${st.und} ${st.spot ? usd(st.spot) : ''} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}`);
+      status(`${st.und} ${priceTxt()} · quotes for ${expLabel(exp)} as of ${quoteTime()}${regimeTxt(st.und)}`);
     }
     const m = matchStrategy(x.legs);
     if (!m) { status('This position mixes shares with options in a way the builder can\'t show.', true); return; }
@@ -1973,6 +1984,8 @@ export function initStrategies(loadScript, acct) {
       if (st.order && st.order.x.und !== und) stopEditing();
       st.und = und; st.chain = chain; st.spot = spot; st.quotes = {}; st.range = null; st.ready = null;
       st.implied = !(spot > 0);       // an index: its price comes from each expiration's quotes (impliedSpot)
+      st.close = st.implied ? await indexClose(und) : null;
+      if (seq !== st.loading) return;
       if (st.mb?.und !== und) st.mb = null;
       acct.want?.({ stocks: [und] });
       renderBands();
@@ -2021,7 +2034,7 @@ export function initStrategies(loadScript, acct) {
     status(`Loading ${und} quotes for ${expLabel(exp)}…`);
     const done = () => {
       const n = Object.values(st.quotes).filter((x) => x.bid != null || x.ask != null).length;
-      status(`${und} ${st.spot ? usd(st.spot) : ''} · ${n} contracts with quotes on ${expLabel(exp)} · quotes as of ${quoteTime()}${regimeTxt(und)}`);
+      status(`${und} ${priceTxt()} · ${n} contracts with quotes on ${expLabel(exp)} · quotes as of ${quoteTime()}${regimeTxt(und)}`);
     };
     try {
       // the default strikes are placed with the pricing core (yearsTo), so it is loaded before the card is built
@@ -2434,7 +2447,7 @@ export function initStrategies(loadScript, acct) {
     chart.hidden = false; $('sChartMsg').hidden = true;
     const ks = st.legs.filter((l) => l.t !== 'S').map((l) => l.strike);
     const s0 = analyze(w.legs, w.c);
-    const pts = [st.spot || ks[0], ...ks, ...s0.be].filter((v) => v > 0);
+    const pts = [st.spot || ks[0], ...ks, ...s0.be, st.close?.close].filter((v) => v > 0);
     let lo = Math.min(...pts), hi = Math.max(...pts);
     const pad = Math.max((hi - lo) * 0.6, (st.spot || hi) * 0.08);
     lo = Math.max(0, lo - pad); hi += pad;
@@ -2487,7 +2500,8 @@ export function initStrategies(loadScript, acct) {
     // the shift handle: on the solid P/L line, midway between the outer strikes
     const sx = (Math.min(...ks) + Math.max(...ks)) / 2, fill = at.lim || at.mid;
     const shift = ks.length && fill ? { x: sx, y: pnlAt(fill.legs, sx, fill.c) } : null;
-    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, shift, spot: st.spot, spotText: st.spot ? `spot ${usd(st.spot)}` : '', dayRange: st.range, bands: bandsOf(st.und), xc,
+    const fig = Payoff.figure({ x: xs, range: [lo, hi], lines, mark, be: s0.be, shift, spot: st.spot, spotText: st.spot ? `${st.implied ? 'implied' : 'spot'} ${usd(st.spot)}` : '',
+      close: st.close ? { x: st.close.close, text: `close ${usd(st.close.close)}`, name: `Last close ${usd(st.close.close)} (${closeDay(st.close)})` } : null, dayRange: st.range, bands: bandsOf(st.und), xc,
       strikes: st.legs.map((l, i) => (l.t === 'S' ? null : { k: l.strike, r: l.r, t: l.t, i })).filter(Boolean), editable: true,
       xTitle: `${st.und} price at expiration (${expLabel(st.exp)})`, yTitle: `Profit / loss ($, quantity ${st.qty})` });
     const { data, layout } = fig;
