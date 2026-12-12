@@ -16,6 +16,10 @@ const PLOTLY_CDN = 'https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotl
 const PLOTLY_SRI = 'sha384-cCVCZkAjYNxaYKbM8lsArLznDF/SvMFr1jcZrvOpSTCa0W40ZAdLzHCEulnUa5i7';
 const PICK_KEY = 'alpaca-analyzer.strategies.pick';
 const TICKER = /^[A-Z][A-Z0-9.]{0,9}$/;
+// Index options' other roots, by their underlying (Alpaca's Index Options page): a contract, a held position or a
+// typed symbol under one of them belongs to the index. Roots seen in a contract list are added (loadContracts).
+const ROOT_UND = new Map([['SPXW', 'SPX'], ['SPXO', 'SPX'], ['VIXW', 'VIX'], ['DJXW', 'DJX']]);
+const undOf = (root) => ROOT_UND.get(root) || root;
 const OCC = /^([A-Z0-9.]{1,6}?)(\d{6})([CP])(\d{8})$/;
 const Payoff = globalThis.aaPayoff;     // the shared payoff chart (payoff.js)
 
@@ -749,6 +753,7 @@ export function initStrategies(loadScript, acct) {
     // the roots its chain is downloaded by (VIX's weeklies are VIXW contracts)
     const roots = new Set();
     for (const e of Object.values(byExp)) for (const m of [e.C, e.P]) for (const sym of m.values()) roots.add(OCC.exec(sym)[1]);
+    for (const r of roots) if (r !== und) ROOT_UND.set(r, und);
     acct.api()?.setOptionRoots(und, roots);
     return byExp;
   }
@@ -1136,7 +1141,7 @@ export function initStrategies(loadScript, acct) {
     const out = new Set();
     for (const p of acct.positions() || []) {
       const m = OCC.exec(p.symbol || '');
-      if (m) { out.add(m[1]); hasOpts.set(m[1], true); } else if (TICKER.test(p.symbol || '')) out.add(p.symbol);
+      if (m) { out.add(undOf(m[1])); hasOpts.set(undOf(m[1]), true); } else if (TICKER.test(p.symbol || '')) out.add(p.symbol);
     }
     const syms = [...out].sort();
     const ok = await Promise.all(syms.map(optionable));
@@ -1624,7 +1629,7 @@ export function initStrategies(loadScript, acct) {
         const m = OCC.exec(l?.symbol || '');
         if (!m || !/_to_open$/.test(l.position_intent || '')) { legs.length = 0; break; }
         const d = m[2];
-        legs.push({ symbol: l.symbol, und: m[1], exp: `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`, t: m[3], strike: +m[4] / 1000,
+        legs.push({ symbol: l.symbol, und: undOf(m[1]), exp: `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`, t: m[3], strike: +m[4] / 1000,
           r: (l.side === 'sell' ? -1 : 1) * (o.legs?.length ? (+l.ratio_qty || 1) : 1) });
       }
       if (!legs.length || legs.some((l) => l.und !== legs[0].und)) continue;
@@ -1693,7 +1698,7 @@ export function initStrategies(loadScript, acct) {
       const m = OCC.exec(p.symbol || ''), qty = +p.qty;
       if (!Number.isFinite(qty) || !qty) continue;
       if (!m) { if (p.symbol === und) shares = p; continue; }
-      if (m[1] !== und) continue;
+      if (undOf(m[1]) !== und) continue;
       const d = m[2];
       held.set(p.symbol, { p, left: qty, exp: `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`, t: m[3], strike: +m[4] / 1000 });
     }
@@ -1956,7 +1961,7 @@ export function initStrategies(loadScript, acct) {
   // the verticals' legs' strikes from the lower and higher strike: offset 0 the lower strike for calls, the higher for puts
   const legStrikes = (pick, [lo, hi]) => pick.legs.map((l) => (l.t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
   async function loadUnderlying(sym, plan = null) {
-    const und = String(sym || '').trim().toUpperCase();
+    const und = undOf(String(sym || '').trim().toUpperCase());     // a weekly root (VIXW) loads its index
     if (!TICKER.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
     const seq = ++st.loading;
     status(`Loading ${und} option contracts…`);
@@ -2283,7 +2288,7 @@ export function initStrategies(loadScript, acct) {
       const m = OCC.exec(p.symbol || '');
       const qty = +p.qty, cost = +p.avg_entry_price;
       if (!Number.isFinite(qty) || !qty || !Number.isFinite(cost)) continue;
-      if (m && m[1] === st.und) out.push({ t: m[3], q: qty, strike: +m[4] / 1000, cost });
+      if (m && undOf(m[1]) === st.und) out.push({ t: m[3], q: qty, strike: +m[4] / 1000, cost });
       else if (!m && p.symbol === st.und) out.push({ t: 'S', q: qty / 100, cost });
     }
     return out;
