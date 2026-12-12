@@ -2367,7 +2367,10 @@ function openOrderDialog(d, place = false) {
   const ref = d.ref && typeof d.ref === 'object' ? d.ref : {};
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const isOpt = (o.legs?.length ? o.legs : [o]).every((l) => OCC.test(l.symbol || ''));
-  ordCur = { id: o.id, mleg, qty, lim, und, order: o, recreate: !place && o.status === 'accepted', place, maxloss: num(ref.maxloss), mult: isOpt ? 100 : 1 };
+  // a stock limit order placed without extended hours (Alpaca can't turn them on in place): changing it cancels it and
+  // places it again with extended hours, so it can fill outside the regular session
+  const noExt = !place && !mleg && !isOpt && o.type === 'limit' && o.order_class !== 'oco' && !o.extended_hours;
+  ordCur = { id: o.id, mleg, qty, lim, und, order: o, recreate: !place && (o.status === 'accepted' || noExt), noExt, place, maxloss: num(ref.maxloss), mult: isOpt ? 100 : 1 };
   const label = typeof ref.label === 'string' ? ref.label.slice(0, 160) : `${und} · ${legText(o)}`;
   if (o.synthetic && !o.buyNew && !o.opening) ordCur.closing = true;
   ordCur.opening = !!o.opening;
@@ -2536,6 +2539,7 @@ function ocoBody(o, tp, sl, tif) {
 // Alpaca can't change a multi-leg order's time in force in place: such a change is a cancel & re-place
 const tifRecreate = (c) => !!c && c.mleg && !c.place && !c.swap && $('ordTif').value !== (c.order.time_in_force === 'day' ? 'day' : 'gtc');
 const ORD_MODE_ACCEPTED = 'This order is "accepted" (held by Alpaca until the market opens), so it can\'t be changed in place: it will be cancelled and placed again at the new price.';
+const ORD_MODE_NO_EXT = 'This order was placed without extended hours, so it only fills in the regular session, and Alpaca can\'t turn them on in place: it will be cancelled and placed again with extended hours at the new price.';
 function setOrdMode() {
   $('ordConfirm').hidden = true;
   if (ordCur) ordCur.killing = false;
@@ -2543,7 +2547,7 @@ function setOrdMode() {
   $('ordGo').disabled = false;
   const tifRe = !ordCur?.recreate0 && tifRecreate(ordCur);
   $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate || tifRe ? 'Review cancel & re-place' : 'Review change';
-  $('ordMode').textContent = tifRe ? `Alpaca can't change the time in force of a multi-leg order in place: it will be cancelled and placed again as ${$('ordTif').value.toUpperCase()} at the new price.` : ORD_MODE_ACCEPTED;
+  $('ordMode').textContent = tifRe ? `Alpaca can't change the time in force of a multi-leg order in place: it will be cancelled and placed again as ${$('ordTif').value.toUpperCase()} at the new price.` : ordCur?.noExt ? ORD_MODE_NO_EXT : ORD_MODE_ACCEPTED;
   $('ordMode').hidden = !(ordCur?.recreate || tifRe) || !!ordCur?.swap;
   if (ordCur?.conflicts?.length) {
     $('ordGo').textContent = 'Review cancel & re-place';
@@ -2556,14 +2560,16 @@ function setOrdMode() {
 }
 // an order's limit as the popup shows it: debit positive, credit negative
 const swapLim = (o) => (o.order_class === 'mleg' ? +o.limit_price : (o.side === 'sell' ? -o.limit_price : +o.limit_price));
-// the same order (legs, quantity, sides, time in force) at a new limit
+// the same order (legs, quantity, sides, time in force) at a new limit. A stock order is sent with extended_hours, so
+// it can fill in the pre-market, after-hours and overnight sessions too (Alpaca allows it on DAY and GTC limit orders).
 function orderBody(o, nl, tif) {
   const base = { type: 'limit', qty: o.qty, time_in_force: tif || o.time_in_force, limit_price: (nl < 0 ? '-' : '') + fmtPx(ordCur, nl) };
   if (o.order_class === 'mleg') {
     return { ...base, order_class: 'mleg',
       legs: o.legs.map((l) => ({ symbol: l.symbol, ratio_qty: l.ratio_qty, side: l.side, position_intent: l.position_intent })) };
   }
-  return { ...base, symbol: o.symbol, side: o.side, position_intent: o.position_intent };
+  const stock = !OCC.test(o.symbol || '');
+  return { ...base, symbol: o.symbol, side: o.side, position_intent: o.position_intent, ...(stock ? { extended_hours: true } : {}) };
 }
 // Options buying power an order at limit `p` ties up: the premium for a debit, and at least its max loss
 // (the max loss moves dollar for dollar with the price). null when it can't be told (undefined risk).
@@ -2729,7 +2735,7 @@ $('ordGo').addEventListener('click', async () => {
       $('ordGo').textContent = 'Confirm: save';
       return;
     }
-    if (nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
+    if (nl === c.lim && !c.place && !c.swap && !c.noExt && !slChanged && !c.tifChanged && !c.qtyChanged) { showOrdErr('That is the current limit and time in force.'); return; }
     // Outside market hours Alpaca holds the cancel of an order already at the exchange until the open, and
     // keeps what it closes reserved meanwhile: a new order closing the same contracts would be refused, and
     // the old one couldn't be put back either, so nothing is cancelled
@@ -2737,7 +2743,8 @@ $('ordGo').addEventListener('click', async () => {
     if (kill.some(holdsQty)) {
       let closed = false;
       try { closed = (await new Alpaca(lastCreds).clock())?.is_open === false; } catch (_) { /* unknown: let Alpaca decide */ }
-      const atExchange = kill.filter((x) => holdsQty(x) && x.status !== 'accepted');
+      // a stock order without extended hours isn't at an exchange outside the regular session: its cancel is immediate
+      const atExchange = kill.filter((x) => holdsQty(x) && x.status !== 'accepted' && !(x === c.order && c.noExt));
       if (closed && atExchange.length) {
         showOrdErr(`The market is closed, and Alpaca holds the cancel of ${atExchange.length === 1 ? 'an order' : 'orders'} already at the exchange (${atExchange.map((x) => legText(x)).join('; ')}) until the open, keeping ${atExchange.length === 1 ? 'its' : 'their'} contracts reserved, so it would refuse the new order. Try again once the market opens. Nothing was sent.`);
         return;
@@ -2824,7 +2831,7 @@ $('ordGo').addEventListener('click', async () => {
       : c.place
       ? `Place a new ${T} order with the same legs and quantity as the cancelled one, at ${dc(nl, c.mleg)} (${units}: ${sideTot} if it fills, before fees).` + tifNote
       : c.recreate
-      ? `Cancel this order, then place the same legs and quantity as a ${T} order at the new limit: ${what}. ` +
+      ? `Cancel this order, then place the same legs and quantity as a ${T} order${c.noExt && !c.sl ? ' with extended hours' : ''} at the new limit: ${what}. ` +
         'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
       : `Replace the order's limit ${what}${tifChg}. Alpaca cancels the old order and places the new one at once.`) +
       (c.tp ? ` Take-profit: once it fills, this app places a GTC closing order for what filled at ${c.tp}% of the premium, while it is open in this browser.` : c.tpChanged ? ' The take-profit is removed.' : '') + bpNote;
@@ -2985,7 +2992,7 @@ $('ordGo').addEventListener('click', async () => {
       await afterOrderChange(`· ${c.und}: open closing ${c.conflicts.length === 1 ? 'order' : 'orders'} cancelled and the new closing order placed at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
       return;
     }
-    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
+    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}${c.noExt && !c.sl ? ' with extended hours' : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
   } catch (e) {
     if (e.network) {
       await stuck(`The old order was cancelled, and the new one may or may not have reached Alpaca (${e.message}). Check the open orders before placing it again.`);
