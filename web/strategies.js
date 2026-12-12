@@ -1205,10 +1205,15 @@ export function initStrategies(loadScript, acct) {
       if (facKey() !== facFor) fillFactors(); else mark('sFact');
     });
   }
-  // The held and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped like the Held row;
-  // downloaded when the list is first opened, and again as the symbols change while it's open
+  // The held, open order, typed and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped
+  // like the Held row; downloaded when the list is first opened, and again as the symbols change while it's open
   let activeSyms = [], heldSyms = [], setupsRun = 0, setupsFor = null;   // setupsFor: the symbols (setupsKey) it was filled for
-  const setupsKey = () => [...new Set([...heldSyms, ...activeSyms])].join(',');
+  // the symbols of every other open order (stock orders, closing orders) whose options Alpaca trades, and those typed
+  // into the symbol box and loaded on this visit
+  let orderSyms = [];
+  const typedSyms = new Set();
+  const setupSyms = () => [...new Set([...heldSyms, ...orderSyms, ...typedSyms, ...activeSyms])];
+  const setupsKey = () => setupSyms().join(',');
   const STATES = ['confirmed', 'forming', 'rejected', null];
   const SETUP_ORDER = [['trend', 1], ['trend', -1], ['revert', 1], ['revert', -1], ['bounce', 1], ['bounce', -1], [null, 0]];
   // the timeframe badges: each turned on or off on its own, the list and the chart following them
@@ -1227,7 +1232,7 @@ export function initStrategies(loadScript, acct) {
   }
   fillTfChips();
   async function fillSetups() {
-    const syms = [...new Set([...heldSyms, ...activeSyms])];
+    const syms = setupSyms();
     $('sSetupsL').hidden = !syms.length;
     if (!$('sSetupsL').open || !syms.length || !acct.api()) return;
     const run = ++setupsRun;
@@ -1511,7 +1516,7 @@ export function initStrategies(loadScript, acct) {
     const flag = today == null ? '' : Math.abs(today) >= FAC_Z ? ` · own move today ${sgn(today, 1)}σ: breaking ${today > 0 ? 'up' : 'down'} from its group` : ` · own move today ${sgn(today, 1)}σ: in line with its group`;
     return `Factors (${r.k}-factor, 5m) · ${t.betas} · ${t.explains}${flag}`;
   }
-  const facKey = () => `${model.mode}|${setupsKey()}`;
+  const facKey = () => `${model.mode}|${[...new Set([...heldSyms, ...activeSyms])].join(',')}`;
   let facReads = {};
   async function fillFactors() {
     const syms = [...new Set([...heldSyms, ...activeSyms])];
@@ -1601,8 +1606,22 @@ export function initStrategies(loadScript, acct) {
       }
     }
   }
+  // the symbols of the open orders the Held row leaves out (stock orders, closing orders), without those in `held`
+  async function otherOrderSyms(held) {
+    const skip = new Set(held), opt = new Set(), stk = new Set();
+    for (const o of (acct.orders?.() || [])) {
+      for (const l of (o?.legs?.length ? o.legs : [o])) {
+        const sym = l?.symbol || '', m = OCC.exec(sym);
+        if (m) opt.add(undOf(m[1])); else if (TICKER.test(sym)) stk.add(sym);
+      }
+    }
+    const stocks = [...stk].filter((x) => !opt.has(x) && !skip.has(x));
+    const ok = await Promise.all(stocks.map(tradesOptions));
+    return [...new Set([...[...opt].filter((x) => !skip.has(x)), ...stocks.filter((_, i) => ok[i])])].sort();
+  }
   async function fillSymbols() {
     const { held, counts } = await heldOf();
+    orderSyms = await otherOrderSyms(held);
     orderN = counts;
     orderBadges();
     const posN = {};
@@ -1971,7 +1990,8 @@ export function initStrategies(loadScript, acct) {
   }
   // the verticals' legs' strikes from the lower and higher strike: offset 0 the lower strike for calls, the higher for puts
   const legStrikes = (pick, [lo, hi]) => pick.legs.map((l) => (l.t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
-  async function loadUnderlying(sym, plan = null) {
+  // typed: the symbol came from the symbol box (it joins the setups list once loaded)
+  async function loadUnderlying(sym, plan = null, typed = false) {
     const und = undOf(String(sym || '').trim().toUpperCase());     // a weekly root (VIXW) loads its index
     if (!TICKER.test(und)) { status('Enter a ticker, e.g. SPY.', true); return; }
     const seq = ++st.loading;
@@ -2004,6 +2024,7 @@ export function initStrategies(loadScript, acct) {
       $('sExp').replaceChildren(...exps.map((e) => el('option', { value: e, text: expLabel(e) })));
       $('sExp').value = st.exp;
       $('sExp').disabled = false;
+      if (typed) typedSyms.add(und);
       fillSymbols();
       await loadExp(true);
     } catch (e) {
@@ -3205,8 +3226,8 @@ export function initStrategies(loadScript, acct) {
   }
 
   // ------------------------------------------------------------------ wiring
-  $('sLoad').addEventListener('click', () => loadUnderlying($('sSym').value));
-  $('sSym').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); loadUnderlying($('sSym').value); } });
+  $('sLoad').addEventListener('click', () => loadUnderlying($('sSym').value, null, true));
+  $('sSym').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); loadUnderlying($('sSym').value, null, true); } });
   $('sExp').addEventListener('change', () => { st.exp = $('sExp').value; loadExp(false); });
   $('sRequote').addEventListener('click', async () => {
     if (!st.und) return;
