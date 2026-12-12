@@ -746,6 +746,10 @@ export function initStrategies(loadScript, acct) {
     if (kept?.day === todayISO()) return kept.byExp;
     const byExp = await fetchContracts(und);
     contractsByUnd.set(und, { day: todayISO(), byExp });
+    // the roots its chain is downloaded by (VIX's weeklies are VIXW contracts)
+    const roots = new Set();
+    for (const e of Object.values(byExp)) for (const m of [e.C, e.P]) for (const sym of m.values()) roots.add(OCC.exec(sym)[1]);
+    acct.api()?.setOptionRoots(und, roots);
     return byExp;
   }
   async function fetchContracts(und) {

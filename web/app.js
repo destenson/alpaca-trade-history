@@ -249,6 +249,8 @@ function note(text) {
 
 // ----------------------------------------------------------------------- Alpaca client
 const closedSeen = new Map();   // dataKey -> the last closed-orders download {at, from, list}
+const OPTION_ROOTS = new Map();     // underlying -> its contracts' roots, when the explorer has listed them (fetchChain)
+
 class Alpaca {
   constructor({ key, secret, env }) {
     this.base = TRADING[env] || TRADING.live;
@@ -563,17 +565,22 @@ class Alpaca {
   optionChains(und, exps) {
     return data.optionChains(this, und, exps, (from, to) => this.fetchChain(und, from === to ? { expiration_date: from } : { expiration_date_gte: from, expiration_date_lte: to }));
   }
+  // The chain download is by contract root, which for index options isn't always the underlying's symbol (VIX's
+  // weeklies are listed as VIXW, SPX's as SPXW): the explorer records each underlying's roots from its contract list
+  setOptionRoots(und, roots) { const r = [...roots].sort(); if (r.length) OPTION_ROOTS.set(und, r); }
   async fetchChain(und, query) {
-    const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(und)}`;
     let err;
     for (const feed of [undefined, 'indicative']) {
       try {
-        const rows = {}, params = { ...query, limit: 1000, feed };
-        for (let i = 0; i < 100; i++) {
-          const r = await this.get(url, params);
-          Object.assign(rows, r?.snapshots || {});
-          if (!r?.next_page_token) break;
-          params.page_token = r.next_page_token;
+        const rows = {};
+        for (const root of OPTION_ROOTS.get(und) || [und]) {
+          const url = `${DATA}/v1beta1/options/snapshots/${encodeURIComponent(root)}`, params = { ...query, limit: 1000, feed };
+          for (let i = 0; i < 100; i++) {
+            const r = await this.get(url, params);
+            Object.assign(rows, r?.snapshots || {});
+            if (!r?.next_page_token) break;
+            params.page_token = r.next_page_token;
+          }
         }
         return { rows, feed };
       } catch (e) { err = e; }
