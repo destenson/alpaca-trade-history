@@ -64,9 +64,11 @@ original back if Alpaca rejects the new one.
 
 **Scan the chain for strategies** ranks every defined-risk strategy (each sold call or put covered by a bought
 one) across every listed expiration, priced at the mid, with the natural price, spread and spread %, max profit and
-loss, reward/risk, chance of profit and expected P/L. The last two assume a lognormal price at expiration at
-that expiration's at-the-money implied volatility, with no drift. Filter by a range of max loss, minimum chance of
-profit and max spread % (applied at once, without a new scan), sort by any column, and click a row to load it into the
+loss, reward/risk, breakeven move, chance of profit and expected P/L. The last two assume a lognormal price at expiration at
+that expiration's at-the-money implied volatility, with no drift. Filter any column by typing under its header:
+`>=40`, `<=10`, `100..400` (between), `..30` or `5..` (one end open), a number on its own, or text the Strategy,
+Expiration or Strikes column contains. Filters apply at once, without a new scan, except DTE, which also limits which
+expirations the scan downloads. Sort by any column, and click a row to load it into the
 builder. Candidates are flagged when they trade a contract you hold or have an open order on, or one a
 higher-ranked candidate also trades ("overlaps #3"); a checkbox hides each kind. Candidates whose whole profit zone lies outside the model's ±2σ range of the price at expiration are left out unless a checkbox lets them through.
 

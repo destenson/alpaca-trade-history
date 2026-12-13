@@ -2988,11 +2988,54 @@ export function initStrategies(loadScript, acct) {
     return out;
   }
   const dteIn = (dte, lim) => dte === null || ((lim.minDte == null || dte >= lim.minDte) && (lim.maxDte == null || dte <= lim.maxDte));
-  const scanLimits = () => {
-    const num = (id) => { const v = $(id).value; return v === '' || !(Number(v) >= 0) ? null : Number(v); };
-    const spr = num('scMaxSpr'), nat = num('scMaxNat');
-    return { minLoss: num('scMinLoss'), maxLoss: num('scMaxLoss'), minPop: num('scMinPop'), maxBe: num('scMaxBe'), maxSpr: spr > 0 ? spr : null, maxNat: nat > 0 ? nat : null, minRr: num('scMinRr'), minDte: num('scMinDte'), maxDte: num('scMaxDte'), outlook: $('scOutlook').value };   // a 0% spread or $0 natural is no criterion: any
+  // a column filter as typed: >=40, <=10, >5, <5, =3, 100..400 (both ends included; also 100-400 or 100 to 400),
+  // ..30, 5.., or a number on its own (that value); $, %, σ, commas and spaces are ignored. null when empty, false
+  // when it can't be read
+  const FNUM = '(-?(?:\\d+\\.?\\d*|\\.\\d+))';
+  const F_ONE = new RegExp(`^(>=|<=|>|<|=)?${FNUM}$`), F_RANGE = new RegExp(`^${FNUM}?(?:\\.\\.|-|to)${FNUM}?$`);
+  function parseFilt(raw) {
+    const s = raw.replace(/[\s$,%σ]/g, '').replace(/≥/g, '>=').replace(/≤/g, '<=').replace(/−/g, '-').replace(/[–—]/g, '..').toLowerCase();
+    if (!s) return null;
+    let m = F_ONE.exec(s);
+    if (m) {
+      const v = Number(m[2]), op = m[1] || '=';
+      return { lo: op === '<' || op === '<=' ? null : v, hi: op === '>' || op === '>=' ? null : v, loX: op === '>', hiX: op === '<' };
+    }
+    m = F_RANGE.exec(s);
+    if (!m || (m[1] === undefined && m[2] === undefined)) return false;
+    let lo = m[1] === undefined ? null : Number(m[1]), hi = m[2] === undefined ? null : Number(m[2]);
+    if (lo !== null && hi !== null && lo > hi) [lo, hi] = [hi, lo];
+    return { lo, hi, loX: false, hiX: false };
+  }
+  const inFilt = (f, v) => v != null && !Number.isNaN(v) && (f.lo === null || (f.loX ? v > f.lo + 1e-9 : v >= f.lo - 1e-9)) && (f.hi === null || (f.hiX ? v < f.hi - 1e-9 : v <= f.hi + 1e-9));
+  // each column's filter: the value it compares (a number, or text for the boxes that match what's typed in it)
+  const FILT_OF = {
+    rank: (r) => r.rank, name: (r) => r.name, exp: (r) => expLabel(r.exp), dte: (r) => r.dte, strikes: (r) => r.strikes,
+    net: (r) => Math.abs(r.net), nat: (r) => Math.abs(r.nat), spr: (r) => r.spr, sprPct: (r) => r.sprPct * 100,
+    maxP: (r) => (r.maxP === null ? Infinity : r.maxP), maxL: (r) => -r.maxL, rr: (r) => r.rr, beMove: (r) => r.beMove,
+    pop: (r) => r.pop * 100, ev: (r) => r.ev,
   };
+  const FILT_TEXT = new Set(['name', 'exp', 'strikes']);
+  const filtBoxes = () => $('scRows').closest('table').querySelectorAll('input.sfin');
+  // every filter typed under the columns ({ k, f } or { k, text }), the Outlook dropdown's, and the DTE range
+  // (whole sessions) the scan downloads
+  const scanLimits = () => {
+    const fs = [];
+    let minDte = null, maxDte = null;
+    for (const inp of filtBoxes()) {
+      const k = inp.dataset.f;
+      if (FILT_TEXT.has(k)) { const t = inp.value.trim().toLowerCase(); if (t) fs.push({ k, text: t }); continue; }
+      const f = parseFilt(inp.value);
+      if (!f) continue;
+      fs.push({ k, f });
+      if (k === 'dte') {
+        minDte = f.lo === null ? null : f.loX ? Math.floor(f.lo) + 1 : Math.ceil(f.lo - 1e-9);
+        maxDte = f.hi === null ? null : f.hiX ? Math.ceil(f.hi) - 1 : Math.floor(f.hi + 1e-9);
+      }
+    }
+    return { fs, minDte, maxDte, outlook: $('scOutlook').value };
+  };
+  const passes = (r, lim) => lim.fs.every((x) => (x.k === 'dte' ? dteIn(r.dte, lim) : x.text ? String(FILT_OF[x.k](r)).toLowerCase().includes(x.text) : inFilt(x.f, FILT_OF[x.k](r))));
   // the pool: the best SCAN_POOL by expected P/L at implied volatility, and the best by it at realized volatility
   function topOf(rs, rv) {
     const a = [...rs].sort((x, y) => y.evIv - x.evIv).slice(0, SCAN_POOL);
@@ -3115,7 +3158,7 @@ export function initStrategies(loadScript, acct) {
     sc.mineKey = mineKey(mine);
     const occTxt = (sym) => { const m = OCC.exec(sym); return m ? `${+m[4] / 1000}${m[3]}` : sym; };
     const showMine = $('scMine').checked, showOver = $('scOverlap').checked, showFar = $('scFar').checked;
-    let pool = sc.rows.filter((r) => (lim.minLoss == null || -r.maxL >= lim.minLoss - 1e-9) && (lim.maxLoss == null || -r.maxL <= lim.maxLoss) && (lim.minPop == null || r.pop * 100 >= lim.minPop) && (lim.maxBe == null || r.beMove <= lim.maxBe + 1e-9) && (lim.maxSpr == null || r.sprPct * 100 <= lim.maxSpr) && (lim.maxNat == null || Math.abs(r.nat) <= lim.maxNat + 1e-9) && (lim.minRr == null || r.rr >= lim.minRr - 1e-9) && dteIn(r.dte, lim) && (!lim.outlook || r.outlook === lim.outlook) && (showFar || r.near));
+    let pool = sc.rows.filter((r) => passes(r, lim) && (!lim.outlook || r.outlook === lim.outlook) && (showFar || r.near));
     // best on every count: within each expiration, drop a candidate another one matches or beats on reward/risk,
     // breakeven move, max loss and spread, and beats on at least one
     if (combo === 'best') {
@@ -3162,7 +3205,6 @@ export function initStrategies(loadScript, acct) {
     kept.sort((a, b) => { const x = val(a), y = val(b); return (x < y ? -1 : x > y ? 1 : 0) * d; });
     const rows = kept;
     const byRank = new Map(sc.rows.map((r) => [r.rank, r]));
-    tbl.hidden = !rows.length;
     if (sc.about) {
       $('scStatus').textContent = !sc.rows.length ? 'No defined-risk candidates with live quotes.'
         : !rows.length ? `Nothing of ${sc.rows.length.toLocaleString()} candidates matches these filters (${sc.about}).`
@@ -3191,6 +3233,7 @@ export function initStrategies(loadScript, acct) {
         el('td', { class: 'num gain', text: r.maxP === null ? 'Unlimited' : usd(r.maxP, 0) }),
         el('td', { class: 'num loss', text: usd(r.maxL, 0) }),
         el('td', r.rrCap ? { class: 'num', title: 'Reward capped at a 10% move per trading session, up or down, compounded to expiration', text: r.rr.toFixed(2) + '*' } : { class: 'num', text: r.rr.toFixed(2) }),
+        el('td', { class: 'num', text: Number.isFinite(r.beMove) ? r.beMove.toFixed(2) + 'σ' : '–' }),
         el('td', { class: 'num', text: (r.pop * 100).toFixed(0) + '%' + (r.popSd ? ` ±${r.popSd < 0.005 ? '<1' : (r.popSd * 100).toFixed(0)}%` : '') }),
         el('td', { class: 'num ' + (r.ev >= 0 ? 'gain' : 'loss'), text: usd(r.ev, 0) + (r.band ? ` ±${usd(r.band * 100, 0)}` : '') }),
         el('td', {}, ...(r.open ? [el('span', { class: 'sflag', text: 'Open', title: 'You have an open order for this candidate' })] : []), ...r.mine.map((t) => el('span', { class: 'sflag mine', text: t })),
@@ -3221,11 +3264,11 @@ export function initStrategies(loadScript, acct) {
   }
   $('scRun').addEventListener('click', runScan);
   $('scRows').closest('table').parentElement.addEventListener('scroll', () => sc.more?.(), { passive: true });
-  // Max spread and Max natural: stepping down (arrow key or spinner) to 0 empties the box, back to "any"
-  for (const id of ['scMaxSpr', 'scMaxNat']) $(id).addEventListener('input', (e) => { if (!e.inputType && $(id).value !== '' && Number($(id).value) <= 0) $(id).value = ''; });
-  for (const id of ['scMinLoss', 'scMaxLoss', 'scMinPop', 'scMaxBe', 'scMaxSpr', 'scMaxNat', 'scMinRr', 'scMinDte', 'scMaxDte', 'scOutlook', 'scCombo', 'scMine', 'scOverlap', 'scFar']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
+  // a filter box that can't be read is marked, and left out until it can
+  for (const inp of filtBoxes()) inp.addEventListener('input', () => { inp.classList.toggle('bad', !FILT_TEXT.has(inp.dataset.f) && parseFilt(inp.value) === false); if (sc.rows.length) renderScan(); });
+  for (const id of ['scOutlook', 'scCombo', 'scMine', 'scOverlap', 'scFar']) $(id).addEventListener('input', () => { if (sc.rows.length) renderScan(); });
   $('scStop').addEventListener('click', () => { sc.run++; $('scStop').hidden = true; $('scRun').disabled = !st.chain; $('scStatus').textContent = 'Stopped.'; });
-  for (const th of $('scRows').closest('table').querySelectorAll('th')) {
+  for (const th of $('scRows').closest('table').querySelectorAll('th[data-k]')) {
     th.addEventListener('click', () => {
       sc.dir = sc.key === th.dataset.k ? -sc.dir : (['rank', 'name', 'outlook', 'exp', 'dte', 'strikes'].includes(th.dataset.k) ? 1 : -1);
       sc.key = th.dataset.k; renderScan();

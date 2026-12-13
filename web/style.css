@@ -248,6 +248,16 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 :is(#strat, #bt) .sflag.mine { border-color: var(--warn, #d9a400); color: var(--ink); background: color-mix(in srgb, var(--warn, #d9a400) 14%, transparent); }
 :is(#strat, #bt) .sscanin label.check { flex: 0 1 auto; }
 :is(#strat, #bt) .sscant td.loss { color: var(--err); }
+:is(#strat, #bt) .sscant thead { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+:is(#strat, #bt) .sscant thead th { position: static; }
+/* the scan's filters, typed under the column headers */
+:is(#strat, #bt) .sscant tr.sfilt th { padding: 0 8px 6px 0; cursor: default; }
+:is(#strat, #bt) .sscant tr.sfilt input { width: 100%; min-width: 72px; padding: 3px 6px; font-size: 12.5px; border-radius: 6px; }
+:is(#strat, #bt) .sscant tr.sfilt input:not(:placeholder-shown) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--page)); }
+:is(#strat, #bt) .sscant tr.sfilt input.bad { border-color: var(--err); background: color-mix(in srgb, var(--err) 10%, var(--page)); }
+:is(#strat, #bt) .sscant tr.sfilt select { padding: 3px 4px; font-size: 12.5px; border-radius: 6px; min-width: 76px; }
+:is(#strat, #bt) .sscanin .sfhint { flex: 1 1 300px; align-self: center; }
+:is(#strat, #bt) .sscanin .sfhint b { color: var(--ink-2); font-weight: 600; }
 :is(#strat, #bt) .slive { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 10px; }
 :is(#strat, #bt) .sliveh { font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 :is(#strat, #bt) .sqchart { min-height: 220px; min-width: 0; }
