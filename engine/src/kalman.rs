@@ -938,41 +938,82 @@ thread_local! {
     static PACES: std::cell::RefCell<HashMap<String, ((usize, String), Option<std::rc::Rc<Pace>>)>> = std::cell::RefCell::new(HashMap::new());
 }
 
-/// How many daily closes the moving average behind the drift (``ma_drift``) takes.
-pub const MA_DAYS: usize = 72;
+/// The share of the gap between the stock's price and its hidden fair value (``fair_gap``) that closes in a trading
+/// day: the gap decays by 0.95 a day, so about half of it is gone after 14 trading days.
+pub const FAIR_REVERT: f64 = 0.05;
+/// The share of a day's move that moves the fair value itself (permanent); the rest opens or widens the gap, which
+/// closes again (``FAIR_REVERT``).
+pub const FAIR_PERMANENT: f64 = 0.8;
+/// The fewest daily closes ``fair_gap`` takes.
+pub const FAIR_MIN_DAYS: usize = 30;
 
-/// The stock's drift from its daily closes (``bars``: [{t, c}], any order): the velocity of their 72-day moving
-/// average, its log change over the last trading day (the same as the closes' average daily log return over the
-/// 72 days before, at the moving average's level). A log move per trading day; None with fewer than 73 closes.
-pub fn ma_drift(bars: &Value) -> Option<f64> {
+/// The log gap from the stock's price to its hidden fair value, from its daily closes (``bars``: [{t, c}], any
+/// order); see ``fair_gap_of``.
+pub fn fair_gap(bars: &Value) -> Option<f64> {
     let mut c: Vec<(String, f64)> = jv::arr(Some(bars)).iter().filter_map(|b| Some((jv::s(b, "t"), jv::fpos(b, "c")?))).collect();
     c.sort_by(|a, b| a.0.cmp(&b.0));
     c.dedup_by(|a, b| a.0 == b.0);
-    ma_drift_of(&c.iter().map(|x| x.1).collect::<Vec<f64>>())
+    fair_gap_of(&c.iter().map(|x| x.1).collect::<Vec<f64>>())
 }
 
-/// ``ma_drift`` from daily closes, oldest first.
-pub fn ma_drift_of(c: &[f64]) -> Option<f64> {
-    let n = c.len();
-    if n < MA_DAYS + 1 {
+/// ``fair_gap`` from daily closes, oldest first (the last may be the price now): a Kalman filter that reads each
+/// log close as the sum of two hidden parts, the fair value, a random walk that takes ``FAIR_PERMANENT`` of a day's
+/// variance, and the gap from it, which takes the rest and closes by ``FAIR_REVERT`` a day. Its answer is the fair
+/// value less the last log close; None with fewer than ``FAIR_MIN_DAYS`` closes.
+pub fn fair_gap_of(c: &[f64]) -> Option<f64> {
+    if c.len() < FAIR_MIN_DAYS {
         return None;
     }
-    let ma = |end: usize| c[end - MA_DAYS..end].iter().sum::<f64>() / MA_DAYS as f64;
-    let d = (ma(n) / ma(n - 1)).ln();
-    d.is_finite().then_some(d)
+    // the variances' scale cancels out of the estimate (the closes are measured exactly), so a day's is 1
+    let rho = 1.0 - FAIR_REVERT;
+    let (q, qu) = (FAIR_PERMANENT, 1.0 - FAIR_PERMANENT);
+    let mut m = [c[0].ln(), 0.0];
+    // the fair value starts anywhere near the first close, the gap as wide as it usually is
+    let mut p = [[1e4, 0.0], [0.0, qu / (1.0 - rho * rho)]];
+    for x in &c[1..] {
+        let z = x.ln();
+        if !z.is_finite() {
+            continue;
+        }
+        m = [m[0], rho * m[1]];
+        p = [[p[0][0] + q, rho * p[0][1]], [rho * p[1][0], rho * rho * p[1][1] + qu]];
+        // the close measures the sum of the two parts, exactly
+        let s = p[0][0] + p[0][1] + p[1][0] + p[1][1];
+        if !(s > 0.0) {
+            return None;
+        }
+        let k = [(p[0][0] + p[0][1]) / s, (p[1][0] + p[1][1]) / s];
+        let e = z - m[0] - m[1];
+        m = [m[0] + k[0] * e, m[1] + k[1] * e];
+        let h = [p[0][0] + p[1][0], p[0][1] + p[1][1]];
+        p = [[p[0][0] - k[0] * h[0], p[0][1] - k[0] * h[1]], [p[1][0] - k[1] * h[0], p[1][1] - k[1] * h[1]]];
+    }
+    let g = m[0] - c[c.len() - 1].ln();
+    g.is_finite().then_some(g)
+}
+
+/// The log move the stock's pull toward its fair value makes over ``days`` trading days, from a ``gap`` (``fair_gap``).
+pub fn pull(gap: Option<f64>, days: f64) -> f64 {
+    gap.unwrap_or(0.0) * (1.0 - (1.0 - FAIR_REVERT).powf(days.max(0.0)))
+}
+
+/// How fast the gap closes, per trading year (the gap left after ``t`` years is e^(−rate·t) of it): for the page.
+pub fn pull_rate() -> f64 {
+    -(1.0 - FAIR_REVERT).ln() * rp::TRADING_DAYS
 }
 
 /// The stock model's forecast at Model: Kalman filter, the one every figure takes it from (the explorer's moves, the
 /// payoff charts' price shading, the Backtesting tab): ``n`` draws of the stock's log move over ``days`` trading days,
-/// sorted: its pace's fat-tailed moves over the span ``s`` (``Pace::moves``) carried by its ``drift`` (``ma_drift``,
-/// per trading day of sessions).
-pub fn stock_moves(p: &Pace, drift: Option<f64>, s: &hours::Span, n: usize, seed: u64) -> Vec<f64> {
-    p.moves(s, n, seed).iter().map(|m| m + drift.unwrap_or(0.0) * s.days).collect()
+/// sorted: its pace's fat-tailed moves over the span ``s`` (``Pace::moves``) carried by its pull toward its fair value
+/// (``pull`` over the span's trading days, from its ``gap``, ``fair_gap``).
+pub fn stock_moves(p: &Pace, gap: Option<f64>, s: &hours::Span, n: usize, seed: u64) -> Vec<f64> {
+    let mu = pull(gap, s.days);
+    p.moves(s, n, seed).iter().map(|m| m + mu).collect()
 }
 
 thread_local! {
-    /// ``ma_drift``'s answers by symbol, from the daily closes the Strategy explorer sent last.
-    static DRIFTS: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
+    /// ``fair_gap``'s answers by symbol, from the daily closes the Strategy explorer sent last.
+    static GAPS: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
     /// ``reprice::realized_vol``'s answers by symbol, from the 5-minute bars the Strategy explorer sent last.
     static RVOLS: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
 }
@@ -1106,7 +1147,9 @@ pub fn quoting(syms: &[String]) -> HashMap<String, (f64, f64)> {
 /// underlying, bars: its 5-minute bars (optional), until: {key: ms, the instant each forecast of its moves aims at}}. The measurements go into the
 /// filters (this page's own, merged with ``kf``); the answer is {est: {contract: [iv, standard error]}, kf: the
 /// filters to save, pace: {vol, volatile: the chance it's in its volatile regime, moves: {expiration: quantiles of
-/// its log move by each of ``until``'s instants, by its key}} or null, drift: the stock's drift per year or null, rv: its realized volatility or null}.
+/// its log move by each of ``until``'s instants, by its key}} or null, gap: the log gap from the stock's price to its
+/// fair value (``fair_gap``) or null, pull_rate: how fast the gap closes (``pull_rate``), rv: its realized volatility
+/// or null}.
 pub fn chain(req: &Value) -> Value {
     merge(req.get("kf"));
     let now = req.get("now").and_then(|v| v.as_f64()).map(|m| from_ms(m as i64)).unwrap_or_default();
@@ -1141,11 +1184,12 @@ pub fn chain(req: &Value) -> Value {
         Some(b) => pace_of(&und, b),
         None => PACES.with(|c| c.borrow().get(&und).and_then(|(_, v)| v.clone())),
     };
-    // and its drift (``ma_drift``, from ``daily`` when sent, else the last ones sent for it), which the moves carry
-    if let Some(d) = req.get("daily").filter(|b| !jv::arr(Some(b)).is_empty()).and_then(ma_drift) {
-        DRIFTS.with(|c| c.borrow_mut().insert(und.clone(), d));
+    // and its gap to its fair value (``fair_gap``, from ``daily`` when sent, else the last ones sent for it), whose
+    // pull the moves carry
+    if let Some(g) = req.get("daily").filter(|b| !jv::arr(Some(b)).is_empty()).and_then(fair_gap) {
+        GAPS.with(|c| c.borrow_mut().insert(und.clone(), g));
     }
-    let drift = DRIFTS.with(|c| c.borrow().get(&und).copied());
+    let gap = GAPS.with(|c| c.borrow().get(&und).copied());
     // at the 3- and 5-factor models: its pace from its factors and its own moves, and what they read (``factors``)
     crate::factors::load(req.get("factors"));
     crate::factors::remember(&und, req.get("bars"), req.get("daily"));
@@ -1158,15 +1202,15 @@ pub fn chain(req: &Value) -> Value {
         let moves: serde_json::Map<String, Value> = jv::obj(req.get("until"))
             .map(|o| o.iter().filter_map(|(k, t)| {
                 let t = from_ms(t.as_f64()? as i64);
-                let mv = stock_moves(&p, drift, &hours::span(&now, &t), MOVE_DRAWS, 1);
+                let mv = stock_moves(&p, gap, &hours::span(&now, &t), MOVE_DRAWS, 1);
                 Some((k.clone(), json!(quantiles(&mv, MOVE_QS))))
             }).collect())
             .unwrap_or_default();
-        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "drift": drift.map(|d| d * rp::TRADING_DAYS), "moves": moves, "factors": reading.as_ref().map(|r| r.0.json())})
+        json!({"vol": p.vol, "rel": p.rel, "volatile": p.volatile, "gap": gap, "moves": moves, "factors": reading.as_ref().map(|r| r.0.json())})
     });
-    // the drift (per year) and realized volatility at either Model: the chance of profit carries the drift, and the
-    // scanner's realized-volatility figures use the volatility
-    json!({"est": est, "kf": saved(&now), "pace": pace, "drift": drift.map(|d| d * rp::TRADING_DAYS), "rv": rv})
+    // the gap to the fair value and how fast it closes (per year), and the realized volatility, at either Model: the
+    // chance of profit carries the pull, and the scanner's realized-volatility figures use the volatility
+    json!({"est": est, "kf": saved(&now), "pace": pace, "gap": gap, "pull_rate": pull_rate(), "rv": rv})
 }
 
 #[cfg(test)]
@@ -1304,6 +1348,26 @@ mod tests {
         // without drift: the mean price is today's
         assert!((m.iter().map(|x| x.exp()).sum::<f64>() / n - 1.0).abs() < 1e-9);
         assert!(m.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn fair_value_takes_back_a_one_off_move() {
+        // a steady price, then one day's jump of 10% that holds
+        let mut c = vec![100.0; 60];
+        c.push(110.0);
+        let g = fair_gap_of(&c).unwrap();
+        // most of the move is taken as permanent, and the rest is expected back: the fair value sits below the price
+        assert!(g < -0.005 && g > -0.05, "{}", g);
+        // the pull closes the gap over time, never past it
+        assert!(pull(Some(g), 0.0) == 0.0);
+        assert!(pull(Some(g), 6.0) < 0.0 && pull(Some(g), 6.0) > pull(Some(g), 60.0));
+        assert!(pull(Some(g), 1000.0) >= g - 1e-12);
+        // when the new price holds, the fair value catches up to it
+        c.extend(std::iter::repeat(110.0).take(100));
+        assert!(fair_gap_of(&c).unwrap().abs() < 1e-3);
+        // a price that has never moved has no gap, and too few closes give none
+        assert!(fair_gap_of(&[100.0; 60]).unwrap().abs() < 1e-12);
+        assert!(fair_gap_of(&[100.0; 10]).is_none());
     }
 
     #[test]

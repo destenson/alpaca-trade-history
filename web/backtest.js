@@ -23,7 +23,7 @@ const TFS = {
 };
 /** How often the charts are drawn again while a replay is still coming in. */
 const DRAW_MS = 1500;
-/** The daily closes a model gets, in calendar days before the stretch (the explorer downloads 150 for the drift). */
+/** The daily closes a model gets, in calendar days before the stretch (the app downloads 150 for the fair value). */
 const DAILY_DAYS = 150;
 /** The tab's own choices (timeframe, forecast ahead, each timeframe's period), kept in this browser. */
 const KEY = 'alpaca-analyzer.backtest';

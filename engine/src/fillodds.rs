@@ -130,20 +130,25 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
     }).flatten();
     let scale = pace.as_ref().map(|p| p.scale(t_end.max(1.0), seed)).unwrap_or(1.0) * (1.0 + vol_shift);
     let mut hs: Vec<f64> = pace.as_ref().map(|p| (0..np).map(|_| p.draw(&mut rng)).collect()).unwrap_or_default();
-    // at Model: Kalman filter, the stock drifts as its 72-day moving average does (``Underlying::drift``)
-    let drift = market.underlyings.get(&po.underlying).and_then(|u| u.drift).filter(|_| market.kalman).unwrap_or(0.0);
+    // at Model: Kalman filter, the stock is pulled toward its fair value (``Underlying::fair_gap``, ``kalman::pull``)
+    // over the trading days its steps have covered so far (``done``)
+    let fair = market.underlyings.get(&po.underlying).and_then(|u| u.fair_gap).filter(|_| market.kalman);
+    let mut done = 0.0;
     // a break's weight in overnight gaps (``kalman::Pace::gap_over``), from ``from`` to the open after it
     let break_to = |from: &util::Ts, open: &util::Ts| p_gap(pace.as_deref(), &hours::span(from, open));
     let mut z = vec![0.0; half];
     // ``dt`` days on the trading-day clock; at Model: Kalman filter, a session's ``dt`` counts at the pace within
     // sessions and a break's (``open``) is the gap's ``gaps`` (its variance, ``kalman::Pace::gap_over``) instead
     let mut step = |log_s: &mut Vec<f64>, dt: f64, open: bool, gaps: f64, rng: &mut util::Rng| {
+        let days = if pace.is_some() { if open { 0.0 } else { dt / SESSION } } else { dt };
+        let drift = crate::kalman::pull(fair, done + days) - crate::kalman::pull(fair, done);
+        done += days;
         if let Some(p) = &pace {
             let sessions = if open { 0.0 } else { dt / SESSION };
             for i in 0..np {
                 let zh = rng.normal();
                 let var = p.step(&mut hs[i], sessions, open, zh, rng) * scale * scale;
-                log_s[i] += drift * sessions - 0.5 * (var + gaps) + crate::kalman::Pace::lean(var.sqrt(), zh, rng) + gaps.sqrt() * rng.normal();
+                log_s[i] += drift - 0.5 * (var + gaps) + crate::kalman::Pace::lean(var.sqrt(), zh, rng) + gaps.sqrt() * rng.normal();
             }
             return;
         }
@@ -153,8 +158,8 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
         let var = sigma * sigma * dt / rp::TRADING_DAYS;
         let sd = var.sqrt();
         for i in 0..half {
-            log_s[i] += drift * dt - 0.5 * var + sd * z[i];
-            log_s[i + half] += drift * dt - 0.5 * var - sd * z[i];
+            log_s[i] += drift - 0.5 * var + sd * z[i];
+            log_s[i + half] += drift - 0.5 * var - sd * z[i];
         }
     };
     let mut elapsed = 0.0;

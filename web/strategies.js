@@ -142,7 +142,7 @@ export const moveAt = (qs, spot, p) => {
   return spot * Math.exp(qs[i] + (qs[j] - qs[i]) * (u - i));
 };
 /** The chance the stock finishes at or below x in t years under the distribution the smile prices in, its whole
- *  distribution moved by `mu` (the stock's expected log move by then: its 72-day moving average's trend): the engine's
+ *  distribution moved by `mu` (the stock's expected log move by then: its pull toward its fair value): the engine's
  *  pricing::smile_cdf. */
 export function smileCdf(sm, spot, t, x, mu = 0) {
   if (!(x > 0)) return 0;
@@ -459,9 +459,9 @@ export const kf = (() => {
     r.onerror = () => reject(r.error);
   });
   // pace: underlying -> the engine's answer about the stock's pace ({vol, volatile, moves: {expiration: quantiles}});
-  // bars: underlying -> its 5-minute bars, sent with its next request; drift, rv: underlying -> its drift (per year) and
-  // realized volatility, from the engine
-  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {}, daily: {}, drift: {}, rv: {} };
+  // bars: underlying -> its 5-minute bars, sent with its next request; pull, rv: underlying -> its pull toward its fair
+  // value ({gap: log gap from the price, rate: how fast it closes, per year}) and realized volatility, from the engine
+  const o = { state: {}, ready: null, timer: null, mod: null, inst: null, sent: false, pace: {}, bars: {}, daily: {}, pull: {}, rv: {} };
   o.ready = (async () => {
     try {
       const db = await open();
@@ -520,8 +520,8 @@ export const kf = (() => {
     const out = JSON.parse(new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.aa_out_ptr(), x.aa_out_len())));
     if (out.error) throw new Error(out.error);
     o.merge(out.kf);
-    // the stock's drift (per year) and realized volatility, at either Model
-    if (req.und) { o.drift[req.und] = out.drift ?? o.drift[req.und] ?? null; o.rv[req.und] = out.rv ?? o.rv[req.und] ?? null; }
+    // the stock's pull toward its fair value and its realized volatility, at either Model
+    if (req.und) { o.pull[req.und] = out.gap != null ? { gap: out.gap, rate: out.pull_rate } : o.pull[req.und] ?? null; o.rv[req.und] = out.rv ?? o.rv[req.und] ?? null; }
     if (req.und && out.pace) { o.pace[req.und] = { ...out.pace, moves: { ...o.pace[req.und]?.moves, ...out.pace.moves } }; o.onPace?.(req.und); }
     return out.est || {};
   };
@@ -546,7 +546,7 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now(), api
   const m0 = OCC.exec(syms[0]), exp = `20${m0[2].slice(0, 2)}-${m0[2].slice(2, 4)}-${m0[2].slice(4, 6)}`;
   const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, until: { [exp]: expClose(exp), open: nextRegularOpen(now) } };
   if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
-  if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its drift (see loadPaceBars)
+  if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its pull toward its fair value (see loadPaceBars)
   // at 3-factor and 5-factor: the Model, and the factor data when the engine instance doesn't have it yet
   if (factorK()) { req.model = model.mode; const f = await kf.factorsFor(api); if (f) req.factors = f; }
   let est;
@@ -961,14 +961,14 @@ export function initStrategies(loadScript, acct) {
 
   // the stock's 5-minute bars over two weeks for the engine (at either Model): its realized volatility (kf.rv) and
   // its pace filter (its regime and fat-tailed moves at Model: Kalman filter, see kf.pace), sent with the next Kalman
-  // request; again after an hour. With them its daily closes over the last 500 days, for its drift (kf.drift): the
-  // velocity of their 72-day moving average, which the chance of profit carries; and at 3-factor and 5-factor, its
-  // daily betas to the published factors
+  // request; again after an hour. With them its daily closes over the last 500 days, for its pull toward its fair
+  // value (kf.pull), which the chance of profit carries; and at 3-factor and 5-factor, its daily betas to the
+  // published factors
   async function loadPaceBars(und) {
     if (st.pbars?.und === und && Date.now() - st.pbars.at < 3600e3) return;
     st.pbars = { und, at: Date.now() };
     try { const b = (await acct.api().intradayBars([und]))[und]; if (b?.length) kf.bars[und] = b; } catch (_) { st.pbars = null; }
-    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 500 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no drift */ }
+    try { const d = (await acct.api().dailyBars([und], new Date(Date.now() - 500 * 864e5).toISOString()))[und]; if (d?.length) kf.daily[und] = d; } catch (_) { /* no pull */ }
   }
   // ---- the 72-bar MA and Bollinger bands on each timeframe (bbCore): the closes behind them, by symbol
   const bbCl = new Map();    // symbol -> {day: closes, '1h': [[start, close]], ...}
@@ -3260,8 +3260,9 @@ export function initStrategies(loadScript, acct) {
     const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t);   // expected payoff per share
     // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
     const mq = kalmanish() ? kf.pace[st.und]?.moves?.[exp] : null;
-    // otherwise from the smile, centered where the stock's drift (its 72-day moving average's trend, per year) takes it
-    const mu = (kf.drift[st.und] ?? 0) * T;
+    // otherwise from the smile, centered where the stock's pull toward its fair value takes it
+    const pl = kf.pull[st.und];
+    const mu = pl ? pl.gap * (1 - Math.exp(-pl.rate * T)) : 0;
     const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x, mu);
     // and how uncertain the chance of profit is there: the moves one standard error of the filtered pace (rel)
     // larger and smaller (moves k times as large: the price at x is as likely as at spot·(x/spot)^(1/k) was)

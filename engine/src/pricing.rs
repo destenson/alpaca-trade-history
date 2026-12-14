@@ -120,7 +120,7 @@ pub fn vol_at(sm: &[(f64, f64)], x: f64) -> Option<f64> {
 /// The chance the stock finishes at or below ``x`` in ``t`` years, under the distribution the smile ``sm`` prices in:
 /// the slope of the put price in the strike, N(−d2) plus vega times the smile's slope there (taken over a quarter of
 /// a standard move either side, so noise between neighboring strikes doesn't swing it). ``mu``: the stock's expected
-/// log move by then beyond the smile's (its drift: the 72-day moving average's trend), which shifts the whole
+/// log move by then beyond the smile's (the pull toward its fair value, ``kalman::pull``), which shifts the whole
 /// distribution. The rate's own drift is left out, as the chance of profit always has.
 pub fn smile_cdf(sm: &[(f64, f64)], spot: f64, t: f64, x: f64, mu: f64) -> f64 {
     if !(x > 0.0) {

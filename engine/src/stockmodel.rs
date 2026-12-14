@@ -43,18 +43,19 @@ pub fn model(id: &str) -> Option<&'static dyn StockModel> {
 }
 
 // ------------------------------------------------------------------------------------- Kalman filter
-/// Model: Kalman filter: the stock's pace from its 5-minute bars (``kalman::Pace``) and the drift of its 72-day
-/// moving average (``kalman::ma_drift``), as every other figure at that Model takes them (``kalman::stock_moves``).
+/// Model: Kalman filter: the stock's pace from its 5-minute bars (``kalman::Pace``) and the pull toward its hidden
+/// fair value from its daily closes (``kalman::fair_gap``), as every other figure at that Model takes them
+/// (``kalman::stock_moves``).
 pub struct KalmanFilter;
 
 struct KalmanOutlook {
     pace: kalman::Pace,
-    drift: Option<f64>,
+    gap: Option<f64>,
 }
 
 impl Outlook for KalmanOutlook {
     fn moves(&self, s: &Span, n: usize) -> Vec<f64> {
-        kalman::stock_moves(&self.pace, self.drift, s, n, 1)
+        kalman::stock_moves(&self.pace, self.gap, s, n, 1)
     }
 }
 
@@ -68,7 +69,7 @@ impl StockModel for KalmanFilter {
         }
         let reg: Vec<(Ts, f64)> = seen.closes.iter().copied().filter(|p| crate::hours::in_regular_hours(&p.0)).collect();
         let pace = kalman::pace_of_closes(&reg, false)?;
-        Some(Box::new(KalmanOutlook { pace, drift: kalman::ma_drift_of(seen.daily) }))
+        Some(Box::new(KalmanOutlook { pace, gap: kalman::fair_gap_of(seen.daily) }))
     }
 }
 

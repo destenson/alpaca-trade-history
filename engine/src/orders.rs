@@ -271,22 +271,22 @@ pub fn parse_orders(raw: &[Value]) -> Vec<PendingOrder> {
 pub const POP_DRAWS: usize = 4000;
 /// The chance of profit at ``expiry`` from ``now``: under the distribution the expiration's volatility smile ``sm``
 /// prices in (``pricing::smile_cdf``), or with ``pace`` (Model: Kalman filter), the share of the stock's fat-tailed
-/// moves to then (``kalman::Pace::moves``) that end in profit. Either way centered where the stock's ``drift`` (the
-/// velocity of its daily 72-day moving average, per trading day) takes it.
-fn pop(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, drift: Option<f64>) -> Option<f64> {
-    pop_at(legs, spot, now, expiry, sm, pace, drift, 1.0)
+/// moves to then (``kalman::Pace::moves``) that end in profit. Either way centered where the pull toward the stock's
+/// fair value takes it (``kalman::pull``, from its ``gap``, ``kalman::fair_gap``).
+fn pop(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, gap: Option<f64>) -> Option<f64> {
+    pop_at(legs, spot, now, expiry, sm, pace, gap, 1.0)
 }
 
 /// ``pop`` with the volatility (the smile's, or the fat-tailed moves') scaled by ``k``.
 #[allow(clippy::too_many_arguments)]
-fn pop_at(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, drift: Option<f64>, k: f64) -> Option<f64> {
+fn pop_at(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, gap: Option<f64>, k: f64) -> Option<f64> {
     let expiry = expiry?;
     if spot == 0.0 {
         return None;
     }
     let t = crate::pricing::years(now, expiry);
     let days = t * rp::TRADING_DAYS;
-    let mu = drift.unwrap_or(0.0) * days;
+    let mu = crate::kalman::pull(gap, days);
     if let Some(p) = pace {
         let span = crate::hours::span(now, &crate::hours::expiry_time(expiry));
         let xs: Vec<f64> = p.moves(&span, POP_DRAWS, 1).iter().map(|m| spot * (k * m + mu).exp()).collect();
@@ -315,10 +315,10 @@ fn pop_at(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[
 /// ``pop``'s uncertainty at Model: Kalman filter (a standard deviation): half the change in it when the volatility
 /// is one standard error (``rel``, relative) higher and lower, together with the sampling error of the moves.
 #[allow(clippy::too_many_arguments)]
-fn pop_sd(p: f64, legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, drift: Option<f64>, rel: f64) -> Option<f64> {
+fn pop_sd(p: f64, legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[(f64, f64)], pace: Option<&crate::kalman::Pace>, gap: Option<f64>, rel: f64) -> Option<f64> {
     let rel = rel.clamp(0.0, 0.9);
-    let hi = pop_at(legs, spot, now, expiry, sm, pace, drift, 1.0 + rel)?;
-    let lo = pop_at(legs, spot, now, expiry, sm, pace, drift, 1.0 - rel)?;
+    let hi = pop_at(legs, spot, now, expiry, sm, pace, gap, 1.0 + rel)?;
+    let lo = pop_at(legs, spot, now, expiry, sm, pace, gap, 1.0 - rel)?;
     let draws = if pace.is_some() { p * (1.0 - p) / POP_DRAWS as f64 } else { 0.0 };
     Some(((hi - lo) / 2.0).hypot(draws.sqrt()))
 }
@@ -588,8 +588,8 @@ pub fn evaluate(
             if sm.is_empty() { iv.filter(|v| *v > 0.0).map(|v| vec![(spot, v)]).unwrap_or_default() } else { sm }
         };
         let pace = market.filter(|m| m.kalman).and(mu).and_then(|u| u.pace.clone());
-        let drift = mu.and_then(|u| u.drift);
-        po.pop = pop(&legs_in(&ur), spot, now, po.expiry, &sm, pace.as_deref(), drift);
+        let gap = mu.and_then(|u| u.fair_gap);
+        po.pop = pop(&legs_in(&ur), spot, now, po.expiry, &sm, pace.as_deref(), gap);
         // at Model: Kalman filter, how uncertain it is: from the stock's filtered pace's error, or (without its bars)
         // the legs' filtered volatilities' errors
         if let (Some(p), Some(m)) = (po.pop, market.filter(|m| m.kalman)) {
@@ -598,7 +598,7 @@ pub fn evaluate(
                 (!r.is_empty()).then(|| util::mean(&r))
             };
             if let Some(rel) = pace.as_ref().map(|p| p.rel).or_else(leg_rel) {
-                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, now, po.expiry, &sm, pace.as_deref(), drift, rel);
+                po.pop_sd = pop_sd(p, &legs_in(&ur), spot, now, po.expiry, &sm, pace.as_deref(), gap, rel);
             }
         }
         let mut curves = OrderCurves { x: g.curve_x.clone(), expiry: g.curve_expiry.clone(), today: g.curve_today.clone(), ..Default::default() };

@@ -646,14 +646,14 @@ pub fn day_range(a: &Analysis, und: &str) -> Value {
 /// Where `und` may be, for a payoff chart's price shading (payoff.js's ``xc``), at Model: Kalman filter: at the first
 /// expiration `exp`, from its fat-tailed moves (as the chance of profit takes them); and with `next_open` (while the
 /// market is closed), at the next open, from the gap still ahead (``kalman::Pace::moves`` over ``hours::span``). Both
-/// centered where the stock's drift takes it (``Underlying::drift``), as quantiles of its log move from the current
-/// price.
+/// centered where the pull toward its fair value takes it (``Underlying::fair_gap``), as quantiles of its log move from
+/// the current price.
 pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, next_open: bool) -> Value {
     let Some(u) = market.underlyings.get(und).filter(|_| market.kalman) else { return json!([]) };
     let Some(p) = u.pace.clone() else { return json!([]) };
-    let drift = u.drift.unwrap_or(0.0);
+    let gap = u.fair_gap;
     let qs = |to: crate::util::Ts, seed: u64| {
-        let mv = crate::kalman::stock_moves(&p, Some(drift), &crate::hours::span(&market.asof, &to), crate::orders::POP_DRAWS, seed);
+        let mv = crate::kalman::stock_moves(&p, gap, &crate::hours::span(&market.asof, &to), crate::orders::POP_DRAWS, seed);
         jvec(&crate::kalman::quantiles(&mv, crate::kalman::MOVE_QS), 6)
     };
     let mut out = vec![];
@@ -990,8 +990,8 @@ impl<'a> Report<'a> {
             m.kalman = self.kalman;
             for u in m.underlyings.values_mut() {
                 u.pace = a.bundle.intraday.get(&u.symbol).and_then(|b| crate::kalman::pace_of(&u.symbol, b));
-                // its drift (the 72-day moving average's trend), which the chance of profit carries at either Model
-                let daily = a.bundle.bars.get(&u.symbol).filter(|b| b.as_array().map(|x| x.len()).unwrap_or(0) > crate::kalman::MA_DAYS).or_else(|| a.bundle.trend_bars.get(&u.symbol));
+                // its gap to its fair value, whose pull the chance of profit carries at either Model
+                let daily = a.bundle.bars.get(&u.symbol).filter(|b| b.as_array().map(|x| x.len()).unwrap_or(0) >= crate::kalman::FAIR_MIN_DAYS).or_else(|| a.bundle.trend_bars.get(&u.symbol));
                 // at the 3- and 5-factor models, its pace from its factors and its own moves (see ``factors``)
                 if let (Some(k), Some(b)) = (crate::factors::active(), a.bundle.intraday.get(&u.symbol)) {
                     let volatile = u.pace.as_ref().and_then(|p| p.volatile);
@@ -1000,7 +1000,7 @@ impl<'a> Report<'a> {
                     }
                 }
                 u.kf_vol = u.pace.as_ref().map(|p| (p.vol, p.rel));
-                u.drift = daily.and_then(crate::kalman::ma_drift);
+                u.fair_gap = daily.and_then(crate::kalman::fair_gap);
                 if self.kalman {
                     u.realized_vol = u.kf_vol.map(|v| v.0).or(u.realized_vol);
                 }
