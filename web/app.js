@@ -1280,6 +1280,8 @@ try {                     // restored after an automatic reload for a new versio
   if (keep) {
     currentTab = /^[a-z]{1,30}$/.test(keep.tab || '') ? keep.tab : null;
     currentView = keep.view === 'share' ? 'share' : 'full';
+    $('viewFull').classList.toggle('on', currentView === 'full');     // the switch shows the view that comes back
+    $('viewShare').classList.toggle('on', currentView === 'share');
     if (Number.isFinite(keep.y)) resumeY = Math.max(0, keep.y);
   }
 } catch (e) { /* storage unavailable */ }
