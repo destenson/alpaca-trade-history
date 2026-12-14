@@ -344,6 +344,7 @@ class Alpaca {
   cancelOrder(id) { return this.send('DELETE', `/v2/orders/${encodeURIComponent(id)}`); }
   getOrder(id) { return this.send('GET', `/v2/orders/${encodeURIComponent(id)}?nested=true`); }
   placeOrder(body) { return this.send('POST', '/v2/orders', body); }
+  orderByClientId(cid) { return this.send('GET', `/v2/orders:by_client_order_id?client_order_id=${encodeURIComponent(cid)}`); }
   // the latest closed orders, newest submitted first, or only those submitted after `after` (Alpaca's "after"
   // filters on when an order was submitted, not when it was cancelled)
   // (one download serves the calls of the next 30 seconds that ask for the same or a later `after`: a refresh asks
@@ -2590,7 +2591,8 @@ function openOrderDialog(d, place = false) {
   // an order that only opens option contracts can carry a take-profit (this app places the closing order on
   // the fill); a changed order (or the one a swap replaces) shows the one it has
   ordCur.tpOk = tpEligible(o) && !ordCur.roll && !ordCur.closing;
-  ordCur.tp0 = ordCur.tpOk && !place ? tpOf(ordCur.id)?.pct ?? null : null;
+  ordCur.tp0 = ordCur.tpOk && !place ? tpFor(o)?.pct ?? null : null;
+  ordCur.tpTag = ordCur.tpOk && !place ? tpTagOf(o) : null;
   $('ordTpRow').hidden = !ordCur.tpOk;
   $('ordTpOn').checked = ordCur.tp0 !== null;
   $('ordTp').value = ordCur.tp0 !== null ? String(ordCur.tp0) : '';
@@ -2652,7 +2654,7 @@ function tpSync() {
         `Once it fills, this app places a GTC closing order for what filled: ${closeTxt} if it fills at this limit, ` +
         `a profit of ${money2(v.pct / 100 * Math.abs(net) * c.qty * c.mult)} (${v.pct}% of the premium). The price is worked out from the actual fill.` + maxTxt;
     } else t = maxTxt.trim();
-    t += ' Works only while this app is open in this browser.';
+    t += ' Works while this app is open on a device signed in to this account.';
   }
   $('ordTpNote').textContent = t; $('ordTpNote').hidden = !t;
 }
@@ -2857,8 +2859,10 @@ $('ordGo').addEventListener('click', async () => {
     c.tpOnly = nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged && c.tpChanged;
     if (c.tpOnly) {
       $('ordConfirm').textContent = c.tp
-        ? `Save a take-profit of ${c.tp}% of the premium on this order. Nothing is sent to Alpaca now: once the order fills, this app places a GTC closing order for what filled, while it is open in this browser.`
-        : 'Remove the take-profit from this order. Nothing is sent to Alpaca.';
+        ? `Save a take-profit of ${c.tp}% of the premium on this order. Nothing is sent to Alpaca now: once the order fills, this app places a GTC closing order for what filled, while it is open in this browser.` +
+          (c.tpTag ? ` Other devices still follow the ${c.tpTag}% saved with the order at Alpaca, and whichever acts first places the closing order.` : '')
+        : 'Remove the take-profit from this order. Nothing is sent to Alpaca.' +
+          (c.tpTag ? ` Other devices signed in to this account still follow the ${c.tpTag}% saved with the order at Alpaca.` : '');
       $('ordConfirm').hidden = false;
       c.reviewed = true;
       $('ordGo').textContent = 'Confirm: save';
@@ -2963,7 +2967,7 @@ $('ordGo').addEventListener('click', async () => {
       ? `Cancel this order, then place the same legs and quantity as a ${T} order${c.noExt && !c.sl ? ' with extended hours' : ''} at the new limit: ${what}. ` +
         'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
       : `Replace the order's limit ${what}${tifChg}. Alpaca cancels the old order and places the new one at once.`) +
-      (c.tp ? ` Take-profit: once it fills, this app places a GTC closing order for what filled at ${c.tp}% of the premium, while it is open in this browser.` : c.tpChanged ? ' The take-profit is removed.' : '') + bpNote;
+      (c.tp ? ` Take-profit: once it fills, this app places a GTC closing order for what filled at ${c.tp}% of the premium, while it is open on a device signed in to this account.` : c.tpChanged ? ' The take-profit is removed.' : '') + bpNote;
     $('ordConfirm').hidden = false;
     c.reviewed = true;
     $('ordGo').textContent = c.conflicts?.length ? 'Confirm cancel & re-place' : c.place ? 'Confirm: place order' : c.recreate ? 'Confirm cancel & re-place' : 'Confirm change';
@@ -2983,7 +2987,9 @@ $('ordGo').addEventListener('click', async () => {
   const api = new Alpaca(lastCreds);
   if (c.place && !c.conflicts?.length) {
     try {
-      const res = await api.placeOrder(c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif));
+      const body = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
+      if (c.tpOk && c.tp) tpTagged(body, c.tp);
+      const res = await api.placeOrder(body);
       tpMove(res);
       await afterOrderChange(`· ${c.und} ${c.buyNew ? `limit buy of ${c.qty} placed` : c.roll ? 'roll order placed' : c.opening ? 'new order placed' : c.closing ? (c.sl ? 'OCO closing order placed' : 'closing order placed') : 'order placed again'} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'})`);
     } catch (e) {
@@ -3001,7 +3007,13 @@ $('ordGo').addEventListener('click', async () => {
         const body = { limit_price: (nl < 0 ? '-' : '') + fmtPx(c, nl) };
         if (c.tifChanged) body.time_in_force = c.tif;
         if (c.qtyChanged) body.qty = String(c.qty);
-        res = await api.replaceOrder(c.id, body);
+        if (c.tpOk && c.tp) tpTagged(body, c.tp);
+        try { res = await api.replaceOrder(c.id, body); } catch (e) {
+          // refused for the take-profit tag alone: nothing changed, so it is sent again without it
+          if (!body.client_order_id || !(e.status === 400 || e.status === 422) || !/client.?order/i.test(e.message)) throw e;
+          delete body.client_order_id;
+          res = await api.replaceOrder(c.id, body);
+        }
         changed = true;
         tpMove(res);
       }
@@ -3115,6 +3127,7 @@ $('ordGo').addEventListener('click', async () => {
   try {
     const nb = c.sl ? ocoBody(c.order, nl, c.sl, c.tif) : orderBody(c.order, nl, c.tif);
     if (c.qtyChanged) nb.qty = String(c.qty);
+    if (c.tpOk && c.tp) tpTagged(nb, c.tp);
     const res = await placeRetry(nb);
     tpMove(res);
     if (c.conflicts?.length) {
@@ -3137,12 +3150,13 @@ $('ordGo').addEventListener('click', async () => {
         return;
       }
       if (c.swap) {
-        const back = await placeRetry(orderBody(c.swap, +c.swap.limit_price));
+        const back = await placeRetry(c.tp0 ? tpTagged(orderBody(c.swap, +c.swap.limit_price), c.tp0) : orderBody(c.swap, +c.swap.limit_price));
         if (c.tp0 && back?.id) { tpSet(c.id, 0); tpSet(back.id, c.tp0); }
         await afterOrderChange(`· ${c.und}: Alpaca rejected the changed order (${e.message}); the original order was placed again at ${dc(swapLim(c.swap), true)}`, true);
         return;
       }
-      const back = await placeRetry(c.isOco && old ? ocoBody(c.order, c.lim, old) : orderBody(c.order, c.lim));
+      const ob = c.isOco && old ? ocoBody(c.order, c.lim, old) : orderBody(c.order, c.lim);
+      const back = await placeRetry(c.tp0 ? tpTagged(ob, c.tp0) : ob);
       if (c.tp0 && back?.id) { tpSet(c.id, 0); tpSet(back.id, c.tp0); }
       await afterOrderChange(`· ${c.und}: Alpaca rejected the new order (${e.message}); the original order was placed again at ${dc(c.lim, c.mleg)}`, true);
     } catch (e2) {
@@ -3155,10 +3169,22 @@ $('ordGo').addEventListener('click', async () => {
 // Alpaca has no bracket, OTO or OCO for options, so the page does it: a take-profit set on an opening option
 // order (saved in this browser, by order id) becomes a GTC closing order for everything that filled once the
 // opening order is done. Its price comes from the actual fill: a profit of `pct` percent of the premium.
-// It works only while the app is open in this browser: it listens to the trade stream's order events and
-// checks again whenever the app downloads the open orders anyway (load, refresh), with no polling of its own.
+// It works only while the app is open: it listens to the trade stream's order events and checks again
+// whenever the app downloads the open orders anyway (load, refresh), with no polling of its own.
+// The take-profit also travels with the order, in its client_order_id ("tp30-<random>"), so every device
+// signed in to the account acts on the fill; the closing order's own id ("tp-<order id>") is unique at Alpaca,
+// so only the first device places it. A change made later (without replacing the order) stays in this browser.
 const TP_KEY = 'alpaca-analyzer.takeprofit.v1';
 const TP_KEEP_MS = 120 * 864e5;        // a GTC order lasts 90 days: an entry older than that is dropped
+const TP_TAG = /^tp(\d{1,4}(?:\.\d{1,4})?)-/;
+// the take-profit an order carries in its client_order_id, or null
+const tpTagOf = (o) => { const m = TP_TAG.exec(o?.client_order_id || ''); const p = m ? +m[1] : NaN; return p > 0 ? p : null; };
+// an order body that carries take-profit `pct` in its client_order_id (unchanged if `pct` can't be written there)
+function tpTagged(body, pct) {
+  const t = String(pct);
+  if (pct > 0 && /^\d{1,4}(\.\d{1,4})?$/.test(t) && globalThis.crypto?.randomUUID) body.client_order_id = `tp${t}-${crypto.randomUUID()}`;
+  return body;
+}
 function tpAll() {
   try { const v = JSON.parse(localStorage.getItem(TP_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch (_) { return {}; }
 }
@@ -3167,8 +3193,18 @@ const tpOf = (id) => { const t = tpAll()[id]; return t && Number.isFinite(t.pct)
 function tpSet(id, pct) {
   if (typeof id !== 'string' || !id) return;
   const all = tpAll();
-  if (pct) all[id] = { pct, at: Date.now() }; else delete all[id];
+  // removed (or acted on): kept as "off", so a take-profit tagged on the order isn't taken up again here
+  all[id] = pct ? { pct, at: Date.now() } : { off: true, at: Date.now() };
   tpWrite(all);
+}
+function tpPut(id, entry) { const all = tpAll(); all[id] = entry; tpWrite(all); }
+// the take-profit this browser follows for order `o`: its own entry (set, changed or removed here), else the tag
+function tpFor(o) {
+  if (!o) return null;
+  const e = tpAll()[o.id];
+  if (e) return tpOf(o.id);
+  const p = tpTagOf(o);
+  return p ? { pct: p, tag: true } : null;
 }
 const tpLegs = (o) => (o.legs?.length ? o.legs : [o]);
 // an order that only opens option contracts: the kind a take-profit can follow
@@ -3204,17 +3240,43 @@ function tpCloseBody(o, close) {
   }
   return { ...base, symbol: o.symbol, side: flip(o.side), position_intent: `${flip(o.side)}_to_close`, limit_price: Math.abs(close).toFixed(2) };
 }
-let tpBusy = false, tpAgain = false;
+let tpBusy = false, tpAgain = false, tpScanAt = 0, tpScanKey = '';
 // Look at each order with a take-profit that isn't open any more (`open`: the open orders just downloaded,
 // or null to ask Alpaca about each one), and place its closing order once it is done with a fill.
 async function tpCheck(open = null) {
   if (!lastCreds) return;
-  const ids = Object.keys(tpAll());
-  if (!ids.length) return;
   if (tpBusy) { tpAgain = true; return; }
   tpBusy = true;
   try {
     const api = new Alpaca(lastCreds);
+    // take-profits tagged on orders (placed on any device): an open one is followed from here on; a filled one
+    // this browser never saw open (it was closed meanwhile) is acted on only while its contracts are still held
+    const all = tpAll();
+    let late = false, add = false;
+    for (const o of open || []) {
+      const p = tpTagOf(o);
+      if (p && !all[o.id]) { all[o.id] = { pct: p, at: Date.parse(o.created_at) || Date.now() }; add = true; }
+    }
+    // the closed orders: the latest ones the first time (the report downloads them anyway), then only those
+    // submitted since the last look (an order submitted before then was open or closed at that look)
+    let closed = [];
+    const scanAt = Date.now();
+    if (tpScanKey !== api.dataKey) { tpScanKey = api.dataKey; tpScanAt = 0; }     // another account: from the start
+    try {
+      closed = (await api.closedOrders(tpScanAt ? new Date(tpScanAt - 10 * 6e4).toISOString() : undefined)) || [];
+      tpScanAt = scanAt;
+    } catch (_) { /* offline: next time */ }
+    for (const o of closed) {
+      const p = tpTagOf(o), at = Date.parse(o.created_at);
+      if (!p || all[o.id] || !(Date.now() - at < TP_KEEP_MS)) continue;
+      if (o.status !== 'filled' && !(+o.filled_qty > 0 && ['canceled', 'expired', 'done_for_day'].includes(o.status))) continue;
+      all[o.id] = { pct: p, at, late: true }; add = late = true;
+    }
+    for (const [id, e] of Object.entries(all)) if (e.off && !(Date.now() - e.at < TP_KEEP_MS)) { delete all[id]; add = true; }
+    if (add) tpWrite(all);
+    let held = null;
+    if (late) { try { held = (await api.positions()) || []; } catch (_) { held = null; } }
+    const ids = Object.keys(all).filter((id) => !all[id].off);
     const openIds = new Set((open || []).filter((o) => o.status !== 'partially_filled').map((o) => o.id));
     for (const id of ids) {
       const t = tpOf(id);
@@ -3229,8 +3291,18 @@ async function tpCheck(open = null) {
       const filled = +o.filled_qty;
       if (!(filled > 0)) { tpSet(id, 0); continue; }               // ended without a fill: nothing to close
       if (o.status === 'done_for_day') continue;                   // may still fill on the next session
+      if (t.late && held === null) continue;                       // the positions aren't known: next time
       tpSet(id, 0);           // from here it is placed at most once: a failure is reported, not retried
       const und = (OCC.exec(tpLegs(o)[0].symbol || '') || [])[1] || '';
+      // its closing order was placed already (by another device; it may have filled or been cancelled since)
+      try { await api.orderByClientId(`tp-${id}`); continue; } catch (e) { if (e.status !== 404) { tpPut(id, t); continue; } }
+      // a fill this browser didn't see happen: only while the account still holds what it opened
+      if (t.late) {
+        const qty = new Map(held.map((p) => [p.symbol, +p.qty]));
+        const ok = tpLegs(o).every((l) => { const q = qty.get(l.symbol) || 0, need = +o.filled_qty * (o.legs?.length ? (+l.ratio_qty || 1) : 1);
+          return l.side === 'sell' ? -q >= need : q >= need; });
+        if (!ok) { console.info('take-profit:', `${und}: the contracts that filled aren't held any more, so no closing order was placed`); continue; }
+      }
       const net = tpFillNet(o);
       if (net === null || !(Math.abs(net) > 0)) { tpReport(`· ${und} take-profit: the fill price isn't known, so no closing order was placed`, true); continue; }
       const close = tpClosePx(net, t.pct);
@@ -3274,16 +3346,17 @@ function tpMark() {
   const box = $('report');
   if (!box) return;
   box.querySelectorAll('.xbadge.tp').forEach((b) => b.remove());
-  const all = tpAll();
   for (const b of box.querySelectorAll('button.ord-edit[data-oid]')) {
-    const t = tpOf(b.dataset.oid);
-    if (!t || !all[b.dataset.oid]) continue;
+    const o = (lastOrders || []).find((x) => x.id === b.dataset.oid);
+    const t = o ? tpFor(o) : tpOf(b.dataset.oid);
+    if (!t) continue;
     let ref = {};
     try { ref = JSON.parse(b.dataset.ref || '{}'); } catch (_) { /* no reference prices */ }
     if (ref.prefill != null) continue;          // a reference price (natural, estimate), not the limit itself
     const s = document.createElement('span');
     s.className = 'xbadge dn tp';
-    s.title = `Take-profit: once this order fills, a GTC closing order at ${t.pct}% of the premium is placed while this app is open in this browser`;
+    s.title = `Take-profit: once this order fills, a GTC closing order at ${t.pct}% of the premium is placed while this app is open ` +
+      (o && tpTagOf(o) === t.pct ? 'on a device signed in to this account' : 'in this browser');
     s.textContent = `TP ${t.pct}%`;
     b.after(' ', s);
   }
