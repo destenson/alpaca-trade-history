@@ -1,7 +1,8 @@
 // The shared market-data layer: every stock bar, stock snapshot, option snapshot, option chain and market clock the
 // page downloads goes through here (Alpaca's methods in app.js call these), so the report, its live updates and the
-// Strategy explorer read one cache and nothing is downloaded twice. In memory only, for the page's lifetime: the
-// report's saved history (IndexedDB) is unchanged, so the live app and /dev/ (same origin) keep reading it as before.
+// Strategy explorer read one cache and nothing is downloaded twice. Kept in memory for the page's lifetime, and on the
+// device in its own IndexedDB database (see "saved bars" below): the report's saved history is unchanged, so the
+// live app and /dev/ (same origin) keep reading it as before.
 //
 // When something is downloaded again ("settled until" rules, from hours.js):
 //  - stock bars: kept per (symbol, timeframe, feed, adjustment). A request covered by what's kept is answered from
@@ -94,7 +95,10 @@ async function loadSaved(s, api, keys) {
 function saveLater(s, api, k, timeframe, now, grew = false) {
   const e = s.bars.get(k);
   // new history (a first, earlier or full download) is saved at once; new latest bars at most every SAVE_MS
-  if (!saved || !e || !savable(timeframe) || (!grew && now - (e.savedAt || 0) < SAVE_MS)) return;
+  // (and at once when no stock session can change them before the next one opens, so a new page needn't download them)
+  const quiet = stocksSettled(now, now) && !e.savedQuiet;
+  if (!saved || !e || !savable(timeframe) || (!grew && !quiet && now - (e.savedAt || 0) < SAVE_MS)) return;
+  e.savedQuiet = stocksSettled(now, now);
   e.savedAt = now;
   let { from, list } = e;
   if (timeframe !== '1Day') {
@@ -102,6 +106,30 @@ function saveLater(s, api, k, timeframe, now, grew = false) {
     if (from < cut) { from = cut; list = list.filter((b) => Date.parse(b.t) >= cut); }
   }
   saved.put(`${api.dataKey || ''}|${k}`, { from, list: list.map(slim), at: e.at, end: e.end, fullAt: e.fullAt }).catch(() => {});
+}
+
+// Snapshots, option chains, the clock and the explorer's contract lists are saved too, while the market that moves
+// them is closed (downloaded when their `settled` rule already held), so a reload or a new page reads them instead of
+// downloading them again until it opens. Records of these kinds carry when they can be dropped (`drop`), and app.js
+// drops the stale ones when the page loads.
+export const KEEP_CLOSED_DAYS = 5;
+/** A record saved under `k` (without the keys' prefix), or null. */
+export async function savedGet(api, k) {
+  if (!saved) return null;
+  try { return await saved.get(`${api.dataKey || ''}|${k}`); } catch (_) { return null; }
+}
+/** Saves `entry` under `k` (without the keys' prefix), to be dropped after KEEP_CLOSED_DAYS. */
+export function savedPut(api, k, entry, now = Date.now()) {
+  if (saved) saved.put(`${api.dataKey || ''}|${k}`, entry, now + KEEP_CLOSED_DAYS * 864e5).catch(() => {});
+}
+// the kept entries of `map` under `keys` (each once a page) that aren't in memory yet, from the device
+async function loadKept(s, api, map, keys, prefix) {
+  if (!saved) return;
+  await Promise.all(keys.filter((k) => !map.has(k) && !s.tried.has(`${prefix}|${k}`)).map(async (k) => {
+    s.tried.add(`${prefix}|${k}`);
+    const e = await savedGet(api, `${prefix}|${k}`);
+    if (e && typeof e.at === 'number' && !map.has(k)) map.set(k, e);
+  }));
 }
 
 // ------------------------------------------------------------------------------------------- stock bars
@@ -236,16 +264,20 @@ export async function snapshots(api, kind, symbols, net, settled) {
   const key = (sym) => `${kind}|${sym}`;
   const syms = [...new Set(symbols)];
   return serial(s, syms.map(key), async () => {
+    await loadKept(s, api, map, syms.map(key), 'snap');
     // a miss isn't kept long; a streamed symbol's snapshot is kept while it streams
     // (the overnight feed has nothing for a symbol that hasn't traded in it: that holds as long as a snapshot would)
-    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || ((e.v || kind === 'stock overnight') && settled(e.at, now, sym)));
+    // (nor has an option contract that a download answering for others had nothing for: `m`)
+    const ok = (sym, e) => e && (now - e.at < (e.v && streams(s, kind, sym) ? STREAM_SNAP_MS : SNAP_MS) || ((e.v || e.m || kind === 'stock overnight') && settled(e.at, now, sym)));
     const need = syms.filter((sym) => !ok(sym, map.get(key(sym))));
     if (need.length) {
       count(`snapshots ${kind}`, false);
-      const got = await net(need);
+      const got = await net(need), answered = kind === 'option' && Object.keys(got).length > 0;
       for (const sym of need) {
-        const old = map.get(key(sym)), v = got[sym] ?? null;
-        map.set(key(sym), { at: now, v: old?.p && v ? newer(old.v, v) : v, p: old?.p && !!v });
+        const old = map.get(key(sym)), v = got[sym] ?? null, m = !v && answered;
+        map.set(key(sym), { at: now, v: old?.p && v ? newer(old.v, v) : v, p: old?.p && !!v, m });
+        // downloaded while its market is closed: kept on the device until it opens
+        if ((v || m || kind === 'stock overnight') && settled(now, now, sym)) savedPut(api, `snap|${key(sym)}`, { at: now, v, m }, now);
       }
     } else count(`snapshots ${kind}`, true);
     const out = {};
@@ -259,6 +291,7 @@ export async function snapshots(api, kind, symbols, net, settled) {
 export async function optionChain(api, und, exp, range, net) {
   const s = store(api), k = `${und}|${exp}|${range?.gte ?? ''}|${range?.lte ?? ''}`;
   return serial(s, [`chain|${k}`], async () => {
+    await loadKept(s, api, s.chains, [k, ...(range ? [`${und}|${exp}||`] : [])], 'chain');
     const now = Date.now(), e = s.chains.get(k);
     if (e && (now - e.at < SNAP_MS || optionsSettled(e.at, now, und))) { count('option chain', true); return e.v; }
     // the whole expiration kept covers a strike range of it
@@ -274,6 +307,7 @@ export async function optionChain(api, und, exp, range, net) {
     count('option chain', false);
     const v = await net();
     s.chains.set(k, { at: now, v });
+    if (optionsSettled(now, now, und)) savedPut(api, `chain|${k}`, { at: now, v }, now);
     return v;
   });
 }
@@ -285,6 +319,7 @@ export async function optionChains(api, und, exps, net) {
   const s = store(api), list = [...new Set(exps)].sort();
   const k = (exp) => `${und}|${exp}||`;
   return serial(s, list.map((exp) => `chain|${k(exp)}`), async () => {
+    await loadKept(s, api, s.chains, list.map(k), 'chain');
     const now = Date.now(), out = {};
     const kept = (exp) => { const e = s.chains.get(k(exp)); return e && (now - e.at < SNAP_MS || optionsSettled(e.at, now, und)) ? e : null; };
     const need = list.filter((exp) => !kept(exp));
@@ -296,7 +331,11 @@ export async function optionChains(api, und, exps, net) {
         const d = sym.slice(-15, -9), exp = `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4, 6)}`;
         if (by[exp]) by[exp][sym] = snap;
       }
-      for (const exp of need) s.chains.set(k(exp), { at: now, v: { rows: by[exp], feed: v.feed } });
+      const keep = optionsSettled(now, now, und);
+      for (const exp of need) {
+        s.chains.set(k(exp), { at: now, v: { rows: by[exp], feed: v.feed } });
+        if (keep) savedPut(api, `chain|${k(exp)}`, s.chains.get(k(exp)), now);
+      }
     }
     for (const exp of list) out[exp] = s.chains.get(k(exp)).v;
     return out;
@@ -306,13 +345,24 @@ export async function optionChains(api, und, exps, net) {
 /** The market clock through the cache: kept until the market next opens or closes, at most CLOCK_MS; the kept copy's
  *  timestamp is the current time. */
 export async function clock(api, net) {
-  const s = store(api), now = Date.now(), c = s.clock;
-  if (c && now - c.at < CLOCK_MS && now < c.flip) { count('clock', true); return { ...c.v, timestamp: new Date(now).toISOString() }; }
+  const s = store(api);
+  // while closed, the next open is known: a page loaded before it reads the clock it saved (as the open makes it stale)
+  const kept = (c, now) => c && now < c.flip && (now - c.at < CLOCK_MS || (c.v && !c.v.is_open && c.saved));
+  const answer = (c, now) => { count('clock', true); return { ...c.v, timestamp: new Date(now).toISOString() }; };
+  if (kept(s.clock, Date.now())) return answer(s.clock, Date.now());
   return serial(s, ['clock'], async () => {
+    if (!s.clock && !s.tried.has('clock') && saved) {
+      s.tried.add('clock');
+      const c = await savedGet(api, 'clock');
+      if (c && typeof c.at === 'number' && c.v && !s.clock) s.clock = { ...c, saved: true };
+    }
+    const now = Date.now();
+    if (kept(s.clock, now)) return answer(s.clock, now);
     count('clock', false);
     const v = await net();
     const flip = Date.parse(v?.is_open ? v?.next_close : v?.next_open) || now + CLOCK_MS;
     s.clock = { at: Date.now(), v, flip };
+    if (v && !v.is_open && flip > now) savedPut(api, 'clock', s.clock, now);
     return v;
   });
 }

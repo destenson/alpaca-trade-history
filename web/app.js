@@ -205,13 +205,33 @@ data.useSaved({
     if (!rec || !key) return null;
     return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, key, rec.ct)));
   },
-  async put(k, entry) {
+  // (`drop`: when the record can be deleted; snapshots, chains and the clock have one, bars don't: their ids and drop
+  // times are listed in localStorage, so the stale ones are deleted without reading the database through)
+  async put(k, entry, drop) {
     const key = await cacheKey(true), iv = crypto.getRandomValues(new Uint8Array(12)), id = await barsId(k);
     const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(entry)));
     await barsDo('readwrite', (st) => st.put({ iv, ct }, id));
+    if (drop) { const m = droppable(); m[id] = drop; droppable(m); }
   },
 });
+const DROP_STORE = 'alpaca-analyzer.bars-drop.v1';
+function droppable(m) {
+  try {
+    if (m) { localStorage.setItem(DROP_STORE, JSON.stringify(m)); return m; }
+    return JSON.parse(localStorage.getItem(DROP_STORE) || '{}') || {};
+  } catch (_) { return {}; }
+}
+// the saved quotes, chains and clocks past their drop time are deleted when the page loads
+(async () => {
+  const m = droppable(), now = Date.now(), old = Object.keys(m).filter((id) => !(m[id] >= now));
+  if (!old.length) return;
+  try { for (const id of old) await barsDo('readwrite', (st) => st.delete(id)); } catch (_) { return; }
+  const left = droppable();
+  for (const id of old) if (!(left[id] >= now)) delete left[id];
+  droppable(left);
+})();
 async function clearSavedBars() {
+  try { localStorage.removeItem(DROP_STORE); } catch (_) { /* storage unavailable */ }
   barsDb?.then((db) => db.close()).catch(() => {});
   barsDb = null;
   await new Promise((resolve) => { const r = indexedDB.deleteDatabase(BARS_DB); r.onsuccess = r.onerror = r.onblocked = () => resolve(); });
@@ -252,7 +272,7 @@ const closedSeen = new Map();   // dataKey -> the last closed-orders download {a
 const OPTION_ROOTS = new Map();     // underlying -> its contracts' roots, when the explorer has listed them (fetchChain)
 // Option quotes are asked for from OPRA by name: with no feed named, Alpaca answers an account without OPRA from the
 // indicative feed without saying so. false once OPRA refused (403), so the page asks the indicative feed directly after that.
-let opraOk = null;
+let opraOk = null, opraSaved = null;
 const optionFeeds = () => (opraOk === false ? ['indicative'] : ['opra', 'indicative']);
 const opraRefused = (e) => { if (e?.status === 403) opraOk = false; };
 const opraAnswered = (feed) => { if (feed === 'opra') opraOk = true; };
@@ -527,11 +547,18 @@ class Alpaca {
 
   // The option quotes' feed ('opra' or 'indicative'): known once any option quote was downloaded this page load,
   // else asked once with `sample` (an option contract); null when it can't be told.
+  // The answer is saved on the device while the options market stays closed, so a reload then doesn't ask again.
   async optionFeed(sample) {
+    if (opraOk === null && sample) {
+      const kept = await data.savedGet(this, 'opra');
+      if (kept && typeof kept.ok === 'boolean' && data.optionsSettled(kept.at)) opraOk = opraSaved = kept.ok;
+    }
     if (opraOk === null && sample) {
       try { await this.get(`${DATA}/v1beta1/options/snapshots`, { symbols: sample, feed: 'opra' }); opraOk = true; }
       catch (e) { opraRefused(e); }
     }
+    const now = Date.now();
+    if (opraOk !== null && opraSaved !== opraOk && data.optionsSettled(now, now)) { data.savedPut(this, 'opra', { at: now, ok: opraOk }, now); opraSaved = opraOk; }
     return opraOk === null ? null : opraOk ? 'opra' : 'indicative';
   }
 

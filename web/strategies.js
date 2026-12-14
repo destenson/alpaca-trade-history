@@ -8,7 +8,7 @@ import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
 import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsExtendedList, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
-import { INTRADAY_DAYS } from './data.js';
+import { INTRADAY_DAYS, savedGet, savedPut } from './data.js';
 import { timeAxis } from './backtest.js';
 export { expClose };
 
@@ -751,7 +751,7 @@ export function initStrategies(loadScript, acct) {
     if (kept?.day === todayISO()) return kept.byExp;
     // a download already under way (another screener list asking for the same symbol) is shared, not repeated
     let p = contractsWait.get(und);
-    if (!p) { p = fetchContracts(und); contractsWait.set(und, p); p.finally(() => contractsWait.delete(und)).catch(() => {}); }
+    if (!p) { p = savedContracts(und); contractsWait.set(und, p); p.finally(() => contractsWait.delete(und)).catch(() => {}); }
     const byExp = await p;
     contractsByUnd.set(und, { day: todayISO(), byExp });
     // the roots its chain is downloaded by (VIX's weeklies are VIXW contracts)
@@ -759,6 +759,21 @@ export function initStrategies(loadScript, acct) {
     for (const e of Object.values(byExp)) for (const m of [e.C, e.P]) for (const sym of m.values()) roots.add(OCC.exec(sym)[1]);
     for (const r of roots) if (r !== und) ROOT_UND.set(r, und);
     acct.api()?.setOptionRoots(und, roots);
+    return byExp;
+  }
+  // the day's list saved on the device (a reload or a new page reads it instead of downloading it again)
+  async function savedContracts(und) {
+    const api = acct.api(), day = todayISO();
+    const kept = api && await savedGet(api, `contracts|${und}`);
+    if (kept?.day === day && Array.isArray(kept.list)) {
+      const byExp = {};
+      for (const [exp, t, k, sym] of kept.list) (byExp[exp] ||= { C: new Map(), P: new Map() })[t].set(k, sym);
+      return byExp;
+    }
+    const byExp = await fetchContracts(und);
+    const list = [];
+    for (const [exp, e] of Object.entries(byExp)) for (const t of ['C', 'P']) for (const [k, sym] of e[t]) list.push([exp, t, k, sym]);
+    if (api) savedPut(api, `contracts|${und}`, { day, list });
     return byExp;
   }
   async function fetchContracts(und) {
