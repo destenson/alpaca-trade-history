@@ -182,6 +182,8 @@ export function setOptionsHours(assets) {
   extendedSet = new Set(list.filter((a) => a.attributes.includes('has_options_extended_hours')).map((a) => a.symbol));
   lateSet = new Set(list.filter((a) => a.attributes.includes('options_late_close')).map((a) => a.symbol));
 }
+/** The underliers whose options trade in the Early Morning and After Hours sessions, sorted. */
+export const optionsExtendedList = () => [...extendedSet].sort();
 /** Whether `und`'s options trade in the Early Morning and After Hours sessions. */
 export const optionsExtended = (und) => extendedSet.has(und);
 /** Whether `und`'s options trade in the regular session until 16:15 (13:15 on early-close days). */

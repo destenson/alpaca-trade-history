@@ -7,7 +7,7 @@
 import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
-import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
+import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsExtendedList, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
 import { INTRADAY_DAYS } from './data.js';
 import { timeAxis } from './backtest.js';
 export { expClose };
@@ -1195,11 +1195,37 @@ export function initStrategies(loadScript, acct) {
     const when = a?.date ? new Date(a.date).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
     return { symbols: syms, when };
   }
+  // The underliers whose options trade in the extended sessions (hours.js: Alpaca's has_options_extended_hours), then
+  // the indexes whose options Alpaca trades (its active, tradable us_index assets with options, the other roots
+  // left out), those held and those whose options Alpaca can't trade left out.
+  let indexSyms;
+  async function extOf(held) {
+    const api = acct.api();
+    if (api) indexSyms ||= api.get(`${api.base}/v2/assets`, { status: 'active', asset_class: 'us_index' })
+      .then((list) => (Array.isArray(list) ? list : []).filter((a) => a.tradable === true && Array.isArray(a.attributes) && a.attributes.includes('has_options') && !ROOT_UND.has(a.symbol) && TICKER.test(a.symbol)).map((a) => a.symbol).sort())
+      .catch(() => { indexSyms = null; return []; });
+    await optionList();   // Alpaca's own extended-hours list, once it's downloaded
+    const skip = new Set(held);
+    const ext = optionsExtendedList().filter((x) => !skip.has(x));
+    const ok = await Promise.all(ext.map(tradesOptions));
+    const idx = ((await indexSyms) || []).filter((x) => !skip.has(x));
+    return [...ext.filter((_, i) => ok[i]).map((symbol) => ({ symbol, index: false })), ...idx.map((symbol) => ({ symbol, index: true }))];
+  }
   function fillActive(held) { return screening(() => fillActive0(held)); }
   function fillActive0(held) {
     const run = ++activeRun;
-    return activeOf(held).then(({ symbols: syms, when }) => {
+    return Promise.all([activeOf(held), extOf(held)]).then(([{ symbols: syms, when }, ext]) => {
       if (run !== activeRun) return;   // a newer fill started meanwhile
+      $('sExt').replaceChildren(...ext.map(({ symbol: s, index }) => {
+        const b = el('button', { type: 'button', class: 'chip small', text: s });
+        b.title = index ? 'Index options: the regular session only at Alpaca' : 'Options also trade in the Early Morning and After Hours sessions';
+        nameChip(b, s);
+        b.setAttribute('aria-pressed', String(s === st.und));
+        b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
+        return b;
+      }));
+      $('sExtL').hidden = !ext.length;
+      extSyms = ext.map((x) => x.symbol);
       $('sActive').replaceChildren(...syms.map(({ symbol: s, volume }) => {
         const b = el('button', { type: 'button', class: 'chip small', text: s });
         b.title = `${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`;
@@ -1221,12 +1247,12 @@ export function initStrategies(loadScript, acct) {
   }
   // The held, open order, typed and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped
   // like the Held row; downloaded when the list is first opened, and again as the symbols change while it's open
-  let activeSyms = [], heldSyms = [], setupsRun = 0, setupsFor = null;   // setupsFor: the symbols (setupsKey) it was filled for
+  let activeSyms = [], extSyms = [], heldSyms = [], setupsRun = 0, setupsFor = null;   // setupsFor: the symbols (setupsKey) it was filled for
   // the symbols of every other open order (stock orders, closing orders) whose options Alpaca trades, and those typed
   // into the symbol box and loaded on this visit
   let orderSyms = [];
   const typedSyms = new Set();
-  const setupSyms = () => [...new Set([...heldSyms, ...orderSyms, ...typedSyms, ...activeSyms])];
+  const setupSyms = () => [...new Set([...heldSyms, ...orderSyms, ...typedSyms, ...activeSyms, ...extSyms])];
   const setupsKey = () => setupSyms().join(',');
   const STATES = ['confirmed', 'forming', 'rejected', null];
   const SETUP_ORDER = [['trend', 1], ['trend', -1], ['revert', 1], ['revert', -1], ['bounce', 1], ['bounce', -1], [null, 0]];
@@ -1534,11 +1560,11 @@ export function initStrategies(loadScript, acct) {
     const flag = today == null ? '' : Math.abs(today) >= FAC_Z ? ` · own move today ${sgn(today, 1)}σ: breaking ${today > 0 ? 'up' : 'down'} from its group` : ` · own move today ${sgn(today, 1)}σ: in line with its group`;
     return `Factors (${r.k}-factor, 5m) · ${t.betas} · ${t.explains}${flag}`;
   }
-  const facKey = () => `${model.mode}|${[...new Set([...heldSyms, ...activeSyms])].join(',')}`;
+  const facKey = () => `${model.mode}|${[...new Set([...heldSyms, ...activeSyms, ...extSyms])].join(',')}`;
   let facReads = {};
   function fillFactors() { return screening(fillFactors0); }
   async function fillFactors0() {
-    const syms = [...new Set([...heldSyms, ...activeSyms])];
+    const syms = [...new Set([...heldSyms, ...activeSyms, ...extSyms])];
     $('sFactL').hidden = !factorK() || !syms.length;
     if ($('sFactL').hidden) return;
     $('sFactSum').textContent = `Breaking from their group (${factorK()}-factor)`;
@@ -1858,11 +1884,11 @@ export function initStrategies(loadScript, acct) {
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
     return { held: [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort(), counts };
   }
-  // the other lists' chips (most active, setups, breaking from their group, premium skew, tail odds) get the Held row's open order badge too
+  // the other lists' chips (most active, extended-hours and index, setups, breaking from their group, premium skew, tail odds) get the Held row's open order badge too
   let orderN = {};
   const ORD_TIP = /\n?\d+ open orders? to open a position$/;
   function orderBadges() {
-    for (const id of ['sActive', 'sSetups', 'sFact', 'sSkew', 'sTail']) {
+    for (const id of ['sActive', 'sExt', 'sSetups', 'sFact', 'sSkew', 'sTail']) {
       for (const c of $(id).querySelectorAll('button.chip')) {
         c.querySelector('.sbadge[data-ord]')?.remove();
         const s = c.firstChild.textContent, n = orderN[s];

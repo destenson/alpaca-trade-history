@@ -48,6 +48,10 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <summary>Most active options</summary>
       <div id="sActive" class="sheld"></div>
     </details>
+    <details id="sExtL" class="sscan" hidden>
+      <summary>Extended-hours and index options</summary>
+      <div id="sExt" class="sheld"></div>
+    </details>
     <details id="sSetupsL" class="sscan" hidden>
       <summary title="Your held symbols and the most active options, by where the price sits against its 72-day moving average and Bollinger bands (2σ, completed sessions). Hover a group's name for what it suggests, a symbol for its numbers">72-day MA and Bollinger setups</summary>
       <div class="sheld" title="Turn each timeframe on or off: a symbol shows under a setup when any timeframe turned on has it, with those timeframes on its chip; the chart draws each one's MA and bands"><span class="sgname">Timeframes</span><span id="sTfs"></span></div>
