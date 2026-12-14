@@ -65,6 +65,11 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <p id="sSkewSt" class="muted" role="status" aria-live="polite"></p>
       <div id="sSkew"></div>
     </details>
+    <details id="sTailL" class="sscan" hidden>
+      <summary title="Your held symbols and the most active options, by the market's odds of a move down against a move up of the same size, on the first expiration at least a week out: a curve fitted through the mids of up to 15 out-of-the-money puts below the price, and one through up to 15 out-of-the-money calls above it, each read for the chance of finishing beyond 2σ (the same percentage move either way, or as far as both curves reach). Hover a group's name for what it suggests, a symbol for its numbers">Put/call tail odds</summary>
+      <p id="sTailSt" class="muted" role="status" aria-live="polite"></p>
+      <div id="sTail"></div>
+    </details>
     <details id="sScan" class="sscan">
       <summary>Scan the chain for strategies</summary>
       <div class="srow sscanin">

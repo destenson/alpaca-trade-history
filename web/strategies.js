@@ -1057,6 +1057,7 @@ export function initStrategies(loadScript, acct) {
     if (bbTick % 5 === 0 && $('sSetupsL').open) fillSetups();
     if (bbTick % 5 === 0 && $('sFactL').open) fillFactors();
     if (bbTick % 5 === 0 && $('sSkewL').open) fillSkew();
+    if (bbTick % 5 === 0 && $('sTailL').open) fillTail();
   }, 60e3);
   // the regime the stock's bars show, for the status line at Model: Kalman filter
   function regimeTxt(und) {
@@ -1210,6 +1211,7 @@ export function initStrategies(loadScript, acct) {
       if (setupsKey() !== setupsFor) fillSetups(); else mark('sSetups');
       if (facKey() !== facFor) fillFactors(); else mark('sFact');
       if (setupsKey() !== skewFor) fillSkew(); else mark('sSkew');
+      if (setupsKey() !== tailFor) fillTail(); else mark('sTail');
     });
   }
   // The held, open order, typed and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped
@@ -1699,6 +1701,143 @@ export function initStrategies(loadScript, acct) {
     orderBadges();
   }
   $('sSkewL').addEventListener('toggle', () => { if ($('sSkewL').open) fillSkew(); });
+  // ---- Put/call tail odds: the same symbols and expiration as the premium skew list, by the market's odds of a move
+  // down against a move up of the same size. The price curve of the out-of-the-money puts below the price, and that
+  // of the calls above it, are each fitted (least squares, the log of the mid as a parabola in the strike) through up
+  // to 15 strikes with a usable quote spread evenly out to the reading point; a price curve's slope at a strike is the
+  // discounted chance of finishing beyond it (Breeden-Litzenberger). Both are read at TAIL_Z standard deviations (the
+  // at-the-money implied volatility over the time left) in log terms, the same percentage move either way, or as far as
+  // both fits reach: near the price a put skew shows as *more* weight just above it, so the tails are where it reads
+  // the intuitive way. A chip loads the debit vertical the way the higher odds point: it buys the strike nearest the
+  // price and sells the listed strike nearest the reading point.
+  const TAIL_N = 15, TAIL_MIN = 5, TAIL_Z = 2;
+  let tailRun = 0, tailFor = null, tailReads = {};
+  // least-squares parabola through points [x, y]: [a, b, c] of a + b x + c x²
+  function fit2(pts) {
+    const S = Array(5).fill(0), T = Array(3).fill(0);
+    for (const [x, y] of pts) { let p = 1; for (let i = 0; i < 5; i++) { S[i] += p; if (i < 3) T[i] += p * y; p *= x; } }
+    const m = [[S[0], S[1], S[2], T[0]], [S[1], S[2], S[3], T[1]], [S[2], S[3], S[4], T[2]]];
+    for (let i = 0; i < 3; i++) {
+      let r = i; for (let j = i + 1; j < 3; j++) if (Math.abs(m[j][i]) > Math.abs(m[r][i])) r = j;
+      [m[i], m[r]] = [m[r], m[i]];
+      if (!m[i][i]) return null;
+      for (let j = 0; j < 3; j++) if (j !== i) { const f = m[j][i] / m[i][i]; for (let k = i; k < 4; k++) m[j][k] -= f * m[i][k]; }
+    }
+    return [m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]];
+  }
+  /** One symbol's reading from one expiration's contracts `e` and chain snapshots `rows` with the stock at `spot`:
+   *  { exp, z, down, up, kd, ku, puts: [lo, hi, n], calls: [lo, hi, n], lo, hi, dir }, null when either side has too few
+   *  usable quotes. A usable quote: a bid and an ask no wider than half its mid (or 5 cents). */
+  function tailOf(e, rows, spot, exp) {
+    const t = Math.max(yearsTo(exp), 1 / 252);
+    const mid = (right, k) => {
+      const q = rows[e[right].get(k)]?.latestQuote, b = +q?.bp, a = +q?.ap;
+      return b > 0 && a >= b && a - b <= Math.max(0.5 * (a + b) / 2, 0.05) ? (a + b) / 2 : null;
+    };
+    const ivOf = (right, k) => { const v = +rows[e[right].get(k)]?.impliedVolatility; return v > 0 ? v : null; };
+    const ks = [...new Set([...e.C.keys(), ...e.P.keys()])].sort((a, b) => a - b);
+    if (!ks.length || !(t > 0)) return null;
+    const ak = nearest(ks, spot);
+    const civ = e.C.has(ak) ? ivOf('C', ak) : null, piv = e.P.has(ak) ? ivOf('P', ak) : null;
+    const atm = civ && piv ? (civ + piv) / 2 : civ || piv;
+    if (!atm) return null;
+    const w = atm * Math.sqrt(t);      // 1σ in log terms
+    // up to TAIL_N usable strikes on a side, spread evenly from the price out to a little past the reading point
+    const pts = (right) => {
+      const edge = spot * Math.exp((right === 'P' ? -1 : 1) * 1.2 * TAIL_Z * w);
+      const all = [...e[right].keys()].filter((k) => (right === 'P' ? k < spot && k >= edge : k > spot && k <= edge))
+        .sort((a, b) => Math.abs(a - spot) - Math.abs(b - spot)).map((k) => [k, mid(right, k)]).filter(([, m]) => m != null);
+      if (all.length <= TAIL_N) return all;
+      return Array.from({ length: TAIL_N }, (_, i) => all[Math.round(i * (all.length - 1) / (TAIL_N - 1))]);
+    };
+    const P = pts('P'), Cc = pts('C');
+    if (P.length < TAIL_MIN || Cc.length < TAIL_MIN) return null;
+    const fp = fit2(P.map(([k, m]) => [k, Math.log(m)])), fc = fit2(Cc.map(([k, m]) => [k, Math.log(m)]));
+    if (!fp || !fc) return null;
+    // the same log distance both ways: TAIL_Z σ, or as far as both fits reach
+    const reach = Math.min(Math.log(spot / Math.min(...P.map((x) => x[0]))), Math.log(Math.max(...Cc.map((x) => x[0])) / spot));
+    const d = Math.min(TAIL_Z * w, reach);
+    if (!(d > 0)) return null;
+    const kd = spot * Math.exp(-d), ku = spot * Math.exp(d);
+    // the slope of exp(a + b k + c k²) is the price times b + 2 c k
+    const val = (f, k) => Math.exp(f[0] + f[1] * k + f[2] * k * k), g = Math.exp(0.04 * t), clamp = (v) => Math.min(1, Math.max(0, v));
+    const down = clamp(g * val(fp, kd) * (fp[1] + 2 * fp[2] * kd)), up = clamp(-g * val(fc, ku) * (fc[1] + 2 * fc[2] * ku));
+    const dir = up > down ? 1 : -1, right = dir > 0 ? 'C' : 'P';
+    if (!e[right].has(ak)) return null;
+    const far = nearest([...e[right].keys()].filter((k) => (dir > 0 ? k > ak : k < ak)), dir > 0 ? ku : kd);
+    if (far == null) return null;
+    const span = (a) => [Math.min(...a.map((x) => x[0])), Math.max(...a.map((x) => x[0])), a.length];
+    return { exp, z: d / w, down, up, kd, ku, puts: span(P), calls: span(Cc), dir, lo: dir > 0 ? ak : far, hi: dir > 0 ? far : ak };
+  }
+  function tailTxt(r) {
+    const k = (x) => usd(x).replace('.00', ''), z = r.z.toFixed(1);
+    const gap = Math.abs(r.up - r.down);
+    return [`${expLabel(r.exp)}`,
+      `fitted through ${r.puts[2]} put mids ${k(r.puts[0])}–${k(r.puts[1])} and ${r.calls[2]} call mids ${k(r.calls[0])}–${k(r.calls[1])}`,
+      `odds of finishing below ${k(r.kd)} (−${z}σ): ${pctTxt(r.down)} · above ${k(r.ku)} (+${z}σ): ${pctTxt(r.up)}`,
+      `${r.dir > 0 ? 'upside' : 'downside'} odds ${(100 * gap).toFixed(1)} points higher`,
+      `click: ${r.dir > 0 ? 'bull call' : 'bear put'} spread, buy ${k(r.dir > 0 ? r.lo : r.hi)}, sell ${k(r.dir > 0 ? r.hi : r.lo)}`].join('\n');
+  }
+  async function fillTail() {
+    const syms = setupSyms();
+    $('sTailL').hidden = !syms.length;
+    if (!$('sTailL').open || !syms.length || !acct.api()) return;
+    const run = ++tailRun;
+    tailFor = setupsKey();
+    const api = acct.api();
+    if (!await pricingReady(await engineMod())) { $('sTailSt').textContent = 'The pricing core could not load.'; return; }
+    const px = await api.latestPrices(syms).catch(() => ({}));
+    if (run !== tailRun) return;
+    const reads = {}, bad = [];
+    for (let i = 0; i < syms.length; i++) {
+      const s = syms[i];
+      $('sTailSt').textContent = `Loading option quotes for ${syms.length} symbols (${i + 1} of ${syms.length})…`;
+      try {
+        const chain = await loadContracts(s);
+        if (run !== tailRun) return;
+        const exps = Object.keys(chain).sort().filter((e) => expClose(e) > Date.now());
+        const exp = exps.find((e) => dteOf(e) >= SKEW_MIN_DAYS) || exps[exps.length - 1];
+        const spot = px[s];
+        if (!exp || !(spot > 0)) { bad.push(s); continue; }
+        const rows = (await api.optionChain(s, exp)).rows;
+        if (run !== tailRun) return;
+        const r = tailOf(chain[exp], rows, spot, exp);
+        if (r) reads[s] = r; else bad.push(s);
+      } catch (e) {
+        if (run !== tailRun) return;
+        bad.push(s);
+      }
+      tailReads = reads;
+      renderTail();
+    }
+    tailReads = reads;
+    renderTail();
+    $('sTailSt').textContent = bad.length ? `No odds for ${bad.join(', ')}: no price, or fewer than ${TAIL_MIN} out-of-the-money puts or calls with a usable quote` : '';
+  }
+  // the list: each symbol under the side with the higher odds, largest gap first
+  function renderTail() {
+    const rows = Object.entries(tailReads);
+    const groups = [
+      ['Upside odds higher (bullish)', 'The call prices imply a better chance of finishing the same distance above the price than the put prices imply below it. A chip loads a bull call spread', (r) => r.dir > 0],
+      ['Downside odds higher (bearish)', 'The put prices imply a better chance of finishing the same distance below the price than the call prices imply above it. A chip loads a bear put spread', (r) => r.dir < 0],
+    ];
+    $('sTail').replaceChildren(...groups.map(([name, tip, test]) => {
+      const list = rows.filter(([, r]) => test(r)).sort((a, b) => (Math.abs(b[1].up - b[1].down) - Math.abs(a[1].up - a[1].down)) || (a[0] < b[0] ? -1 : 1));
+      if (!list.length) return null;
+      const n = el('span', { class: 'sgname', text: name });
+      n.title = tip;
+      return el('div', { class: 'sheld' }, n, el('span', {}, ...list.map(([s, r]) => {
+        const c = el('button', { type: 'button', class: 'chip small', text: s });
+        c.title = tailTxt(r);
+        nameChip(c, s);
+        c.setAttribute('aria-pressed', String(s === st.und));
+        c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s, { skew: true, dir: r.dir, exp: r.exp, lo: r.lo, hi: r.hi }); });
+        return c;
+      })));
+    }).filter(Boolean));
+    orderBadges();
+  }
+  $('sTailL').addEventListener('toggle', () => { if ($('sTailL').open) fillTail(); });
   // the Factors line once the engine has read the loaded symbol
   kf.onPace = (u) => { if (u === st.und && factorK()) renderBands(); };
   // the Held row's symbols: those held, and those with open orders to open a position (counts: how many orders)
@@ -1707,11 +1846,11 @@ export function initStrategies(loadScript, acct) {
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
     return { held: [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort(), counts };
   }
-  // the other lists' chips (most active, setups, breaking from their group, premium skew) get the Held row's open order badge too
+  // the other lists' chips (most active, setups, breaking from their group, premium skew, tail odds) get the Held row's open order badge too
   let orderN = {};
   const ORD_TIP = /\n?\d+ open orders? to open a position$/;
   function orderBadges() {
-    for (const id of ['sActive', 'sSetups', 'sFact', 'sSkew']) {
+    for (const id of ['sActive', 'sSetups', 'sFact', 'sSkew', 'sTail']) {
       for (const c of $(id).querySelectorAll('button.chip')) {
         c.querySelector('.sbadge[data-ord]')?.remove();
         const s = c.firstChild.textContent, n = orderN[s];
@@ -2105,7 +2244,7 @@ export function initStrategies(loadScript, acct) {
     if (lo == null || hi == null) return null;
     return [lo, hi];
   }
-  // a premium skew chip's strikes, when both are still listed
+  // a premium skew or tail odds chip's strikes, when both are still listed
   const skewStrikes = (plan) => (symOf(st.pick.legs[0].t, plan.lo) && symOf(st.pick.legs[0].t, plan.hi) ? legStrikes(st.pick, [plan.lo, plan.hi]) : null);
   // the verticals' legs' strikes from the lower and higher strike: offset 0 the lower strike for calls, the higher for puts
   const legStrikes = (pick, [lo, hi]) => pick.legs.map((l) => (l.t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
@@ -2135,7 +2274,7 @@ export function initStrategies(loadScript, acct) {
       st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
       st.plan = null;
       if (plan?.skew && chain[plan.exp]) {
-        // a premium skew chip: the debit vertical the sentiment points to, on the expiration it was read from
+        // a premium skew or tail odds chip: the debit vertical the sentiment points to, on the expiration it was read from
         const id = plan.dir > 0 ? 'call-vert' : 'put-vert';
         st.pick = STRATEGIES.find((x) => x.id === id); st.side = 'buy'; store.set(PICK_KEY, id);
         st.exp = plan.exp;
