@@ -1983,9 +1983,9 @@ function mountQr(box) {
   }
   sec.append(fig);
 }
-// Opened from the full report's code: keys after the '#' fill the form as if typed (not remembered on this
-// device), the address loses them before anything else runs, and the report opens (on a device that has keys
-// saved, the reader presses Analyze, since an unremembered sign-in would drop them).
+// Opened from the full report's code: the address loses the keys after the '#' before anything else runs, and
+// they're sealed on this device (``sealScanned``) and the report opens; on a device that already has keys saved,
+// they only fill the form, and the reader picks Remember and presses Analyze.
 function qrKeys() {
   if (!QR_KEYS.test(location.hash)) return null;
   const q = new URLSearchParams(location.hash.slice(1));
@@ -1994,6 +1994,18 @@ function qrKeys() {
   return key && secret ? { key, secret, env: q.get('e') === 'paper' ? 'paper' : 'live' } : null;
 }
 const scanned = qrKeys();
+// Keys from the code are kept on this device the way "Keep unlocked" keeps them, with no passphrase: sealed under
+// the non-extractable device key, so the page opens straight into the report (a phone's browser reloads it after a
+// link opens another app) until Lock, Forget, or 30 days without a visit. The saved record holds no keys.
+async function sealScanned(creds) {
+  if (await hasCache(creds)) { try { await idbDo('readwrite', (st) => st.delete(UNLOCK_ID)); } catch (_) { /* IndexedDB unavailable */ } }
+  else await lockDevice();
+  if (await keepUnlocked(creds)) {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify({ v: 1, enc: true, sealed: true, env: creds.env })); } catch (_) { /* storage unavailable */ }
+    $('lock').hidden = false;
+  }
+  run(creds);
+}
 
 // ------------------------------------------------------------------------------ wiring
 $('origin').textContent = location.origin;
@@ -2188,15 +2200,19 @@ if (scanned) {
   const env = document.querySelector(`input[name=env][value=${scanned.env}]`);
   if (env) env.checked = true;
   $('remember').checked = false;
-  // keys already saved here would be dropped by an unremembered sign-in: leave that choice to the reader
+  // keys already saved here would be replaced: leave that choice to the reader
   if (rec) $('savedNote').textContent = 'Keys from the QR code. Press Analyze my account; tick Remember to replace the keys saved on this device.';
-  else $('form').requestSubmit();
+  else sealScanned(scanned);
 } else if (rec && rec.enc) {
   $('login').hidden = true;
   deviceUnlock().then((creds) => {
     if (creds) {
       $('lock').hidden = false;
       run(creds);
+    } else if (rec.sealed) {                        // sealed from a QR code, with no passphrase: locked or expired
+      try { localStorage.removeItem(STORE_KEY); } catch (_) { /* storage unavailable */ }
+      $('login').hidden = false;
+      $('savedNote').textContent = 'The keys from the QR code were locked or expired on this device: scan the code again, or enter them.';
     } else {
       $('unlock').hidden = false;
       $('unlockPass').focus();
