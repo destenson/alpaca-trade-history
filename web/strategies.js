@@ -745,10 +745,14 @@ export function initStrategies(loadScript, acct) {
   }
   // every listed, tradable standard contract (100 shares) for the underlying, by expiration
   const contractsByUnd = new Map();     // und -> { day, byExp }: the listed contracts, kept for the day
+  const contractsWait = new Map();      // und -> the download under way
   async function loadContracts(und) {
     const kept = contractsByUnd.get(und);
     if (kept?.day === todayISO()) return kept.byExp;
-    const byExp = await fetchContracts(und);
+    // a download already under way (another screener list asking for the same symbol) is shared, not repeated
+    let p = contractsWait.get(und);
+    if (!p) { p = fetchContracts(und); contractsWait.set(und, p); p.finally(() => contractsWait.delete(und)).catch(() => {}); }
+    const byExp = await p;
     contractsByUnd.set(und, { day: todayISO(), byExp });
     // the roots its chain is downloaded by (VIX's weeklies are VIXW contracts)
     const roots = new Set();
@@ -1240,7 +1244,10 @@ export function initStrategies(loadScript, acct) {
     }));
   }
   fillTfChips();
-  async function fillSetups() {
+  // a screener list's loading, with the tab bar's spinner turning while any list is loading (acct.busy)
+  async function screening(fill) { acct.busy?.(true); try { return await fill(); } finally { acct.busy?.(false); } }
+  function fillSetups() { return screening(fillSetups0); }
+  async function fillSetups0() {
     const syms = setupSyms();
     $('sSetupsL').hidden = !syms.length;
     if (!$('sSetupsL').open || !syms.length || !acct.api()) return;
@@ -1527,7 +1534,8 @@ export function initStrategies(loadScript, acct) {
   }
   const facKey = () => `${model.mode}|${[...new Set([...heldSyms, ...activeSyms])].join(',')}`;
   let facReads = {};
-  async function fillFactors() {
+  function fillFactors() { return screening(fillFactors0); }
+  async function fillFactors0() {
     const syms = [...new Set([...heldSyms, ...activeSyms])];
     $('sFactL').hidden = !factorK() || !syms.length;
     if ($('sFactL').hidden) return;
@@ -1641,7 +1649,8 @@ export function initStrategies(loadScript, acct) {
       `skew ${r.skew >= 0 ? '+' : '−'}${pctTxt(Math.abs(r.skew))} of the at-the-money IV: ${r.skew >= 0 ? 'calls' : 'puts'} richer`,
       `click: ${r.skew >= 0 ? 'bull call' : 'bear put'} spread, buy ${k(r.skew >= 0 ? r.lo : r.hi)}, sell ${k(r.skew >= 0 ? r.hi : r.lo)}`].join('\n');
   }
-  async function fillSkew() {
+  function fillSkew() { return screening(fillSkew0); }
+  async function fillSkew0() {
     const syms = setupSyms();
     $('sSkewL').hidden = !syms.length;
     if (!$('sSkewL').open || !syms.length || !acct.api()) return;
@@ -1778,7 +1787,8 @@ export function initStrategies(loadScript, acct) {
       `${r.dir > 0 ? 'upside' : 'downside'} odds ${(100 * gap).toFixed(1)} points higher`,
       `click: ${r.dir > 0 ? 'bull call' : 'bear put'} spread, buy ${k(r.dir > 0 ? r.lo : r.hi)}, sell ${k(r.dir > 0 ? r.hi : r.lo)}`].join('\n');
   }
-  async function fillTail() {
+  function fillTail() { return screening(fillTail0); }
+  async function fillTail0() {
     const syms = setupSyms();
     $('sTailL').hidden = !syms.length;
     if (!$('sTailL').open || !syms.length || !acct.api()) return;

@@ -1362,12 +1362,14 @@ let refreshing = false;
 let applying = false;      // the Ignore popup's Apply is working out the report (the tab bar's spinner shows)
 let altPending = null;     // after an Apply, the report at the other Pricing, which follows the one shown
 // The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh
-// (the Refresh button or an automatic one) or a live update is downloading.
+// (the Refresh button or an automatic one) or a live update is downloading, or while one of the Strategy explorer's
+// screener lists is loading (screening: how many are).
+let screening = 0;
 const spinL = document.createElement('span');
 spinL.className = 'spin';
 spinL.setAttribute('aria-hidden', 'true');
 spinL.title = 'Updating';
-const spin = () => spinL.classList.toggle('on', refreshing || liveBusy || applying || $('refresh').disabled);   // disabled: a refresh is starting
+const spin = () => spinL.classList.toggle('on', refreshing || liveBusy || applying || screening > 0 || $('refresh').disabled);   // disabled: a refresh is starting
 
 // Keep the report current without a manual Refresh: on coming back to the page, re-check orders, positions and quotes (at most every 30 s, every 10 minutes while the market is closed) and redraw only if something changed. Switching report tabs reuses what's already loaded.
 // Skipped while the order popup is open or the re-pricing inputs hold edits (a redraw would drop them).
@@ -1810,6 +1812,8 @@ const strategies = initStrategies(loadScript, {
   close: (legs, basis, value, label, extra) => openOrderDialog(closeTarget(legs, basis, value, label, extra)),
   // one order closing a position and opening its replacement
   roll: (order, ref) => openOrderDialog({ id: 'roll', order, ref }, true),
+  // a screener list started (true) or finished (false) loading: the tab bar's spinner turns while any is
+  busy: (on) => { screening = Math.max(0, screening + (on ? 1 : -1)); spin(); },
 });
 // The Backtesting tab: its replays run in a worker of their own (engine-worker.js), so a long one never holds up the
 // report's live rebuilds; on the page itself if workers can't start.
