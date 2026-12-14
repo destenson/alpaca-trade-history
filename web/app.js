@@ -1362,8 +1362,8 @@ let refreshing = false;
 let applying = false;      // the Ignore popup's Apply is working out the report (the tab bar's spinner shows)
 let altPending = null;     // after an Apply, the report at the other Pricing, which follows the one shown
 // The tab bar's spinner, just left of Pricing (of Theme in the shareable view): it turns while a refresh
-// (the Refresh button or an automatic one) or a live update is downloading, or while one of the Strategy explorer's
-// screener lists is loading (screening: how many are).
+// (the Refresh button or an automatic one) or a live update is downloading, or while one of the Strategy explorer's screeners
+// (its lists and its scan) is loading (screening: how many are).
 let screening = 0;
 const spinL = document.createElement('span');
 spinL.className = 'spin';

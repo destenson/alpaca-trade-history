@@ -1195,7 +1195,8 @@ export function initStrategies(loadScript, acct) {
     const when = a?.date ? new Date(a.date).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
     return { symbols: syms, when };
   }
-  function fillActive(held) {
+  function fillActive(held) { return screening(() => fillActive0(held)); }
+  function fillActive0(held) {
     const run = ++activeRun;
     return activeOf(held).then(({ symbols: syms, when }) => {
       if (run !== activeRun) return;   // a newer fill started meanwhile
@@ -1244,7 +1245,8 @@ export function initStrategies(loadScript, acct) {
     }));
   }
   fillTfChips();
-  // a screener list's loading, with the tab bar's spinner turning while any list is loading (acct.busy)
+  // a screener's loading (the most active, setups, factors, premium skew and tail odds lists, the scan), with the tab
+  // bar's spinner turning while any of them is loading (acct.busy)
   async function screening(fill) { acct.busy?.(true); try { return await fill(); } finally { acct.busy?.(false); } }
   function fillSetups() { return screening(fillSetups0); }
   async function fillSetups0() {
@@ -3345,7 +3347,8 @@ export function initStrategies(loadScript, acct) {
     }
     finishScan(rows, inp);
   }
-  async function runScan() {
+  function runScan() { return screening(runScan0); }
+  async function runScan0() {
     if (!st.chain || !st.spot) return;
     const run = ++sc.run, und = st.und;
     let spot = st.spot;
