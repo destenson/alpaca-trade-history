@@ -275,12 +275,12 @@ export function initBacktest(acct) {
     sub('hist', `The errors ${aheadTxt}, in σ, against a normal curve. Wider than the curve: the bands are too narrow; fat tails: moves the model doesn't expect.`);
     const ink = tok('ink'), s1 = tok('series-1'), s2 = tok('series-2'), loss = tok('loss'), muted = tok('muted');
     const fc = a.fc, xs = fc.map((f) => (close ? f.made : f.at));
-    // the bands, a session at a time (a cloud doesn't bridge the nights)
-    const bands = [];
+    // the bands, a session at a time (a cloud doesn't bridge the nights), except on 1h bars and longer, where a
+    // session holds only a few forecasts (one cloud), unless each session's forecasts aim at its own close
+    const bands = [], oneCloud = !close && !['5m', '15m'].includes(tf);
     for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
       let first = true;
-      // (daily bars: one cloud)
-      for (const day of daily ? [''] : [...new Set(xs.map((x) => x.slice(0, 10)))]) {
+      for (const day of oneCloud ? [''] : [...new Set(xs.map((x) => x.slice(0, 10)))]) {
         const ix = xs.map((x, i) => (x.startsWith(day) ? i : -1)).filter((i) => i >= 0);
         bands.push({ type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[lo]), line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
           { type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[hi]), line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: first, hoverinfo: 'skip' });
