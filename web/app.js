@@ -3442,6 +3442,39 @@ function renderCancelled() {
   });
 }
 
+// ------------------------------------------------------------------- charts and touch
+// On a touch screen a swipe that starts on a chart scrolls the page: the chart's plot area and axes never see the
+// touch, so they can't zoom, pan or hold the page still. A tap (the finger lifts where it landed) shows the tooltip
+// at that point instead, and a touch anywhere else hides it. The legend, the toolbar and draggable lines (the
+// explorer's limit line) keep their own touch handling. A mouse is untouched.
+let chartTouch = null;            // { x, y, at, target } of a finger that landed on a chart's plot area
+let tappedChart = null;           // the chart showing a tapped tooltip
+document.addEventListener('touchstart', (e) => {
+  const drag = e.target instanceof Element ? e.target.closest('.js-plotly-plot .draglayer') : null;
+  const chart = drag ? e.target.closest('.js-plotly-plot') : null;
+  if (tappedChart && tappedChart !== chart && e.target instanceof Element && !e.target.closest('.js-plotly-plot .modebar')) {
+    window.Plotly?.Fx.unhover(tappedChart);
+    tappedChart = null;
+  }
+  if (!drag) { chartTouch = null; return; }
+  e.stopPropagation();
+  const t = e.touches[0];
+  chartTouch = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, at: performance.now(), target: e.target } : null;
+}, { capture: true, passive: true });
+document.addEventListener('touchend', (e) => {
+  const start = chartTouch;
+  chartTouch = null;
+  if (!start || !start.target.isConnected) return;
+  e.preventDefault();                                 // no mouse events after it, which would start a zoom box
+  const t = e.changedTouches[0];
+  const tap = Math.hypot(t.clientX - start.x, t.clientY - start.y) < 10 && performance.now() - start.at < 600;
+  const chart = start.target.closest('.js-plotly-plot');
+  if (!tap || !start.target.classList.contains('nsewdrag') || !window.Plotly || !chart) return;
+  const subplot = start.target.closest('.draglayer > g')?.getAttribute('class') || 'xy';
+  window.Plotly.Fx.hover(chart, { clientX: t.clientX, clientY: t.clientY, target: start.target }, subplot);
+  tappedChart = chart;
+}, { capture: true, passive: false });
+
 // ------------------------------------------------------------------- scrollable tables and the wheel
 // While the wheel is scrolling the page, a scrollable table that comes under the pointer doesn't take the
 // wheel straight away: the page keeps scrolling until the pointer has been over that table for half a second,
@@ -3518,3 +3551,25 @@ window.addEventListener('wheel', (e) => {
   if (toTable || (box && box === capturedBox) || (releasedBox && !taker)) { scrollPageBy(e, dx, dy, now); return; }   // the page's step: make sure the table can't keep it
   pageGlide = null;                                          // the page (or a non-table box) scrolls as usual
 }, { capture: true, passive: false });
+// The same rule for a finger: a swipe that starts on a table while the page is still scrolling (or within half a
+// second of it) scrolls the page, by taking the table's vertical scrolling away until the finger lifts. A swipe that
+// starts once the page has been still for half a second scrolls the table. Sideways swipes always reach the table.
+let pageScrollAt = -Infinity;     // last time the page itself scrolled (a finger, its glide, or the wheel)
+addEventListener('scroll', (e) => { if (e.target === document) pageScrollAt = performance.now(); }, { passive: true, capture: true });
+let heldBox = null;               // the table whose vertical scrolling is off for this swipe
+function freeTable() {
+  if (!heldBox) return;
+  heldBox.style.overflowY = '';
+  heldBox = null;
+}
+document.addEventListener('touchstart', (e) => {
+  freeTable();
+  if (e.touches.length !== 1 || performance.now() - pageScrollAt >= WHEEL_HANDOVER_MS) return;
+  for (let el = e.target instanceof Element ? e.target : null; el && el !== document.body; el = el.parentElement) {
+    if (isTableBox(el)) {
+      if (el.scrollHeight > el.clientHeight + 1) { heldBox = el; el.style.overflowY = 'hidden'; }
+      return;
+    }
+  }
+}, { capture: true, passive: true });
+for (const ev of ['touchend', 'touchcancel']) document.addEventListener(ev, (e) => { if (!e.touches.length) freeTable(); }, { capture: true, passive: true });
