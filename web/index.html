@@ -60,6 +60,11 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <p id="sFactSt" class="muted" role="status" aria-live="polite"></p>
       <div id="sFact"></div>
     </details>
+    <details id="sSkewL" class="sscan" hidden>
+      <summary title="Your held symbols and the most active options, by how the market prices their calls against their puts: the implied volatility of the 25-delta call minus that of the 25-delta put, as a share of the at-the-money implied volatility, on the first expiration at least a week out. Hover a group's name for what it suggests, a symbol for its numbers">Put/call premium skew</summary>
+      <p id="sSkewSt" class="muted" role="status" aria-live="polite"></p>
+      <div id="sSkew"></div>
+    </details>
     <details id="sScan" class="sscan">
       <summary>Scan the chain for strategies</summary>
       <div class="srow sscanin">

@@ -1056,6 +1056,7 @@ export function initStrategies(loadScript, acct) {
     renderBands(); draw();
     if (bbTick % 5 === 0 && $('sSetupsL').open) fillSetups();
     if (bbTick % 5 === 0 && $('sFactL').open) fillFactors();
+    if (bbTick % 5 === 0 && $('sSkewL').open) fillSkew();
   }, 60e3);
   // the regime the stock's bars show, for the status line at Model: Kalman filter
   function regimeTxt(und) {
@@ -1208,6 +1209,7 @@ export function initStrategies(loadScript, acct) {
       const mark = (id) => { for (const c of $(id).querySelectorAll('button.chip')) c.setAttribute('aria-pressed', String(c.firstChild.textContent === st.und)); };
       if (setupsKey() !== setupsFor) fillSetups(); else mark('sSetups');
       if (facKey() !== facFor) fillFactors(); else mark('sFact');
+      if (setupsKey() !== skewFor) fillSkew(); else mark('sSkew');
     });
   }
   // The held, open order, typed and most active symbols by their 72-day MA and Bollinger setup (bollinger), grouped
@@ -1587,6 +1589,116 @@ export function initStrategies(loadScript, acct) {
     }));    orderBadges();
   }
   $('sFactL').addEventListener('toggle', () => { if ($('sFactL').open) fillFactors(); });
+  // ---- Put/call premium skew: the held, open order, typed and most active symbols (as the setups list) by how much
+  // richer their calls are priced than their puts, or the reverse, on the first expiration at least a week out (the
+  // builder's default): the 25-delta call's implied volatility minus the 25-delta put's, as a share of the
+  // at-the-money one (the strike nearest the price, its call and put averaged). A chip loads the debit vertical the
+  // way the sentiment points: it buys the strike nearest the price and sells the 25-delta strike, the rich side.
+  const SKEW_DELTA = 0.25, SKEW_MIN_DAYS = 7;
+  let skewRun = 0, skewFor = null, skewReads = {};
+  // a contract's Black-Scholes delta (at the engine's rate, 4%)
+  const bsDelta = (s, k, t, v, right) => {
+    const d1 = (Math.log(s / k) + (0.04 + v * v / 2) * t) / (v * Math.sqrt(t));
+    return right === 'C' ? ncdf(d1) : ncdf(d1) - 1;
+  };
+  /** One symbol's reading from one expiration's contracts `e` ({C, P}: strike -> contract) and chain snapshots `rows`
+   *  with the stock at `spot`: { exp, call: {k, iv}, put: {k, iv}, atm: {k, iv}, skew, lo, hi }, null when it lacks the IVs. */
+  function skewOf(e, rows, spot, exp) {
+    const t = Math.max(yearsTo(exp), 1 / 252);
+    const ivOf = (right, k) => { const v = +rows[e[right].get(k)]?.impliedVolatility; return v > 0 ? v : null; };
+    const ks = [...new Set([...e.C.keys(), ...e.P.keys()])].sort((a, b) => a - b);
+    if (!ks.length || !(t > 0)) return null;
+    const ak = nearest(ks, spot), civ = e.C.has(ak) ? ivOf('C', ak) : null, piv = e.P.has(ak) ? ivOf('P', ak) : null;
+    const atm = civ && piv ? (civ + piv) / 2 : civ || piv;
+    // the out-of-the-money strike whose delta is nearest 25 (calls above the price, puts below it)
+    const at = (right) => {
+      let best = null;
+      for (const k of e[right].keys()) {
+        if (right === 'C' ? k <= ak : k >= ak) continue;
+        const iv = ivOf(right, k);
+        if (!iv) continue;
+        const d = Math.abs(Math.abs(bsDelta(spot, k, t, iv, right)) - SKEW_DELTA);
+        if (!best || d < best.d) best = { k, iv, d };
+      }
+      return best && { k: best.k, iv: best.iv };
+    };
+    const call = at('C'), put = at('P');
+    if (!atm || !call || !put) return null;
+    const skew = (call.iv - put.iv) / atm;
+    // the vertical: bought at the strike nearest the price, sold at the 25-delta strike of the richer side
+    const right = skew >= 0 ? 'C' : 'P';
+    if (!e[right].has(ak)) return null;
+    const [lo, hi] = right === 'C' ? [ak, call.k] : [put.k, ak];
+    return { exp, call, put, atm: { k: ak, iv: atm }, skew, lo, hi };
+  }
+  const pctTxt = (v, d = 1) => `${(100 * v).toFixed(d)}%`;
+  function skewTxt(r) {
+    const k = (x) => usd(x).replace('.00', '');
+    return [`${expLabel(r.exp)}`,
+      `25-delta call ${k(r.call.k)}: IV ${pctTxt(r.call.iv)} · 25-delta put ${k(r.put.k)}: IV ${pctTxt(r.put.iv)} · at the money ${k(r.atm.k)}: IV ${pctTxt(r.atm.iv)}`,
+      `skew ${r.skew >= 0 ? '+' : '−'}${pctTxt(Math.abs(r.skew))} of the at-the-money IV: ${r.skew >= 0 ? 'calls' : 'puts'} richer`,
+      `click: ${r.skew >= 0 ? 'bull call' : 'bear put'} spread, buy ${k(r.skew >= 0 ? r.lo : r.hi)}, sell ${k(r.skew >= 0 ? r.hi : r.lo)}`].join('\n');
+  }
+  async function fillSkew() {
+    const syms = setupSyms();
+    $('sSkewL').hidden = !syms.length;
+    if (!$('sSkewL').open || !syms.length || !acct.api()) return;
+    const run = ++skewRun;
+    skewFor = setupsKey();
+    const api = acct.api();
+    if (!await pricingReady(await engineMod())) { $('sSkewSt').textContent = 'The pricing core could not load.'; return; }
+    const px = await api.latestPrices(syms).catch(() => ({}));
+    if (run !== skewRun) return;
+    const reads = {}, bad = [];
+    for (let i = 0; i < syms.length; i++) {
+      const s = syms[i];
+      $('sSkewSt').textContent = `Loading option quotes for ${syms.length} symbols (${i + 1} of ${syms.length})…`;
+      try {
+        const chain = await loadContracts(s);
+        if (run !== skewRun) return;
+        const exps = Object.keys(chain).sort().filter((e) => expClose(e) > Date.now());
+        const exp = exps.find((e) => dteOf(e) >= SKEW_MIN_DAYS) || exps[exps.length - 1];
+        const spot = px[s];
+        if (!exp || !(spot > 0)) { bad.push(s); continue; }
+        const rows = (await api.optionChain(s, exp)).rows;
+        if (run !== skewRun) return;
+        const r = skewOf(chain[exp], rows, spot, exp);
+        if (r) reads[s] = r; else bad.push(s);
+      } catch (e) {
+        if (run !== skewRun) return;
+        bad.push(s);
+      }
+      skewReads = reads;
+      renderSkew();
+    }
+    skewReads = reads;
+    renderSkew();
+    $('sSkewSt').textContent = bad.length ? `No skew for ${bad.join(', ')}: no price, or no implied volatilities near the 25-delta strikes` : '';
+  }
+  // the list: each symbol under the side priced richer, largest skew first
+  function renderSkew() {
+    const rows = Object.entries(skewReads);
+    const groups = [
+      ['Calls richer (bullish)', 'The 25-delta call is priced at a higher implied volatility than the 25-delta put: the market pays more for upside. A chip loads a bull call spread that sells the rich call', (r) => r.skew > 0],
+      ['Puts richer (bearish)', 'The 25-delta put is priced at a higher implied volatility than the 25-delta call: the market pays more for downside. A chip loads a bear put spread that sells the rich put', (r) => r.skew < 0],
+    ];
+    $('sSkew').replaceChildren(...groups.map(([name, tip, test]) => {
+      const list = rows.filter(([, r]) => test(r)).sort((a, b) => (Math.abs(b[1].skew) - Math.abs(a[1].skew)) || (a[0] < b[0] ? -1 : 1));
+      if (!list.length) return null;
+      const n = el('span', { class: 'sgname', text: name });
+      n.title = tip;
+      return el('div', { class: 'sheld' }, n, el('span', {}, ...list.map(([s, r]) => {
+        const c = el('button', { type: 'button', class: 'chip small', text: s });
+        c.title = skewTxt(r);
+        nameChip(c, s);
+        c.setAttribute('aria-pressed', String(s === st.und));
+        c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s, { skew: true, dir: r.skew > 0 ? 1 : -1, exp: r.exp, lo: r.lo, hi: r.hi }); });
+        return c;
+      })));
+    }).filter(Boolean));
+    orderBadges();
+  }
+  $('sSkewL').addEventListener('toggle', () => { if ($('sSkewL').open) fillSkew(); });
   // the Factors line once the engine has read the loaded symbol
   kf.onPace = (u) => { if (u === st.und && factorK()) renderBands(); };
   // the Held row's symbols: those held, and those with open orders to open a position (counts: how many orders)
@@ -1595,11 +1707,11 @@ export function initStrategies(loadScript, acct) {
     for (const o of openingOrders()) if (o.status !== 'pending_cancel') counts[o.und] = (counts[o.und] || 0) + 1;
     return { held: [...new Set([...(await heldUnderlyings()), ...Object.keys(counts)])].sort(), counts };
   }
-  // the other lists' chips (most active, setups, breaking from their group) get the Held row's open order badge too
+  // the other lists' chips (most active, setups, breaking from their group, premium skew) get the Held row's open order badge too
   let orderN = {};
   const ORD_TIP = /\n?\d+ open orders? to open a position$/;
   function orderBadges() {
-    for (const id of ['sActive', 'sSetups', 'sFact']) {
+    for (const id of ['sActive', 'sSetups', 'sFact', 'sSkew']) {
       for (const c of $(id).querySelectorAll('button.chip')) {
         c.querySelector('.sbadge[data-ord]')?.remove();
         const s = c.firstChild.textContent, n = orderN[s];
@@ -1993,6 +2105,8 @@ export function initStrategies(loadScript, acct) {
     if (lo == null || hi == null) return null;
     return [lo, hi];
   }
+  // a premium skew chip's strikes, when both are still listed
+  const skewStrikes = (plan) => (symOf(st.pick.legs[0].t, plan.lo) && symOf(st.pick.legs[0].t, plan.hi) ? legStrikes(st.pick, [plan.lo, plan.hi]) : null);
   // the verticals' legs' strikes from the lower and higher strike: offset 0 the lower strike for calls, the higher for puts
   const legStrikes = (pick, [lo, hi]) => pick.legs.map((l) => (l.t === 'C' ? (l.k === 0 ? lo : hi) : (l.k === 0 ? hi : lo)));
   // typed: the symbol came from the symbol box (it joins the setups list once loaded)
@@ -2020,7 +2134,13 @@ export function initStrategies(loadScript, acct) {
       // first expiration at least a week out (the nearest one when there is none)
       st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
       st.plan = null;
-      if (plan && SETUP_PICK[plan.setup]) {
+      if (plan?.skew && chain[plan.exp]) {
+        // a premium skew chip: the debit vertical the sentiment points to, on the expiration it was read from
+        const id = plan.dir > 0 ? 'call-vert' : 'put-vert';
+        st.pick = STRATEGIES.find((x) => x.id === id); st.side = 'buy'; store.set(PICK_KEY, id);
+        st.exp = plan.exp;
+        st.plan = { ...plan, und, exp: st.exp };
+      } else if (plan && SETUP_PICK[plan.setup]) {
         const [id, side] = SETUP_PICK[plan.setup][plan.dir];
         st.pick = STRATEGIES.find((x) => x.id === id); st.side = side; store.set(PICK_KEY, id);
         st.exp = setupExp(exps, plan.tf);
@@ -2175,7 +2295,7 @@ export function initStrategies(loadScript, acct) {
     $('sSideSell').classList.toggle('on', st.side === 'sell');
     if (!st.chain) { st.noFit = false; renderLegs(); update(); return; }
     const sign = st.side === 'buy' ? 1 : -1;
-    const planned = reset && st.plan?.und === st.und && st.plan.exp === st.exp ? setupStrikes(st.plan) : null;
+    const planned = reset && st.plan?.und === st.und && st.plan.exp === st.exp ? (st.plan.skew ? skewStrikes(st.plan) : setupStrikes(st.plan)) : null;
     if (reset) st.plan = null;
     const ks = (st.pick.fixed && [...st.pick.fixed]) || planned || defaultStrikes() || st.pick.legs.map(() => null);
     st.noFit = ks.some((k, i) => k === null && st.pick.legs[i].t !== 'S');
