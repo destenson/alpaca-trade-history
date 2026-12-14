@@ -4,15 +4,28 @@
 // this file downloads the bars, keeps each finished day's forecasts for the page's life, and draws the answer.
 
 import { INTRADAY_DAYS } from './data.js';
-import { TIMEFRAMES, model, feed } from './strategies.js';
+import { model, feed } from './strategies.js';
 import { isTradingDay, prevTradingDay, nyDay, nyAt, REGULAR_OPEN, REGULAR_CLOSE } from './hours.js';
 
 const TAB = 'backtest';
-/** The bars each timeframe id (the engine's backtest::TIMEFRAMES) is downloaded as. */
+/** The bars each timeframe a model reads (the engine's backtest::TIMEFRAMES ids) is downloaded as. */
 const SRC = { '5m': '5Min', '15m': '15Min', '1h': '1Hour' };
+/** Each timeframe the tab backtests on (the engine's backtest::TIMEFRAMES): its chip, its bars in a full session,
+ *  and its Period choices in trading days (the first the default). The engine makes their bars from the ones the
+ *  model reads, so a longer timeframe downloads nothing else, just more days of them. */
+const TFS = {
+  '5m': { label: '5m', per: 78, periods: [1, 5, 10, 20] },
+  '15m': { label: '15m', per: 26, periods: [5, 10, 20, 40] },
+  '1h': { label: '1h', per: 7, periods: [10, 20, 40, 60] },
+  '2h': { label: '2h', per: 4, periods: [20, 40, 60, 120] },
+  '4h': { label: '4h', per: 2, periods: [40, 60, 120, 250] },
+  '1d': { label: 'Daily', per: 1, periods: [60, 120, 250] },
+};
+/** How often the charts are drawn again while a replay is still coming in. */
+const DRAW_MS = 1500;
 /** The daily closes a model gets, in calendar days before the stretch (the explorer downloads 150 for the drift). */
 const DAILY_DAYS = 150;
-/** The tab's own choices (timeframe, forecast ahead, period), kept in this browser. */
+/** The tab's own choices (timeframe, forecast ahead, each timeframe's period), kept in this browser. */
 const KEY = 'alpaca-analyzer.backtest';
 const TICKER = /^[A-Z][A-Z0-9.]{0,9}$/;
 
@@ -49,10 +62,25 @@ export function initBacktest(acct) {
   if (!box) return { mount() {}, shown() {}, remodeled() {}, refed() {} };
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (_) { /* none */ }
-  const st = { sym: null, tf: saved.tf || null, tfs: null, run: 0, answer: null, unavailable: null };
-  if (['6', '12', 'close'].includes(saved.ahead)) $('bAhead').value = saved.ahead;
-  if (['1', '5', '10', '20'].includes(saved.period)) $('bPeriod').value = saved.period;
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ tf: st.tf, ahead: $('bAhead').value, period: $('bPeriod').value })); } catch (_) { /* storage unavailable */ } };
+  const st = { sym: null, tf: TFS[saved.tf] ? saved.tf : null, tfs: null, run: 0, answer: null, unavailable: null };
+  // each timeframe's period (the one saved before there were timeframes was the 5-minute one's)
+  const periods = { ...(saved.period ? { '5m': saved.period } : {}), ...(saved.periods || {}) };
+  // Forecast ahead as picked (on daily bars, made at the session's close, "To the session's close" shows as 6 bars)
+  st.ahead = ['6', '12', 'close'].includes(saved.ahead) ? saved.ahead : $('bAhead').value;
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ tf: st.tf, ahead: st.ahead, periods })); } catch (_) { /* storage unavailable */ } };
+  // the Period choices of the timeframe picked, and Forecast ahead's
+  function fillPeriods() {
+    const t = TFS[st.tf] || TFS['5m'], sel = $('bPeriod');
+    const want = t.periods.map(String).includes(String(periods[st.tf])) ? String(periods[st.tf]) : String(t.periods[0]);
+    if ([...sel.options].map((o) => o.value).join() !== t.periods.join()) {
+      sel.replaceChildren(...t.periods.map((n) => el('option', { value: String(n), text: n === 1 ? 'Last trading day' : `Last ${n} trading days` })));
+    }
+    sel.value = want;
+    const closeOpt = $('bAhead').querySelector('option[value="close"]');
+    closeOpt.hidden = closeOpt.disabled = st.tf === '1d';
+    $('bAhead').value = st.tf === '1d' && st.ahead === 'close' ? '6' : st.ahead;
+  }
+  fillPeriods();
   // each finished trading day's forecasts: symbol|model|timeframe|feed|day -> points (a day still trading isn't kept)
   const days = new Map();
   let sec = null, tiles = null;
@@ -89,8 +117,8 @@ export function initBacktest(acct) {
     const tfs = st.tfs || [];
     $('bTfs').parentElement.hidden = !tfs.length;
     $('bTfs').replaceChildren(...tfs.map((id) => {
-      const b = el('button', { type: 'button', class: 'chip small', text: TIMEFRAMES.find((t) => t.id === id)?.label || id, 'aria-pressed': String(id === st.tf) });
-      b.addEventListener('click', () => { if (st.tf === id) return; st.tf = id; save(); fillTfs(); if (st.sym) load(st.sym); });
+      const b = el('button', { type: 'button', class: 'chip small', text: TFS[id]?.label || id, 'aria-pressed': String(id === st.tf) });
+      b.addEventListener('click', () => { if (st.tf === id) return; st.tf = id; fillPeriods(); save(); fillTfs(); if (st.sym) load(st.sym); });
       return b;
     }));
   }
@@ -116,37 +144,42 @@ export function initBacktest(acct) {
     const mod = await acct.engine().catch(() => null);
     if (!api || !mod) { status('Analyze your account first: the backtest downloads bars with your keys.', true); return; }
     const mid = model.mode, fd = feed.mode;
-    const ds = lastDays(+$('bPeriod').value);
-    const from = nyAt(ds[0], REGULAR_OPEN);
     // what the model can be replayed on: asked with no bars first, for its timeframes (and whether it can be at all)
     let first;
-    try { first = await acct.call(0, { model: mid, tf: st.tf, from: new Date(from).toISOString(), to: new Date(from).toISOString() }); }
+    const now0 = new Date().toISOString();
+    try { first = await acct.call(0, { model: mid, tf: st.tf, from: now0, to: now0 }); }
     catch (e) { if (run === st.run) status(e.message, true); return; }
     if (run !== st.run) return;
-    st.tfs = first.tfs || [];
-    if (!st.tfs.includes(st.tf)) st.tf = st.tfs[0] || null;
+    st.tfs = (first.tfs || []).filter((id) => TFS[id]);
+    if (!st.tfs.includes(st.tf)) { st.tf = st.tfs.includes(first.bars_tf) ? first.bars_tf : st.tfs[0] || null; fillPeriods(); }
     fillTfs();
+    const tf = st.tf, src = first.bars_tf;
+    const ds = lastDays(+$('bPeriod').value);
+    const from = nyAt(ds[0], REGULAR_OPEN);
     if (first.unavailable) { st.unavailable = first.unavailable; st.answer = null; status(first.unavailable); render(); return; }
     st.unavailable = null;
     status(`Downloading ${sym}'s bars…`);
     let bars, daily;
     try {
-      const r = await api.stockBars([sym], SRC[st.tf], new Date(from - INTRADAY_DAYS * 864e5).toISOString());
+      const r = await api.stockBars([sym], SRC[src], new Date(from - INTRADAY_DAYS * 864e5).toISOString());
       bars = (r.bars[sym] || []).map((b) => ({ t: b.t, c: b.c }));
       daily = (await api.dailyBars([sym], new Date(from - DAILY_DAYS * 864e5).toISOString()))[sym] || [];
     } catch (e) { if (run === st.run) status(`Couldn't download ${sym}'s bars: ${e.message}`, true); return; }
     if (run !== st.run) return;
-    if (!bars.length) { status(`No ${st.tf} bars for ${sym}.`, true); st.answer = null; render(); return; }
+    if (!bars.length) { status(`No ${src} bars for ${sym}.`, true); st.answer = null; render(); return; }
     const pts = [];
     const lastT = Date.parse(bars[bars.length - 1].t);
+    // the scoring takes only the bars from the stretch on
+    const scored = bars.filter((x) => Date.parse(x.t) >= from);
+    let drawn = 0;
     for (let i = 0; i < ds.length; i++) {
       const day = ds[i];
-      const k = [sym, mid, st.tf, fd, day].join('|');
+      const k = [sym, mid, tf, fd, day].join('|');
       let p = days.get(k);
       if (!p) {
         status(`Replaying the model on ${sym}: day ${i + 1} of ${ds.length}…`);
         const a = nyAt(day, REGULAR_OPEN), b = nyAt(day, REGULAR_CLOSE);
-        const req = { model: mid, tf: st.tf, window_days: INTRADAY_DAYS, from: new Date(a).toISOString(), to: new Date(b).toISOString(),
+        const req = { model: mid, tf, window_days: INTRADAY_DAYS, from: new Date(a).toISOString(), to: new Date(b).toISOString(),
           bars: bars.filter((x) => { const t = Date.parse(x.t); return t > a - INTRADAY_DAYS * 864e5 - 864e5 && t < b; }), daily };
         try { p = (await acct.call(0, req)).points || []; }
         catch (e) { if (run === st.run) status(e.message, true); return; }
@@ -154,21 +187,28 @@ export function initBacktest(acct) {
         if (lastT >= b) days.set(k, p);   // the day is over in the bars: its forecasts won't change
       }
       pts.push(...p);
-      if (pts.length) await score(run, sym, bars, pts, i + 1 < ds.length ? `Replaying the model on ${sym}: day ${i + 2} of ${ds.length}…` : null);
+      // drawn after each day while that's quick, then every DRAW_MS (scoring a long stretch takes a moment)
+      const last = i + 1 === ds.length;
+      if (pts.length && (last || Date.now() - drawn >= DRAW_MS)) {
+        await score(run, sym, scored, pts, last ? null : `Replaying the model on ${sym}: day ${i + 2} of ${ds.length}…`, tf, src);
+        drawn = Date.now();
+      }
       if (run !== st.run) return;
     }
     if (!pts.length) { status(`Not enough bars to replay the model on ${sym}.`, true); st.answer = null; render(); }
   }
   // score the forecasts so far and draw them; `more`: the status while more days are coming
-  async function score(run, sym, bars, pts, more) {
+  async function score(run, sym, bars, pts, more, tf, src) {
     let s;
-    try { s = await acct.call(1, { tf: st.tf, bars, points: pts, ahead: $('bAhead').value === 'close' ? 'close' : +$('bAhead').value }); }
+    try { s = await acct.call(1, { tf, bars_tf: src, bars, points: pts, ahead: $('bAhead').value === 'close' ? 'close' : +$('bAhead').value }); }
     catch (e) { if (run === st.run) { st.answer = null; status(more || e.message, !more); render(); } return; }
     if (run !== st.run) return;
-    st.answer = { ...s, sym, bars, pts, ahead: $('bAhead').value };
+    st.answer = { ...s, sym, bars, pts, src, ahead: $('bAhead').value };
     const d0 = s.closes[0]?.[0]?.slice(0, 10), d1 = s.closes[s.closes.length - 1]?.[0]?.slice(0, 10);
-    const fmt = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
-    status(more || `${sym}: ${s.stats.n.toLocaleString()} forecasts on ${s.tf} bars, ${fmt(d0)}${d1 !== d0 ? ` to ${fmt(d1)}` : ''}, by the header's Model, each from only the bars before it.`);
+    // (with the years when the stretch crosses one)
+    const yrs = d0?.slice(0, 4) !== d1?.slice(0, 4);
+    const fmt = (d) => new Date(d + 'T12:00:00Z').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', ...(yrs ? { year: 'numeric' } : {}), timeZone: 'UTC' });
+    status(more || `${sym}: ${s.stats.n.toLocaleString()} forecasts on ${s.tf === '1d' ? 'daily' : s.tf} bars, ${fmt(d0)}${d1 !== d0 ? ` to ${fmt(d1)}` : ''}, by the header's Model, each from only the bars before it.`);
     render();
   }
   // a new Forecast ahead only scores again (the forecasts cover every horizon)
@@ -176,7 +216,7 @@ export function initBacktest(acct) {
     const a = st.answer;
     save();
     if (!a) return;
-    await score(st.run, a.sym, a.bars, a.pts, null);
+    await score(st.run, a.sym, a.bars, a.pts, null, a.tf, a.src);
   }
 
   // ------------------------------------------------------------------ the tiles and charts
@@ -212,8 +252,9 @@ export function initBacktest(acct) {
     tiles.hidden = !show;
     for (const c of Object.values(cards)) c.hidden = !show;
     if (!show || sec.offsetParent === null) return;
-    const s = a.stats, tf = a.tf, close = a.ahead === 'close';
-    const aheadTxt = close ? 'to the session\'s close' : `${a.ahead} bars (${a.ahead * (tf === '1h' ? 60 : parseInt(tf, 10))} minutes) ahead`;
+    const s = a.stats, tf = a.tf, close = a.ahead === 'close', daily = tf === '1d', tfName = daily ? 'daily' : tf;
+    const aheadTxt = close ? 'to the session\'s close' : daily ? `${a.ahead} trading days ahead`
+      : tf.endsWith('m') ? `${a.ahead} bars (${a.ahead * parseInt(tf, 10)} minutes) ahead` : `${a.ahead} ${tf} bars ahead`;
     const skill = s.rms0 > 0 ? s.rms / s.rms0 - 1 : null;
     tiles.replaceChildren(
       tile('Inside ±1σ', pct(s.in1), `ideal 68% · ${s.n.toLocaleString()} forecasts`, 'The share of outcomes that landed inside the forecast\'s ±1σ band (between its 16th and 84th percentiles). A well-sized band holds 68%.'),
@@ -224,10 +265,12 @@ export function initBacktest(acct) {
       tile('Direction right', pct(s.dir), `of ${s.called.toLocaleString()} forecasts that called a move`, 'Of the forecasts whose center was above or below the price then, the share whose outcome moved the same way.'));
     const sub = (id, t) => { cards[id].querySelector('.sub').textContent = t; };
     sub('price', close
-      ? `Each ${tf} close (solid) and the session's close (stepped), against the forecast of the session's close made at each bar (dash-dotted, at the time it was made) and its ±1σ and ±2σ bands. Circled: sessions' closes outside ±2σ.`
-      : `Each ${tf} close (solid) against the forecast for it made ${a.ahead} bars earlier (dash-dotted), with the forecast's ±1σ and ±2σ bands. Circled: closes outside ±2σ.`);
+      ? `Each ${tfName} close (solid) and the session's close (stepped), against the forecast of the session's close made at each bar (dash-dotted, at the time it was made) and its ±1σ and ±2σ bands. Circled: sessions' closes outside ±2σ.`
+      : `Each ${tfName} close (solid) against the forecast for it made ${a.ahead} bars earlier (dash-dotted), with the forecast's ±1σ and ±2σ bands. Circled: closes outside ±2σ.`);
     sub('err', `Each outcome minus its forecast's center, ${aheadTxt}, in units of the forecast's σ. Dotted lines at ±1σ and ±2σ; red bars land outside ±2σ.`);
-    sub('cov', `The share of the last session's worth of forecasts (${tf === '5m' ? 78 : tf === '15m' ? 26 : 7}) whose outcome landed inside each band (fewer at the start). A good band stays near its dotted line: 68% for ±1σ, 95% for ±2σ.`);
+    const rs = a.rolling_sessions || 1, rn = rs * (TFS[tf]?.per || 1);
+    cards.cov.querySelector('h3').textContent = rs === 1 ? 'Band coverage, rolling one session' : `Band coverage, rolling ${rs} sessions`;
+    sub('cov', `The share of the last ${rs === 1 ? 'session\'s' : `${rs} sessions'`} worth of forecasts (${rn}) whose outcome landed inside each band (fewer at the start). A good band stays near its dotted line: 68% for ±1σ, 95% for ±2σ.`);
     sub('ahead', `The root mean square error of the forecast's center, 1 to 12 bars ahead, against assuming no move. Below the dotted line, the model's center adds something.`);
     sub('hist', `The errors ${aheadTxt}, in σ, against a normal curve. Wider than the curve: the bands are too narrow; fat tails: moves the model doesn't expect.`);
     const ink = tok('ink'), s1 = tok('series-1'), s2 = tok('series-2'), loss = tok('loss'), muted = tok('muted');
@@ -236,7 +279,8 @@ export function initBacktest(acct) {
     const bands = [];
     for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
       let first = true;
-      for (const day of [...new Set(xs.map((x) => x.slice(0, 10)))]) {
+      // (daily bars: one cloud)
+      for (const day of daily ? [''] : [...new Set(xs.map((x) => x.slice(0, 10)))]) {
         const ix = xs.map((x, i) => (x.startsWith(day) ? i : -1)).filter((i) => i >= 0);
         bands.push({ type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[lo]), line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
           { type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[hi]), line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: first, hoverinfo: 'skip' });
@@ -249,18 +293,18 @@ export function initBacktest(acct) {
       { type: 'scatter', mode: 'lines', name: `${a.sym} close`, x: a.closes.map((c) => c[0]), y: a.closes.map((c) => c[1]), line: { color: ink, width: 1.6 }, hovertemplate: '%{y:$.2f}<extra>close</extra>' }];
     if (close) price.push({ type: 'scatter', mode: 'lines', name: 'Session\'s close', x: xs, y: fc.map((f) => f.actual), line: { color: tok('series-2'), width: 1.4, shape: 'hv' }, hovertemplate: '%{y:$.2f}<extra>session\'s close</extra>' });
     price.push({ type: 'scatter', mode: 'markers', name: 'Outside ±2σ', x: out.map((i) => xs[i]), y: out.map((i) => fc[i].actual), marker: { color: loss, size: 7, symbol: 'circle-open', line: { width: 2, color: loss } }, hovertemplate: '%{y:$.2f}<extra>outside ±2σ</extra>' });
-    plot('price', price, { height: 380, margin: { l: 50, r: 16, t: 30, b: 36 }, hovermode: 'x unified', xaxis: timeAxis(a.closes.map((c) => c[0])), yaxis: { tickprefix: '$' } });
+    plot('price', price, { height: 380, margin: { l: 50, r: 16, t: 30, b: 36 }, hovermode: 'x unified', xaxis: timeAxis(a.closes.map((c) => c[0]), daily), yaxis: { tickprefix: '$' } });
     const ex = fc.map((f) => f.made);
     plot('err', [{ type: 'bar', name: 'Error (σ)', x: ex, y: a.z, marker: { color: a.z.map((z) => (Math.abs(z) > 2 ? loss : s1)) }, hovertemplate: '%{y:.2f}σ<extra>made %{x}</extra>' }],
-      { height: 300, margin: { l: 44, r: 16, t: 30, b: 36 }, showlegend: false, bargap: 0.15, xaxis: timeAxis(ex), yaxis: { title: { text: 'outcome − forecast, in σ' } }, shapes: [-2, -1, 1, 2].map((y) => line(y, muted)) });
+      { height: 300, margin: { l: 44, r: 16, t: 30, b: 36 }, showlegend: false, bargap: 0.15, xaxis: timeAxis(ex, daily), yaxis: { title: { text: 'outcome − forecast, in σ' } }, shapes: [-2, -1, 1, 2].map((y) => line(y, muted)) });
     const rx = a.rolling.map((r) => r[0]);
     plot('cov', [{ type: 'scatter', mode: 'lines', name: 'Inside ±1σ', x: rx, y: a.rolling.map((r) => r[1] * 100), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.0f}%<extra>inside ±1σ</extra>' },
       { type: 'scatter', mode: 'lines', name: 'Inside ±2σ', x: rx, y: a.rolling.map((r) => r[2] * 100), line: { color: s2, width: 1.6 }, hovertemplate: '%{y:.0f}%<extra>inside ±2σ</extra>' }],
-    { height: 300, margin: { l: 44, r: 16, t: 30, b: 36 }, xaxis: timeAxis(rx), yaxis: { ticksuffix: '%', range: [0, 102] }, shapes: [line(68, s1), line(95, s2)] });
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 36 }, xaxis: timeAxis(rx, daily), yaxis: { ticksuffix: '%', range: [0, 102] }, shapes: [line(68, s1), line(95, s2)] });
     const modelName = $('modelSel')?.selectedOptions?.[0]?.textContent || 'Model';
     plot('ahead', [{ type: 'scatter', mode: 'lines+markers', name: modelName, x: a.by_ahead.map((r) => r[0]), y: a.by_ahead.map((r) => r[1] * 100), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.3f}%<extra>model</extra>' },
       { type: 'scatter', mode: 'lines+markers', name: 'No move (the price then)', x: a.by_ahead.map((r) => r[0]), y: a.by_ahead.map((r) => r[2] * 100), line: { color: muted, width: 1.4, dash: 'dot' }, marker: { color: muted }, hovertemplate: '%{y:.3f}%<extra>no move</extra>' }],
-    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, xaxis: { title: { text: `bars ahead (${tf})` }, dtick: 1 }, yaxis: { title: { text: 'RMS error' }, ticksuffix: '%' } });
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, xaxis: { title: { text: daily ? 'trading days ahead' : `bars ahead (${tf})` }, dtick: 1 }, yaxis: { title: { text: 'RMS error' }, ticksuffix: '%' } });
     const nx = Array.from({ length: 81 }, (_, i) => -4 + i / 10);
     plot('hist', [{ type: 'histogram', name: 'Errors', x: a.z, histnorm: 'probability density', xbins: { start: -4, end: 4, size: 0.4 }, marker: { color: s1, opacity: 0.75 } },
       { type: 'scatter', mode: 'lines', name: 'Normal (a well-sized band)', x: nx, y: nx.map((x) => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI)), line: { color: s2, width: 1.6 }, hoverinfo: 'skip' }],
@@ -270,8 +314,8 @@ export function initBacktest(acct) {
   // ------------------------------------------------------------------ wiring
   $('bLoad').addEventListener('click', () => load($('bSym').value));
   $('bSym').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); load($('bSym').value); } });
-  $('bAhead').addEventListener('change', rescore);
-  $('bPeriod').addEventListener('change', () => { save(); if (st.sym) load(st.sym); });
+  $('bAhead').addEventListener('change', () => { st.ahead = $('bAhead').value; rescore(); });
+  $('bPeriod').addEventListener('change', () => { if (st.tf) periods[st.tf] = +$('bPeriod').value; save(); if (st.sym) load(st.sym); });
   const redraw = () => { if (st.answer) render(); };
   new MutationObserver(redraw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', redraw);

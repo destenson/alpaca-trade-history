@@ -139,7 +139,7 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
       <div id="bTraded" class="sheld"></div>
     </details>
     <div class="srow">
-      <div class="sheld" title="The bars the model reads: the timeframes the header's Model runs on"><span class="sgname">Timeframe</span><span id="bTfs"></span></div>
+      <div class="sheld" title="The bars the forecasts are made at and look ahead in (the model still reads its own bars, as it does live)"><span class="sgname">Timeframe</span><span id="bTfs"></span></div>
       <label class="sexp" title="How far ahead each forecast looks: a number of bars, or to the close of the session it is made in">Forecast ahead<select id="bAhead"><option value="6">6 bars</option><option value="12">12 bars</option><option value="close">To the session's close</option></select></label>
       <label class="sexp" title="The trading days the forecasts are made in, up to the latest">Period<select id="bPeriod"><option value="1">Last trading day</option><option value="5">Last 5 trading days</option><option value="10">Last 10 trading days</option><option value="20">Last 20 trading days</option></select></label>
     </div>
