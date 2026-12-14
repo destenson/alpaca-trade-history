@@ -2308,8 +2308,17 @@ export function initStrategies(loadScript, acct) {
       loadRange(und).then((r) => { if (st.und === und && r) { st.range = r; if (st.ready?.startsWith(und + ' ')) draw(); } }).catch(() => {});
       sc.run++; sc.rows = []; sc.qcache = {}; sc.about = ''; renderScan(); $('scStatus').textContent = ''; $('scStop').hidden = true;
       $('scRun').disabled = false; $('scRun').textContent = `Scan ${und}`;
-      // first expiration at least a week out (the nearest one when there is none)
-      st.exp = exps.find((e) => dteOf(e) >= 7) || exps[0];
+      // first expiration at least a week out that has quotes (Alpaca can list an expiration whose contracts have
+      // none); the first one a week out when none of the next four has any, the nearest one when there is none a week out
+      const later = exps.filter((e) => dteOf(e) >= 7);
+      st.exp = later[0] || exps[0];
+      if (!plan) {
+        for (const e of later.slice(0, 4)) {     // a few at most: a feed with no quotes at all isn't downloaded whole
+          const q = await loadQuotes(und, e).catch(() => null);
+          if (seq !== st.loading) return;
+          if (q && Object.values(q).some((x) => x.bid != null || x.ask != null)) { st.exp = e; break; }
+        }
+      }
       st.plan = null;
       if (plan?.skew && chain[plan.exp]) {
         // a premium skew or tail odds chip: the debit vertical the sentiment points to, on the expiration it was read from
