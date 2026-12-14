@@ -12,6 +12,7 @@
 - `data.js` — the shared market-data cache every bar, snapshot, option chain and clock request goes through (via the Alpaca client), so the report and the explorer never download the same data twice. Add a new market-data request as an Alpaca method that calls into it.
 - `stream.js` — Alpaca's websocket streams (order events, stock prints, option quotes), held by one tab per account and shared with the others; what it receives goes into `data.js`'s cache.
 - `benchmarks.js` — the default benchmarks (the only place they are written; the engine compiles it in, so keep it one array of quoted symbols).
+- `qr.js` — QR codes drawn in the page (Overview's "Open on another device" card), so a code carrying the keys is never sent to a QR service.
 - `payoff.js` — the payoff chart drawing, shared with the report because the engine compiles this file in.
 - `style.css` — theme tokens and layout.
 - `engine-worker.js` — starts the engine in a worker, so a run never blocks scrolling.

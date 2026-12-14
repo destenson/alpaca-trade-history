@@ -146,6 +146,13 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
   **non-extractable** WebCrypto key kept in IndexedDB, so the page opens straight into the report. The
   window slides with each visit; **Lock** or "Forget saved keys" ends it. While unlocked, same-origin
   scripts could ask the browser to decrypt, but the key bytes can't be read or copied out of the profile.
+* **Open on another device**: a card at the bottom of Overview (in the page only, never in a downloaded file)
+  has a QR code of this page's address. In the full report it also carries the keys this tab holds, after the
+  `#`, which browsers never send to the server; it's framed in red and stays hidden until **Show QR code** is
+  pressed. The page that opens removes them from its address and history, then runs with them in memory, as if
+  typed without "Remember" (on a device that already has keys saved, it fills the form and waits for Analyze).
+  The code is drawn in the page (`web/qr.js`), so the keys never reach a QR service. In the shareable view the
+  code holds only the address, so the other device starts at the sign-in form.
 * **Data cache**: past activities, daily bars and equity history are kept in IndexedDB (encrypted under their
   own non-extractable key), so a refresh downloads only what's new. While the market is closed since the last
   download, a refresh checks just positions and open orders (2 requests), plus stock prices while an

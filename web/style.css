@@ -289,3 +289,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #report nav .spin.on { visibility: visible; animation: aa-spin 0.8s linear infinite; }
 #report nav .spin + label.pricing, #report nav .spin + button { margin-left: 10px; }
 @keyframes aa-spin { to { transform: rotate(360deg); } }
+/* Overview's "Open on another device" card (app.js): the QR on white in either theme; framed in red when it carries the keys */
+#report figure.qr-private { border: 2px solid var(--loss); }
+#report figure .qr svg { display: block; width: 200px; height: 200px; margin: 2px 0 10px; }
+#report figure .qr:empty { display: none; }

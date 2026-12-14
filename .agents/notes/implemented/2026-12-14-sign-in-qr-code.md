@@ -1,0 +1,25 @@
+# Decision: Overview's QR code carries the keys in the URL fragment, drawn in the page, and only in the full report
+
+Status: implemented
+
+## Problem
+
+Opening the app on a phone meant typing the site's address and both API keys on a phone keyboard. A QR code on the page can carry all three, but the keys can trade on the account, so the code must not leak them, and the shareable view must never carry them.
+
+## Decision
+
+A card at the bottom of Overview (`mountQr` in `web/app.js`) shows a QR code of this page's address (live or `/dev/`, whichever is open). In the full report the address ends in `#k=<key>&s=<secret>&e=<live|paper>`, taken from the keys the tab holds; the card is framed in red and the code is drawn only after **Show QR code** is pressed (the choice lasts for the tab, across refreshes). In the shareable view the code holds only the address. The card is added by the page, so neither downloaded report has it. On opening, the page (`qrKeys`) removes the fragment from its address and history before anything else, fills the key form and submits it without "Remember", so the keys stay in that tab's memory; when the device already has keys saved, it only fills the form, since an unremembered sign-in would delete them. The code is drawn by `web/qr.js` (byte mode, level M, versions 1 to 20).
+
+## Alternatives considered
+
+A third-party QR service or library from a CDN: the first would receive the keys, the second would be a new script source in the Content-Security-Policy; the encoder is about 200 lines.
+
+Keys in the query string: it is sent to GitHub Pages and lands in its logs; the fragment never leaves the browser.
+
+Opening the shareable view on the other device: that view is built in the browser from the account, the site has nowhere to hold a copy, and a report is far larger than a QR code holds (under 3 KB), so a code without keys can only open the sign-in form.
+
+Remembering the keys on the device that scans: it would store them unencrypted, since a passphrase can't travel in the code.
+
+## Consequences
+
+Anyone who sees the revealed code, or a photo of it, has the keys; the red frame and the reveal button are the only guard. A phone's camera or scanner app may keep the scanned address in its own history. The scanning device keeps the keys only while that tab is open; Remember on the form saves them as usual.

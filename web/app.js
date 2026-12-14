@@ -7,6 +7,7 @@ import * as data from './data.js';
 import * as stream from './stream.js';
 import { BENCHMARKS } from './benchmarks.js';
 import { initBacktest } from './backtest.js';
+import { qrSvg } from './qr.js';
 import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS, latestSessionOpen } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
@@ -1925,6 +1926,7 @@ async function render(html) {
   s.remove();
   if (typeof window.aaReport !== 'function') return;
   rep = window.aaReport(box, host);
+  mountQr(box);
   tpMark();
   if (state) {
     try { rep.applyState(state); } catch (e) { console.error(e); }
@@ -1932,6 +1934,63 @@ async function render(html) {
     if (state.y > 0) for (const t of [300, 900]) setTimeout(() => { if (Math.abs(scrollY - state.y) > 2 && scrollY < 5) scrollTo(0, state.y); }, t);
   }
 }
+
+// ------------------------------------------------------------------------------ sign-in QR
+// A card at the bottom of Overview (in the app only, never in a downloaded file) with a QR code that opens this
+// page on another device. In the full report it carries the keys this tab holds, after the '#', which a browser
+// never sends to the server; the page that opens takes them out of its address and history at once, and the code
+// stays hidden until the reader asks for it. In the shareable view it carries only the page's address.
+let qrShown = false;      // the full report's code was revealed in this tab (kept across refreshes)
+const QR_KEYS = /^#k=/;
+function mountQr(box) {
+  const sec = box.querySelector('section#overview');
+  if (!sec) return;
+  const base = location.origin + location.pathname;
+  const priv = currentView === 'full' && lastCreds;
+  const fig = document.createElement('figure');
+  fig.className = 'card' + (priv ? ' qr-private' : '');
+  const h = document.createElement('h3');
+  h.textContent = 'Open on another device';
+  const sub = document.createElement('p');
+  sub.className = 'sub';
+  const wrap = document.createElement('div');
+  wrap.className = 'qr';
+  fig.append(h, sub, wrap);
+  if (!priv) {
+    sub.textContent = 'Scan to open this page; it carries no keys, so the other device starts at the sign-in form.';
+    wrap.append(qrSvg(base));
+  } else {
+    sub.innerHTML = '<b>Private.</b> This code signs in with your API keys: anyone who scans or photographs it can trade on your account.';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'scalebtn';                    // the charts' Log toggle, at the card's top right
+    btn.title = 'Show or hide the code that signs in with your keys';
+    const draw = () => {
+      wrap.replaceChildren();
+      if (qrShown) {
+        const q = new URLSearchParams({ k: lastCreds.key, s: lastCreds.secret, e: lastCreds.env === 'paper' ? 'paper' : 'live' });
+        wrap.append(qrSvg(base + '#' + q.toString()));
+      }
+      btn.textContent = qrShown ? 'Hide QR code' : 'Show QR code';
+      btn.setAttribute('aria-pressed', String(qrShown));
+    };
+    btn.addEventListener('click', () => { qrShown = !qrShown; draw(); });
+    fig.prepend(btn);
+    draw();
+  }
+  sec.append(fig);
+}
+// Opened from the full report's code: keys after the '#' fill the form as if typed (not remembered on this
+// device), the address loses them before anything else runs, and the report opens (on a device that has keys
+// saved, the reader presses Analyze, since an unremembered sign-in would drop them).
+function qrKeys() {
+  if (!QR_KEYS.test(location.hash)) return null;
+  const q = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(history.state, '', location.pathname + location.search);
+  const key = (q.get('k') || '').trim(), secret = (q.get('s') || '').trim();
+  return key && secret ? { key, secret, env: q.get('e') === 'paper' ? 'paper' : 'live' } : null;
+}
+const scanned = qrKeys();
 
 // ------------------------------------------------------------------------------ wiring
 $('origin').textContent = location.origin;
@@ -2119,7 +2178,17 @@ $('lock').addEventListener('click', async () => {
 // Saved keys: plain ones prefill the form; encrypted ones open straight into the report while the
 // device is kept unlocked, and otherwise ask for the passphrase.
 const rec = loadRecord();
-if (rec && rec.enc) {
+if (scanned) {
+  keysTyped = true;                                 // an update reload would lose them
+  $('key').value = scanned.key;
+  $('secret').value = scanned.secret;
+  const env = document.querySelector(`input[name=env][value=${scanned.env}]`);
+  if (env) env.checked = true;
+  $('remember').checked = false;
+  // keys already saved here would be dropped by an unremembered sign-in: leave that choice to the reader
+  if (rec) $('savedNote').textContent = 'Keys from the QR code. Press Analyze my account; tick Remember to replace the keys saved on this device.';
+  else $('form').requestSubmit();
+} else if (rec && rec.enc) {
   $('login').hidden = true;
   deviceUnlock().then((creds) => {
     if (creds) {
