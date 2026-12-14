@@ -1233,8 +1233,7 @@ export function initStrategies(loadScript, acct) {
       if (run !== activeRun) return;   // a newer fill started meanwhile
       $('sExt').replaceChildren(...ext.map(({ symbol: s, index }) => {
         const b = el('button', { type: 'button', class: 'chip small', text: s });
-        b.title = index ? 'Index options: the regular session only at Alpaca' : 'Options also trade in the Early Morning and After Hours sessions';
-        nameChip(b, s);
+        chartChip(b, s, [index ? 'Index options: the regular session only at Alpaca' : 'Options also trade in the Early Morning and After Hours sessions']);
         b.setAttribute('aria-pressed', String(s === st.und));
         b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
         return b;
@@ -1243,8 +1242,7 @@ export function initStrategies(loadScript, acct) {
       extSyms = ext.map((x) => x.symbol);
       $('sActive').replaceChildren(...syms.map(({ symbol: s, volume }) => {
         const b = el('button', { type: 'button', class: 'chip small', text: s });
-        b.title = `${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`;
-        nameChip(b, s);
+        chartChip(b, s, [`${(+volume).toLocaleString()} contracts in Cboe's most active options${when ? `, updated ${when}` : ''}`]);
         b.setAttribute('aria-pressed', String(s === st.und));
         b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
         return b;
@@ -1343,16 +1341,38 @@ export function initStrategies(loadScript, acct) {
           loadUnderlying(s, plan);
         });
         // its tooltip: the chart at that timeframe (No setup: its longest with bars) above the lines (bbPop)
-        bbChips.set(c, { s, tf: plan?.tf || tf, plan, px: px[s] });
+        bbChips.set(c, { s, tf: plan?.tf || tf, plan, px: px[s], own: [] });
         return c;
       })));
     }).filter(Boolean));    orderBadges();
   }
   $('sSetupsL').addEventListener('toggle', () => { if ($('sSetupsL').open) fillSetups(); });
-  // A setup chip's tooltip, shown on hover or focus as the tickers' chart icons show theirs (the report's #tvpop): the
-  // last 144 bars at its timeframe with the 72-bar MA and Bollinger bands, the strikes its click loads (setupStrikes),
-  // the header Model's forecast of the next 12 bars in a cloud of its uncertainty, then the chip's lines (bandsLines)
-  const bbChips = new WeakMap();   // chip -> {s, tf, plan, px}
+  // A symbol chip's tooltip in any of the explorer's lists, shown on hover or focus as the tickers' chart icons show
+  // theirs (the report's #tvpop): the last 144 bars at its timeframe with the 72-bar MA and Bollinger bands, the strikes
+  // its click loads (setupStrikes; premium skew and tail odds: their vertical), the header Model's forecast of the next
+  // 12 bars in a cloud of its uncertainty, then the chip's lines (chipLines)
+  const bbChips = new WeakMap();   // chip -> {s, tf, plan, px, own (its list's own lines), sk (its strikes, when no plan)}
+  // a chip outside the setups list: its chart at the setups' No setup timeframe (chipTf), its list's lines `own` under
+  // the price, `sk` the strikes its click loads ({legs, name, exp}) when it loads any
+  function chartChip(c, s, own, sk = null) { bbChips.set(c, { s, tf: null, plan: null, px: null, own, sk }); }
+  // a premium skew or tail odds chip's vertical (loadUnderlying's): bull call spread up (`dir` > 0), bear put spread down
+  function vertLegs(dir, r) {
+    const t = dir > 0 ? 'C' : 'P', pick = STRATEGIES.find((x) => x.id === (dir > 0 ? 'call-vert' : 'put-vert'));
+    return { legs: [{ k: dir > 0 ? r.lo : r.hi, r: 1, t }, { k: dir > 0 ? r.hi : r.lo, r: -1, t }], name: nameOf(pick, 'buy'), exp: r.exp };
+  }
+  // as a No setup chip's: the longest timeframe turned on with bars (the first turned on when none has them yet; Daily
+  // with none turned on)
+  function chipTf(s) {
+    const on = tfsOn();
+    return on.find((t) => barsOf(s, t).length > BB_N) || on[0] || TIMEFRAMES[0];
+  }
+  // the lines under the chart: the price, the list's own lines, its open orders to open a position (the badge), then
+  // the MA and bands on each timeframe (bandsLines); without a price yet, the list's own lines only
+  function chipLines(info, price) {
+    const n = orderN[info.s], ord = n ? [`${n} open order${n > 1 ? 's' : ''} to open a position`] : [];
+    if (!(price > 0)) return [...info.own, ...ord];
+    return [usd(price), ...info.own, ...ord, ...bandsLines(info.s, price)];
+  }
   const BB_SHOW = 144, BB_AHEAD = 12;
   let bbPop = null, bbCur = null, bbShowT = null, bbHideT = null, bbSeq = 0;
   const two = (n) => String(n).padStart(2, '0');
@@ -1428,10 +1448,17 @@ export function initStrategies(loadScript, acct) {
     const sign = side === 'buy' ? 1 : -1;
     return { legs: legStrikes(pick, lh).map((k, i) => ({ k, r: pick.legs[i].q * sign, t: pick.legs[i].t })), name: nameOf(pick, side), exp };
   }
+  // the chart into `div`; resolves to the price it took (null when it drew none)
   async function drawChipChart(div, info, seq) {
     const { s, tf, plan } = info, spot = info.px;
-    const all = barsOf(s, tf);
-    if (all.length < BB_N + 1) { div.textContent = `Too few ${tf.label} bars to chart.`; return; }
+    let all = barsOf(s, tf);
+    // a symbol the setups list hasn't loaded (or not on this timeframe): its bars now, as the list loads them
+    if (all.length < BB_N + 1 && !(spot > 0)) {
+      await loadBands([s], [tf.id]).catch(() => null);
+      if (seq !== bbSeq) return null;
+      all = barsOf(s, tf);
+    }
+    if (all.length < BB_N + 1) { div.textContent = `Too few ${tf.label} bars to chart.`; return null; }
     if (!plotly) { await loadScript(PLOTLY_CDN, PLOTLY_SRI); plotly = window.Plotly; }
     const c = colors(), col = c.series[[6, 4, 3, 7, 2][TIMEFRAMES.indexOf(tf) % 5]] || '#6250d6';
     const cl = all.map((x) => x[1]), n = cl.length, first = Math.max(BB_N - 1, n - BB_SHOW);
@@ -1445,10 +1472,10 @@ export function initStrategies(loadScript, acct) {
     }
     // the stock's price as a click takes it (loadSpot), so the strikes are the ones it loads
     const now = await spotOf(s).then((r) => r.price, () => null);
-    if (seq !== bbSeq) return;
+    if (seq !== bbSeq) return null;
     const last = all[n - 1][0], p0 = now > 0 ? now : spot > 0 ? spot : cl[n - 1];
-    const [fc, sk] = await Promise.all([chipForecast(s, tf, p0, last).catch(() => null), plan ? chipStrikes(s, plan, p0).catch(() => null) : null]);
-    if (seq !== bbSeq) return;
+    const [fc, sk] = await Promise.all([chipForecast(s, tf, p0, last).catch(() => null), plan ? chipStrikes(s, plan, p0).catch(() => null) : info.sk]);
+    if (seq !== bbSeq) return null;
     const bb = (y, name, dash, lead) => ({ x: xs, y, mode: 'lines', name, line: { color: col, width: 1.5, dash }, legendgroup: 'bb', showlegend: lead, hovertemplate: `%{y:$.2f}<extra>${name}</extra>` });
     const data = [bb(lo, 'lower band', 'dot', false), bb(hi, 'upper band', 'dot', false), bb(ma, `${tf.label} 72-bar MA`, 'dash', true),
       { x: xs, y: cl.slice(first), mode: 'lines', name: `${s} close`, line: { color: c.ink, width: 1.6 }, hovertemplate: '%{y:$.2f}<extra>close</extra>' }];
@@ -1484,12 +1511,13 @@ export function initStrategies(loadScript, acct) {
     };
     div.textContent = '';
     await plotly.react(div, data, layout, { displaylogo: false, displayModeBar: false, responsive: true });
-    if (seq !== bbSeq) return;
+    if (seq !== bbSeq) return null;
     // what the chart shows, above it
     const what = [`${s} ${tf.label}: the last ${xs.length} bars, the 72-bar MA (dashed) and Bollinger bands (dotted)`];
     if (sk) what.push(`the strikes a click loads (${sk.name}, ${expLabel(sk.exp)})`);
     what.push(fc ? `the Model's forecast of the next ${BB_AHEAD} bars (dash-dotted, ±2σ shaded)` : kalmanish() ? 'no forecast: too few bars for the Model' : 'no forecast at Model: Last trade (pick Kalman filter or a factor model in the header\'s Model)');
     div.previousSibling.textContent = what.join(', ');
+    return p0;
   }
   function showChip(chip) {
     clearTimeout(bbHideT);
@@ -1506,13 +1534,18 @@ export function initStrategies(loadScript, acct) {
     }
     // inside the report's root, whose styles it takes (#tvpop's frame); again after a redraw of the report
     if (!bbPop.isConnected) (box.closest('#report') || document.body).append(bbPop);
-    const lines = el('div', { class: 'muted sstatus' }, ...[usd(info.px || 0), ...bandsLines(info.s, info.px)].map((l) => el('div', { text: l })));
-    asset(info.s).then((a) => { if (a?.name && bbCur === chip) lines.prepend(el('div', { text: a.name })); }).catch(() => {});
+    // a setup chip's timeframe is its setup's; the others' the No setup one, picked as they show
+    const at = info.tf ? info : { ...info, tf: chipTf(info.s) };
+    const name = el('div'), lines = el('div', { class: 'muted sstatus' }, name);
+    const fill = (p) => { lines.replaceChildren(name, ...chipLines(info, p).map((l) => el('div', { text: l }))); };
+    fill(info.px);
+    asset(info.s).then((a) => { if (a?.name && bbCur === chip) name.textContent = a.name; }).catch(() => {});
     const plot = el('div', { text: 'Loading the chart…', class: 'muted' });
-    bbPop.replaceChildren(el('div', { class: 'muted sstatus', text: `${info.s} ${info.tf.label}` }), plot, lines);
+    bbPop.replaceChildren(el('div', { class: 'muted sstatus', text: `${info.s} ${at.tf.label}` }), plot, lines);
     bbPop.hidden = false;
     placeChip();
-    drawChipChart(plot, info, seq).then(() => { if (seq === bbSeq) placeChip(); })
+    // the others' price (and MA and band lines) once the chart has it
+    drawChipChart(plot, at, seq).then((p) => { if (seq !== bbSeq) return; if (!(info.px > 0) && p > 0) fill(p); placeChip(); })
       .catch((e) => { if (seq === bbSeq) plot.textContent = `The chart could not be drawn: ${e.message || e}`; });
   }
   // under the chip, or above it when it doesn't fit below (as #tvpop)
@@ -1527,16 +1560,18 @@ export function initStrategies(loadScript, acct) {
     if (bbPop) { if (plotly) bbPop.querySelectorAll('.js-plotly-plot').forEach((d) => plotly.purge(d)); bbPop.hidden = true; bbPop.replaceChildren(); }
   }
   function hideChipSoon() { clearTimeout(bbShowT); clearTimeout(bbHideT); bbHideT = setTimeout(hideChip, 250); }
-  const chipOf = (e) => e.target.closest?.('#sSetups button.chip');
-  $('sSetups').addEventListener('mouseover', (e) => {
-    const c = chipOf(e);
-    if (!c) return;
-    clearTimeout(bbShowT); clearTimeout(bbHideT);
-    bbShowT = setTimeout(() => showChip(c), 150);     // not for every chip the pointer sweeps past
-  });
-  $('sSetups').addEventListener('mouseout', (e) => { const c = chipOf(e); if (c && !c.contains(e.relatedTarget)) hideChipSoon(); });
-  $('sSetups').addEventListener('focusin', (e) => { const c = chipOf(e); if (c) showChip(c); });
-  $('sSetups').addEventListener('focusout', (e) => { if (chipOf(e)) hideChipSoon(); });
+  const chipOf = (e) => { const c = e.target.closest?.('button.chip'); return c && bbChips.has(c) ? c : null; };
+  for (const id of ['sHeld', 'sActive', 'sExt', 'sSetups', 'sFact', 'sSkew', 'sTail']) {
+    $(id).addEventListener('mouseover', (e) => {
+      const c = chipOf(e);
+      if (!c) return;
+      clearTimeout(bbShowT); clearTimeout(bbHideT);
+      bbShowT = setTimeout(() => showChip(c), 150);     // not for every chip the pointer sweeps past
+    });
+    $(id).addEventListener('mouseout', (e) => { const c = chipOf(e); if (c && !c.contains(e.relatedTarget)) hideChipSoon(); });
+    $(id).addEventListener('focusin', (e) => { const c = chipOf(e); if (c) showChip(c); });
+    $(id).addEventListener('focusout', (e) => { if (chipOf(e)) hideChipSoon(); });
+  }
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && bbCur) hideChip(); });
   window.addEventListener('scroll', () => { if (bbCur) hideChip(); }, { passive: true, capture: true });
   // ---- Breaking from their group (at 3-factor and 5-factor): the held and most active symbols by their own move,
@@ -1633,8 +1668,7 @@ export function initStrategies(loadScript, acct) {
         const c = el('button', { type: 'button', class: 'chip small', text: s });
         for (const t of on) c.append(el('span', { class: 'sbadge pos', text: t.label }));
         const t = factorTxt(r);
-        c.title = `${t.betas}\n${t.explains}\nown move: ${t.z}`;
-        nameChip(c, s);
+        chartChip(c, s, [t.betas, t.explains, `own move: ${t.z}`]);
         c.setAttribute('aria-pressed', String(s === st.und));
         c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
         return c;
@@ -1743,8 +1777,7 @@ export function initStrategies(loadScript, acct) {
       n.title = tip;
       return el('div', { class: 'sheld' }, n, el('span', {}, ...list.map(([s, r]) => {
         const c = el('button', { type: 'button', class: 'chip small', text: s });
-        c.title = skewTxt(r);
-        nameChip(c, s);
+        chartChip(c, s, skewTxt(r).split('\n'), vertLegs(r.skew > 0 ? 1 : -1, r));
         c.setAttribute('aria-pressed', String(s === st.und));
         c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s, { skew: true, dir: r.skew > 0 ? 1 : -1, exp: r.exp, lo: r.lo, hi: r.hi }); });
         return c;
@@ -1881,8 +1914,7 @@ export function initStrategies(loadScript, acct) {
       n.title = tip;
       return el('div', { class: 'sheld' }, n, el('span', {}, ...list.map(([s, r]) => {
         const c = el('button', { type: 'button', class: 'chip small', text: s });
-        c.title = tailTxt(r);
-        nameChip(c, s);
+        chartChip(c, s, tailTxt(r).split('\n'), vertLegs(r.dir, r));
         c.setAttribute('aria-pressed', String(s === st.und));
         c.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s, { skew: true, dir: r.dir, exp: r.exp, lo: r.lo, hi: r.hi }); });
         return c;
@@ -1901,17 +1933,12 @@ export function initStrategies(loadScript, acct) {
   }
   // the other lists' chips (most active, extended-hours and index, setups, breaking from their group, premium skew, tail odds) get the Held row's open order badge too
   let orderN = {};
-  const ORD_TIP = /\n?\d+ open orders? to open a position$/;
   function orderBadges() {
     for (const id of ['sActive', 'sExt', 'sSetups', 'sFact', 'sSkew', 'sTail']) {
       for (const c of $(id).querySelectorAll('button.chip')) {
         c.querySelector('.sbadge[data-ord]')?.remove();
         const s = c.firstChild.textContent, n = orderN[s];
-        const t = (c.title || '').replace(ORD_TIP, '');
         if (n) c.append(el('span', { class: 'sbadge', 'data-ord': '', text: String(n) }));
-        // a setup chip's tooltip is its chart (bbPop), so only the others' tooltips name the orders
-        const tip = n && !bbChips.has(c) ? `${n} open order${n > 1 ? 's' : ''} to open a position` : '';
-        if (t || tip) c.title = [t, tip].filter(Boolean).join('\n'); else c.removeAttribute('title');
       }
     }
   }
@@ -1939,9 +1966,8 @@ export function initStrategies(loadScript, acct) {
       const b = el('button', { type: 'button', class: 'chip small', text: s });
       const tip = [];
       if (posN[s]) { b.append(el('span', { class: 'sbadge pos', text: String(posN[s]) })); tip.push(`${posN[s]} open option position${posN[s] > 1 ? 's' : ''}`); }
-      if (counts[s]) { b.append(el('span', { class: 'sbadge', text: String(counts[s]) })); tip.push(`${counts[s]} open order${counts[s] > 1 ? 's' : ''} to open a position`); }
-      if (tip.length) b.title = tip.join(', ');
-      nameChip(b, s);
+      if (counts[s]) b.append(el('span', { class: 'sbadge', text: String(counts[s]) }));    // its count is the tooltip's open order line (chipLines)
+      chartChip(b, s, tip.length ? [tip.join(', ')] : []);
       b.setAttribute('aria-pressed', String(s === st.und));
       b.addEventListener('click', () => { $('sSym').value = s; loadUnderlying(s); });
       return b;
