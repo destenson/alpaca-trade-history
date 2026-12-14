@@ -179,6 +179,13 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 :is(#strat, #bt) .slegs { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 :is(#strat, #bt) .slegs th { position: static; background: none; text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
   padding: 4px 6px 4px 0; border-bottom: 1px solid var(--grid); }
+/* each column keeps its share of the width whether or not a leg has a quote, so the table doesn't shift when data is missing */
+:is(#strat, #bt) .slegs th:nth-child(1) { width: 8%; }
+:is(#strat, #bt) .slegs th:nth-child(2) { width: 10%; }
+:is(#strat, #bt) .slegs th:nth-child(3) { width: 22%; }
+:is(#strat, #bt) .slegs th:nth-child(4), :is(#strat, #bt) .slegs th:nth-child(5) { width: 10%; }
+:is(#strat, #bt) .slegs th:nth-child(6) { width: 12%; }
+:is(#strat, #bt) .slegs th:nth-child(7) { width: 28%; }
 :is(#strat, #bt) .slegs td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; background: none; }
 :is(#strat, #bt) .slegs td.buy { color: var(--accent); font-weight: 600; }
 :is(#strat, #bt) .slegs td.sell { color: var(--err); font-weight: 600; }
@@ -187,6 +194,7 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 :is(#strat, #bt) .sstat { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 :is(#strat, #bt) .sstat th, :is(#strat, #bt) .sstat td { padding: 5px 6px 5px 0; border-bottom: 1px solid var(--grid); background: none; text-align: left; vertical-align: top; }
 :is(#strat, #bt) .sstat thead th { position: static; font-size: 12px; font-weight: 500; color: var(--muted); }
+:is(#strat, #bt) .sstat thead th.num { width: 21%; }   /* the same share for every price column, with or without a price */
 :is(#strat, #bt) .sstat tbody th { font-weight: 500; color: var(--ink-2); white-space: normal; }
 :is(#strat, #bt) .sstat .num { text-align: right; }
 :is(#strat, #bt) .sstat td { font-weight: 600; }
