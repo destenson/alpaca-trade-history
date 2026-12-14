@@ -25,7 +25,7 @@ const ROLLING_MIN: usize = 20;
 const DRAWS: usize = 2000;
 /// The quantiles of a normal distribution at -2, -1, 0, 1 and 2 standard deviations: the bands' edges and the center.
 const QS: [f64; 5] = [0.022_750_13, 0.158_655_25, 0.5, 0.841_344_75, 0.977_249_87];
-/// A full regular session, in minutes: a trading day, as forecasts count time ahead.
+/// A full regular session, in minutes.
 const SESSION_MINS: f64 = 390.0;
 
 /// One forecast's distribution: its log moves' quantiles at ``QS``.
@@ -115,9 +115,9 @@ fn bars_of(src: &[(Ts, f64)], src_mins: i64, mins: i64) -> Vec<Bar> {
     out
 }
 
-/// The lengths, in minutes, of the ``n`` bars of ``mins`` minutes (0: a session) after the one ending at ``end``,
-/// across sessions as they're laid out (``bars_of``).
-fn next_lengths(end: Ts, mins: i64, n: usize) -> Vec<i64> {
+/// The ends of the ``n`` bars of ``mins`` minutes (0: a session) after the one ending at ``end``, across sessions as
+/// they're laid out (``bars_of``).
+fn next_ends(end: Ts, mins: i64, n: usize) -> Vec<Ts> {
     let mut out = Vec::with_capacity(n);
     let mut t = end;
     while out.len() < n {
@@ -128,7 +128,7 @@ fn next_lengths(end: Ts, mins: i64, n: usize) -> Vec<i64> {
         }
         let close = hours::session_close(d);
         let e = if mins == 0 { close } else { (t + Duration::minutes(mins)).min(close) };
-        out.push((e - t).num_minutes());
+        out.push(e);
         t = e;
     }
     out
@@ -153,7 +153,8 @@ fn forecast_(req: &Value) -> Result<Value, String> {
     let to = rp::ts(&jv::s(req, "to")).ok_or("no end for the backtest")?;
     let window = Duration::days(req.get("window_days").and_then(|v| v.as_f64()).unwrap_or(14.0) as i64);
     // every bar goes to the model (which sessions it reads is its own business); the forecasts are made at the end
-    // of each of the timeframe's bars, and their time ahead counted in trading days as the app counts time to expiration
+    // of each of the timeframe's bars, and the time ahead is the sessions' trading time and the breaks between them
+    // that it spans (``hours::span``), as the app counts the time to an expiration
     let all = closes_of(req, "bars");
     let mut daily: Vec<(NaiveDate, f64)> = closes_of(req, "daily").into_iter().map(|(t, c)| (ny_date(&t), c)).collect();
     daily.dedup_by_key(|d| d.0);
@@ -173,16 +174,14 @@ fn forecast_(req: &Value) -> Result<Value, String> {
         let mut closes: Vec<f64> = daily.iter().filter(|d| d.0 < day).map(|d| d.1).collect();
         closes.push(b.c);
         let Some(o) = m.outlook(&Seen { tf: src, closes: &all[lo..hi], daily: &closes }) else { continue };
-        let q = |mn: f64| band(&o.moves(mn / SESSION_MINS, DRAWS)).map(|q| q.iter().map(|x| (x * 1e7).round() / 1e7).collect::<Vec<f64>>());
+        let q = |at: Ts| band(&o.moves(&hours::span(&made, &at), DRAWS)).map(|q| q.iter().map(|x| (x * 1e7).round() / 1e7).collect::<Vec<f64>>());
         let mut out = serde_json::Map::new();
-        let mut ahead = 0;
-        for (h, len) in next_lengths(made, mins, AHEAD_MAX).into_iter().enumerate() {
-            ahead += len;
-            out.insert((h + 1).to_string(), json!(q(ahead as f64)));
+        for (h, at) in next_ends(made, mins, AHEAD_MAX).into_iter().enumerate() {
+            out.insert((h + 1).to_string(), json!(q(at)));
         }
-        let left = (hours::session_close(day) - made).num_minutes();
-        if left > 0 {
-            out.insert("close".into(), json!(q(left as f64)));
+        let close = hours::session_close(day);
+        if close > made {
+            out.insert("close".into(), json!(q(close)));
         }
         points.push(json!({"t": b.start.to_rfc3339(), "s": b.c, "q": out}));
     }
@@ -312,6 +311,7 @@ fn score_(req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::util::{from_ny, Rng};
+    use chrono::Datelike;
 
     /// Made-up 5-minute bars, regular hours, over ``days`` weekdays from Nov 2, 2026, and daily closes before them.
     fn bars(days: usize) -> (Value, Value) {
@@ -392,10 +392,32 @@ mod tests {
     #[test]
     fn bars_ahead_count_the_sessions_short_last_bar() {
         // a 4-hour bar made at 13:30 aims at the session's close (2.5 hours), then at the next session's first 4 hours
-        let end = from_ny(crate::util::date_ymd(2026, 11, 19), 13, 30, 0);
-        assert_eq!(next_lengths(end, 240, 3), vec![150, 240, 150]);
+        let at = |d: u32, h: u32, m: u32| from_ny(crate::util::date_ymd(2026, 11, d), h, m, 0);
+        assert_eq!(next_ends(at(19, 13, 30), 240, 3), vec![at(19, 16, 0), at(20, 13, 30), at(20, 16, 0)]);
         // a Friday's daily bar: the next is Monday's session
-        assert_eq!(next_lengths(from_ny(crate::util::date_ymd(2026, 11, 20), 16, 0, 0), 0, 2), vec![390, 390]);
+        assert_eq!(next_ends(at(20, 16, 0), 0, 2), vec![at(23, 16, 0), at(24, 16, 0)]);
+    }
+
+    #[test]
+    fn forecasts_across_the_close_take_in_the_gap() {
+        // the sessions' bars with a 2% gap at every open: the forecast a bar ahead from the close is far wider than
+        // one a bar ahead within the session
+        let (b, d) = bars(15);
+        let mut gap = 1.0;
+        let b: Vec<Value> = jv::arr(Some(&b)).iter().map(|x| {
+            let t = rp::ts(&jv::s(x, "t")).unwrap();
+            if to_ny(&t).format("%H:%M").to_string() == "09:30" {
+                gap *= if ny_date(&t).day0() % 2 == 0 { 1.02 } else { 1.0 / 1.02 };
+            }
+            json!({"t": x["t"], "c": jv::fpos(x, "c").unwrap() * gap})
+        }).collect();
+        let from = from_ny(crate::util::date_ymd(2026, 11, 19), 9, 30, 0);
+        let f = forecast(&json!({"bars": b, "daily": d, "window_days": 14, "from": from.to_rfc3339(), "to": (from + Duration::days(1)).to_rfc3339(), "model": "kalman"}));
+        let pts = jv::arr(f.get("points"));
+        let sd = |p: &Value| { let q = jv::arr(p["q"].get("1")); (q[3].as_f64().unwrap() - q[1].as_f64().unwrap()) / 2.0 };
+        let (mid, last) = (sd(&pts[40]), sd(pts.last().unwrap()));
+        assert!(last > 5.0 * mid, "{} {}", mid, last);
+        assert!(last > 0.01 && last < 0.03, "{}", last);
     }
 
     #[test]

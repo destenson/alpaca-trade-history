@@ -7,7 +7,7 @@
 import './payoff.js';     // sets globalThis.aaPayoff, the shared payoff chart
 
 // the same pinned build (and SRI hash) the report uses: engine/src/report/mod.rs
-import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, REGULAR_CLOSE, setOptionsHours, optionsExtendedList, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
+import { nyDay, nyMin, nyAt, stockLive, tradingDayOf, inRegularHours, expClose, sessionClose, justClosed, isTradingDay, tradingDaysBetween, nextRegularOpen, REGULAR_CLOSE, setOptionsHours, optionsExtendedList, optionsOpen, nextOptionsOpen, latestSessionOpen } from './hours.js';
 import { INTRADAY_DAYS, savedGet, savedPut } from './data.js';
 import { timeAxis } from './backtest.js';
 export { expClose };
@@ -541,9 +541,10 @@ export async function kfExp(mod, chain, quotes, spot, und, now = Date.now(), api
     if (x.bid > 0 && x.ask >= x.bid && x.t && x.s0q > 0) quotesIn.push([sym, x.bid, x.ask, x.t, x.s0q]);
     if (x.last?.p > 0 && x.last.t && x.s0t > 0 && x.tiv) trades.push([sym, x.last.p, x.last.t, x.s0t]);
   }
-  // the stock's pace too: its regime, and its fat-tailed moves to this expiration (its bars once, when loaded)
+  // the stock's pace too: its regime, and its fat-tailed moves to this expiration and to the next open (its bars
+  // once, when loaded)
   const m0 = OCC.exec(syms[0]), exp = `20${m0[2].slice(0, 2)}-${m0[2].slice(2, 4)}-${m0[2].slice(4, 6)}`;
-  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, days: { [exp]: yearsTo(exp, now) * 252, open: 1 / 13 } };
+  const req = { now, spots: { [und]: spot }, quotes: quotesIn, trades, want: syms, und, until: { [exp]: expClose(exp), open: nextRegularOpen(now) } };
   if (kf.bars[und]) { req.bars = kf.bars[und]; delete kf.bars[und]; }
   if (kf.daily[und]) { req.daily = kf.daily[und]; delete kf.daily[und]; }   // its drift (see loadPaceBars)
   // at 3-factor and 5-factor: the Model, and the factor data when the engine instance doesn't have it yet
@@ -1385,6 +1386,8 @@ export function initStrategies(loadScript, acct) {
     return [...new Map((c.dayBars || []).map((b) => [nyDay(Date.parse(b.t)), +b.c]).filter(([d, v]) => d && v > 0 && (d < today || (d === today && done)))).entries()]
       .sort((a, b) => (a[0] < b[0] ? -1 : 1));
   }
+  // when the bar starting at `b` (nextBars' text) ends: its session's close at the latest, a daily bar's close
+  const barEnd = (tf, b) => (tf.id === 'day' ? sessionClose(b) : Math.min(nyAt(b.slice(0, 10), b.slice(11)) + tf.min * 6e4, sessionClose(b.slice(0, 10))));
   // the starts of the `n` bars after the one starting at `last` (New York time text), regular sessions only
   function nextBars(tf, last, n) {
     const out = [];
@@ -1412,10 +1415,10 @@ export function initStrategies(loadScript, acct) {
         if (!api || !mod) return null;
         const bars = (await api.intradayBars([sym]))[sym];
         if (!bars?.length) return null;
-        const per = tf.id === 'day' ? 1 : tf.min / 390, id = (h) => `bb ${tf.id} ${h}`;
-        const days = {};
-        for (let h = 1; h <= BB_AHEAD; h++) days[id(h)] = h * per;
-        const req = { now: Date.now(), spots: { [sym]: spot }, quotes: [], trades: [], want: [], und: sym, bars, daily: dbars.get(sym)?.bars || [], days };
+        // each forecast aims at the close of one of the next bars, across the breaks between sessions
+        const id = (h) => `bb ${tf.id} ${h}`, until = {};
+        nextBars(tf, last, BB_AHEAD).forEach((b, i) => { until[id(i + 1)] = barEnd(tf, b); });
+        const req = { now: Date.now(), spots: { [sym]: spot }, quotes: [], trades: [], want: [], und: sym, bars, daily: dbars.get(sym)?.bars || [], until };
         if (factorK()) { req.model = model.mode; const f = await kf.factorsFor(api); if (f) req.factors = f; }
         await kf.call(mod, req);
         const qs = Array.from({ length: BB_AHEAD }, (_, i) => kf.pace[sym]?.moves?.[id(i + 1)]);

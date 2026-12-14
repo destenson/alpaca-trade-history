@@ -58,6 +58,11 @@ pub fn sessions_until(start: &util::Ts, end_day: NaiveDate) -> usize {
     n
 }
 
+/// The variance of the gaps over a span's breaks at the pace ``p`` (none without one).
+fn p_gap(p: Option<&crate::kalman::Pace>, s: &hours::Span) -> f64 {
+    p.map(|p| p.gap_over(s)).unwrap_or(0.0)
+}
+
 pub fn fill_odds(po: &PendingOrder, market: &Market, iv_shift: f64) -> Option<FillOdds> {
     fill_odds_at(po, market, iv_shift, 0.0)
 }
@@ -127,13 +132,18 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
     let mut hs: Vec<f64> = pace.as_ref().map(|p| (0..np).map(|_| p.draw(&mut rng)).collect()).unwrap_or_default();
     // at Model: Kalman filter, the stock drifts as its 72-day moving average does (``Underlying::drift``)
     let drift = market.underlyings.get(&po.underlying).and_then(|u| u.drift).filter(|_| market.kalman).unwrap_or(0.0);
+    // a break's weight in overnight gaps (``kalman::Pace::gap_over``), from ``from`` to the open after it
+    let break_to = |from: &util::Ts, open: &util::Ts| p_gap(pace.as_deref(), &hours::span(from, open));
     let mut z = vec![0.0; half];
-    let mut step = |log_s: &mut Vec<f64>, dt: f64, open: bool, rng: &mut util::Rng| {
+    // ``dt`` days on the trading-day clock; at Model: Kalman filter, a session's ``dt`` counts at the pace within
+    // sessions and a break's (``open``) is the gap's ``gaps`` (its variance, ``kalman::Pace::gap_over``) instead
+    let mut step = |log_s: &mut Vec<f64>, dt: f64, open: bool, gaps: f64, rng: &mut util::Rng| {
         if let Some(p) = &pace {
+            let sessions = if open { 0.0 } else { dt / SESSION };
             for i in 0..np {
                 let zh = rng.normal();
-                let var = p.step(&mut hs[i], dt, open, zh, rng) * scale * scale;
-                log_s[i] += drift * dt - 0.5 * var + crate::kalman::Pace::lean(var.sqrt(), zh, rng);
+                let var = p.step(&mut hs[i], sessions, open, zh, rng) * scale * scale;
+                log_s[i] += drift * sessions - 0.5 * (var + gaps) + crate::kalman::Pace::lean(var.sqrt(), zh, rng) + gaps.sqrt() * rng.normal();
             }
             return;
         }
@@ -150,13 +160,19 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
     let mut elapsed = 0.0;
     let tol = 1e-9;
     let mut any_alive = true;
+    // the session the order is checked in first (today's while it trades, else the next), and the gap still ahead
+    // of it while the market is closed
+    let mut day = if market.is_open { ny_date(&t0) } else { ny_date(&hours::next_open(&t0)) };
+    if !market.is_open && pace.is_some() {
+        step(&mut log_s, 0.0, true, break_to(&t0, &hours::regular_open(day)), &mut rng);
+    }
     for k in 1..=n_sess {
         let sess = SESSION * if k == 1 { first } else { 1.0 };
         let m = if k <= *HORIZONS.last().unwrap() { STEPS } else { STEPS_LATER };
         for c in 0..=m {
             if c > 0 {
                 let dt = sess / m as f64;
-                step(&mut log_s, dt, false, &mut rng);
+                step(&mut log_s, dt, false, 0.0, &mut rng);
                 elapsed += dt;
             }
             if !any_alive {
@@ -223,23 +239,28 @@ fn fill_odds_at(po: &PendingOrder, market: &Market, iv_shift: f64, vol_shift: f6
         }
         if k < n_sess {
             let gap = 1.0 - SESSION;
-            step(&mut log_s, gap, true, &mut rng);
+            let next = hours::next_trading_day(day);
+            let g = break_to(&hours::session_close(day), &hours::regular_open(next));
+            step(&mut log_s, gap, true, g, &mut rng);
             elapsed += gap;
+            day = next;
         }
         if !any_alive {
             break;
         }
     }
-    // carry every path on to the first expiration (one exact lognormal step; with the pace, a session a step) and
-    // settle the filled ones
+    // carry every path on to the first expiration (one exact lognormal step; with the pace, a day a step: its
+    // session and the gap before it) and settle the filled ones
     if pace.is_some() {
+        let g = p_gap(pace.as_deref(), &hours::Span { nights: 1.0, ..Default::default() });
         while t_end > elapsed + 1e-9 {
             let d = (t_end - elapsed).min(1.0);
-            step(&mut log_s, d, true, &mut rng);
+            step(&mut log_s, 0.0, true, g * d, &mut rng);
+            step(&mut log_s, d * SESSION, false, 0.0, &mut rng);
             elapsed += d;
         }
     } else if t_end > elapsed {
-        step(&mut log_s, t_end - elapsed, false, &mut rng);
+        step(&mut log_s, t_end - elapsed, false, 0.0, &mut rng);
     }
     let (mut n_fill, mut n_win, mut pnl) = (0usize, 0usize, 0.0);
     for i in 0..np {

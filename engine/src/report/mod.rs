@@ -645,24 +645,23 @@ pub fn day_range(a: &Analysis, und: &str) -> Value {
 
 /// Where `und` may be, for a payoff chart's price shading (payoff.js's ``xc``), at Model: Kalman filter: at the first
 /// expiration `exp`, from its fat-tailed moves (as the chance of profit takes them); and with `next_open` (while the
-/// market is closed), at the next open, from its moves over the first half hour of a session, which carries the gap
-/// since the last close in its filter (see ``kalman::half_hours``). Both centered where the stock's drift takes it
-/// (``Underlying::drift``), as quantiles of its log move from the current price.
+/// market is closed), at the next open, from the gap still ahead (``kalman::Pace::moves`` over ``hours::span``). Both
+/// centered where the stock's drift takes it (``Underlying::drift``), as quantiles of its log move from the current
+/// price.
 pub fn price_shading(market: &Market, und: &str, exp: Option<NaiveDate>, next_open: bool) -> Value {
     let Some(u) = market.underlyings.get(und).filter(|_| market.kalman) else { return json!([]) };
     let Some(p) = u.pace.clone() else { return json!([]) };
     let drift = u.drift.unwrap_or(0.0);
-    let qs = |days: f64, seed: u64| {
-        let mv = crate::kalman::stock_moves(&p, Some(drift), days, crate::orders::POP_DRAWS, seed);
+    let qs = |to: crate::util::Ts, seed: u64| {
+        let mv = crate::kalman::stock_moves(&p, Some(drift), &crate::hours::span(&market.asof, &to), crate::orders::POP_DRAWS, seed);
         jvec(&crate::kalman::quantiles(&mv, crate::kalman::MOVE_QS), 6)
     };
     let mut out = vec![];
     if let Some(e) = exp {
-        let days = crate::pricing::years(&market.asof, e) * crate::pricing::TRADING_DAYS;
-        out.push(json!({"qs": qs(days, 1), "when": "exp"}));
+        out.push(json!({"qs": qs(crate::hours::expiry_time(e), 1), "when": "exp"}));
     }
     if next_open {
-        out.push(json!({"qs": qs(1.0 / 13.0, 2), "when": "open"}));
+        out.push(json!({"qs": qs(crate::hours::next_open(&market.asof), 2), "when": "open"}));
     }
     Value::Array(out)
 }

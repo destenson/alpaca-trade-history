@@ -640,11 +640,15 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 
 // ----------------------------------------------------------------------------- stock volatility
 /// The stock's half hours from its 5-minute bars ([{t, c}], any order; regular sessions only): each one's mean
-/// squared return (the move since the previous session's last bar counted in its session's first half hour) over its
-/// time of day's usual share of the day's pace, its count, and whether it opens a session. None with too few bars.
-fn half_hours(bars: &Value) -> Option<Vec<(bool, f64, f64)>> {
+/// squared return over its time of day's usual share of the day's pace, its count, and whether it opens a session;
+/// and the gaps between sessions (``Gap``), which the half hours leave out. None with too few bars.
+fn half_hours(bars: &Value) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>)> {
     half_hours_of(&regular_closes(bars))
 }
+
+/// A gap between sessions in the bars: the squared log move from a session's last close to the next one's first, and
+/// whether the break was a weekend or holiday.
+type Gap = (f64, bool);
 
 /// The regular-hours closes of 5-minute bars ([{t, c}], any order), oldest first: what the stock filter reads.
 pub fn regular_closes(bars: &Value) -> Vec<(Ts, f64)> {
@@ -658,16 +662,23 @@ pub fn regular_closes(bars: &Value) -> Vec<(Ts, f64)> {
 }
 
 /// ``half_hours`` from regular-hours closes, oldest first (``regular_closes``).
-fn half_hours_of(pts: &[(Ts, f64)]) -> Option<Vec<(bool, f64, f64)>> {
+fn half_hours_of(pts: &[(Ts, f64)]) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>)> {
     let open = hours::open_time();
     if pts.len() < 21 {
         return None;
     }
     // (session day, half hour) -> (sum of squared returns, count)
     let mut blocks: BTreeMap<(NaiveDate, u32), (f64, usize)> = BTreeMap::new();
+    let mut gaps: Vec<Gap> = vec![];
     for w in pts.windows(2) {
         let r = (w[1].1 / w[0].1).ln();
         if !r.is_finite() {
+            continue;
+        }
+        // the move across a break between sessions is the gap's, not the session's pace
+        let (d0, d1) = (ny_date(&w[0].0), ny_date(&w[1].0));
+        if d0 != d1 {
+            gaps.push((r * r, hours::next_trading_day(d0) != d1 || (d1 - d0).num_days() > 1));
             continue;
         }
         let t = to_ny(&w[1].0);
@@ -676,8 +687,8 @@ fn half_hours_of(pts: &[(Ts, f64)]) -> Option<Vec<(bool, f64, f64)>> {
         b.0 += r * r;
         b.1 += 1;
     }
-    // the time of day's own pace: each half hour's mean squared return over the days, over all half hours' (the open's
-    // with the overnight move and the close busier, midday quieter), shrunk toward 1 where few days show it; each
+    // the time of day's own pace: each half hour's mean squared return over the days, over all half hours' (the open
+    // and the close busier, midday quieter), shrunk toward 1 where few days show it; each
     // half hour is measured against it, so the filter follows the stock's pace and not the clock
     let mut by_slot: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
     for ((_, slot), (ss, n)) in &blocks {
@@ -703,7 +714,7 @@ fn half_hours_of(pts: &[(Ts, f64)]) -> Option<Vec<(bool, f64, f64)>> {
         obs.push((last_day.map(|d| d != day).unwrap_or(false), ss / n as f64 / factor(slot), n as f64));
         last_day = Some(day);
     }
-    (!obs.is_empty()).then_some(obs)
+    (!obs.is_empty()).then_some((obs, gaps))
 }
 
 /// The stock's usual pace: the log of its half hours' mean squared return (a mean, not a median: with fat tails the
@@ -776,12 +787,36 @@ fn pace_filter(obs: &[(bool, f64, f64)], regime: bool) -> Option<kalman_filters:
 /// chance that it is in its volatile regime.
 #[derive(Clone, Debug)]
 pub struct Pace {
+    /// the annualized volatility from close to close: the sessions' pace and the gaps between them
     pub vol: f64,
     pub rel: f64,
     pub hs: Vec<f64>,
     pub volatile: Option<f64>,
     /// the usual pace: the half hours' median log variance
     pub base: f64,
+    /// the annualized volatility within sessions alone (the particles' pace)
+    pub intra: f64,
+    /// the variance of the log move across an overnight break between weekdays (``gap_var``)
+    pub gap: f64,
+}
+
+/// A gap's variance relative to a session's usual variance, where the stock's own gaps are few (``gap_var``), and how
+/// many gaps of its own this guess counts as. Across 12 liquid stocks in late 2026, the gap from the close to the open
+/// carried 0.8 of a session's variance at the median (0.35 to 1.5).
+pub const GAP_PRIOR: f64 = 0.8;
+pub const GAP_PRIOR_N: f64 = 10.0;
+/// A break over a weekend or holiday's variance, in overnight gaps. Daily bars over 2025 to 2026 put it at 0.95 for
+/// the same stocks and the late 2026 bars at about 1.5; between the two.
+pub const WEEKEND_GAP: f64 = 1.2;
+
+/// The variance of the stock's log move across an overnight break: its own gaps in the bars (a weekend's counted as
+/// ``WEEKEND_GAP`` of them), shrunk toward ``GAP_PRIOR`` of a session at its usual pace (``base``) as if
+/// ``GAP_PRIOR_N`` gaps showed that.
+fn gap_var(gaps: &[Gap], base: f64) -> f64 {
+    let prior = GAP_PRIOR * base.exp() * PER_DAY;
+    let (s, n) = gaps.iter().fold((0.0, 0.0), |a, &(r2, wk)| (a.0 + if wk { r2 / WEEKEND_GAP } else { r2 }, a.1 + 1.0));
+    let v = (s + GAP_PRIOR_N * prior) / (n + GAP_PRIOR_N);
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// 5-minute returns in a session, and half hours.
@@ -793,19 +828,24 @@ const HALF_HOURS: f64 = 13.0;
 /// The stock's pace from its 5-minute bars (see ``Pace``); the filters are seeded, so the same bars always give
 /// the same answer.
 pub fn pace(bars: &Value) -> Option<Pace> {
-    pace_from(&half_hours(bars)?, true)
+    let (obs, gaps) = half_hours(bars)?;
+    pace_from(&obs, &gaps, true)
 }
 
 /// ``pace`` from regular-hours closes, oldest first (``regular_closes``); without ``regime``, ``volatile`` is left
 /// out (it takes a second filter, and only the explorer's regime note reads it).
 pub fn pace_of_closes(pts: &[(Ts, f64)], regime: bool) -> Option<Pace> {
-    pace_from(&half_hours_of(pts)?, regime)
+    let (obs, gaps) = half_hours_of(pts)?;
+    pace_from(&obs, &gaps, regime)
 }
 
-fn pace_from(obs: &[(bool, f64, f64)], regime: bool) -> Option<Pace> {
+fn pace_from(obs: &[(bool, f64, f64)], gaps: &[Gap], regime: bool) -> Option<Pace> {
     let mut pf = pace_filter(&obs, false)?;
     let (h, var) = (pf.mean()[0], pf.covariance()[0]);
-    let vol = (h.exp() * PER_DAY * rp::TRADING_DAYS).sqrt();
+    let base = usual(obs);
+    let gap = gap_var(gaps, base);
+    let intra = (h.exp() * PER_DAY * rp::TRADING_DAYS).sqrt();
+    let vol = ((h.exp() * PER_DAY + gap) * rp::TRADING_DAYS).sqrt();
     let rel = (var.max(0.0).sqrt() / 2.0).min(10.0);
     if !(vol.is_finite() && vol > 0.0) {
         return None;
@@ -813,7 +853,7 @@ fn pace_from(obs: &[(bool, f64, f64)], regime: bool) -> Option<Pace> {
     pf.resample().ok()?;
     let hs = pf.particles.iter().map(|p| p.state[0]).filter(|h| h.is_finite()).collect();
     let volatile = if regime { pace_filter(&obs, true).map(|r| r.mean()[1]).filter(|p| p.is_finite()) } else { None };
-    Some(Pace { vol, rel, hs, volatile, base: usual(&obs) })
+    Some(Pace { vol, rel, hs, volatile, base, intra, gap })
 }
 
 /// The stock's annualized volatility now and its relative standard error (see ``pace``).
@@ -858,23 +898,31 @@ impl Pace {
         sd * (LEVERAGE * z + (1.0 - LEVERAGE * LEVERAGE).sqrt() * rng.normal())
     }
     /// The paces' spread makes the paths' spread a little wider than the filtered volatility's: what to scale a
-    /// path's moves by over ``days`` trading days so it matches, and only the shape (the tails, the lean) differs
-    /// from a lognormal at that volatility.
+    /// path's moves by over ``days`` trading days of sessions so it matches the pace within sessions (``intra``),
+    /// and only the shape (the tails, the lean) differs from a lognormal at that volatility.
     pub fn scale(&self, days: f64, seed: u64) -> f64 {
         let mut rng = Rng::new(seed);
         let xs: Vec<f64> = (0..2000).map(|_| self.path(days, &mut rng)).collect();
         let k = xs.len() as f64;
         let mean = xs.iter().sum::<f64>() / k;
         let sd = (xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (k - 1.0)).sqrt();
-        let want = self.vol * (days.max(0.0) / rp::TRADING_DAYS).sqrt();
+        let want = self.intra * (days.max(0.0) / rp::TRADING_DAYS).sqrt();
         if sd > 0.0 && want > 0.0 { want / sd } else { 1.0 }
     }
-    /// ``n`` draws of the stock's log move over ``days`` trading days (see ``path``, ``scale``), sorted, fat-tailed
-    /// and skewed to the downside, with the filtered volatility's spread and no drift (their mean price is today's).
-    pub fn moves(&self, days: f64, n: usize, seed: u64) -> Vec<f64> {
+    /// The variance of the gaps across the breaks a span crosses (``hours::Span``), a weekend's ``WEEKEND_GAP``
+    /// overnight ones.
+    pub fn gap_over(&self, s: &hours::Span) -> f64 {
+        self.gap * (s.nights + WEEKEND_GAP * s.weekends)
+    }
+    /// ``n`` draws of the stock's log move over the span ``s`` (``hours::span``), sorted: over its sessions, fat-tailed
+    /// and skewed to the downside at the filtered pace (see ``path``, ``scale``), and across each break between them,
+    /// the gap (``gap_over``); no drift (their mean price is the one now).
+    pub fn moves(&self, s: &hours::Span, n: usize, seed: u64) -> Vec<f64> {
+        let days = s.days;
         let k = self.scale(days, seed ^ 0x5ca1e);
+        let gap = self.gap_over(s).sqrt();
         let mut rng = Rng::new(seed);
-        let mut out: Vec<f64> = (0..n).map(|_| k * self.path(days, &mut rng)).collect();
+        let mut out: Vec<f64> = (0..n).map(|_| k * self.path(days, &mut rng) + gap * rng.normal()).collect();
         let m = (out.iter().map(|x| x.exp()).sum::<f64>() / n.max(1) as f64).ln();
         for x in out.iter_mut() {
             *x -= m;
@@ -916,9 +964,10 @@ pub fn ma_drift_of(c: &[f64]) -> Option<f64> {
 
 /// The stock model's forecast at Model: Kalman filter, the one every figure takes it from (the explorer's moves, the
 /// payoff charts' price shading, the Backtesting tab): ``n`` draws of the stock's log move over ``days`` trading days,
-/// sorted: its pace's fat-tailed moves (``Pace::moves``) carried by its ``drift`` (``ma_drift``, per trading day).
-pub fn stock_moves(p: &Pace, drift: Option<f64>, days: f64, n: usize, seed: u64) -> Vec<f64> {
-    p.moves(days, n, seed).iter().map(|m| m + drift.unwrap_or(0.0) * days).collect()
+/// sorted: its pace's fat-tailed moves over the span ``s`` (``Pace::moves``) carried by its ``drift`` (``ma_drift``,
+/// per trading day of sessions).
+pub fn stock_moves(p: &Pace, drift: Option<f64>, s: &hours::Span, n: usize, seed: u64) -> Vec<f64> {
+    p.moves(s, n, seed).iter().map(|m| m + drift.unwrap_or(0.0) * s.days).collect()
 }
 
 thread_local! {
@@ -1054,10 +1103,10 @@ pub fn quoting(syms: &[String]) -> HashMap<String, (f64, f64)> {
 
 /// The Strategy explorer's request: {now: ms, spots: {underlying: price}, quotes: [[contract, bid, ask, time, stock
 /// price]], trades: [[contract, price, time, stock price then]], want: [contract], kf: saved filters, und: the
-/// underlying, bars: its 5-minute bars (optional), days: {expiration: trading days}}. The measurements go into the
+/// underlying, bars: its 5-minute bars (optional), until: {key: ms, the instant each forecast of its moves aims at}}. The measurements go into the
 /// filters (this page's own, merged with ``kf``); the answer is {est: {contract: [iv, standard error]}, kf: the
 /// filters to save, pace: {vol, volatile: the chance it's in its volatile regime, moves: {expiration: quantiles of
-/// its log move by then}} or null, drift: the stock's drift per year or null, rv: its realized volatility or null}.
+/// its log move by each of ``until``'s instants, by its key}} or null, drift: the stock's drift per year or null, rv: its realized volatility or null}.
 pub fn chain(req: &Value) -> Value {
     merge(req.get("kf"));
     let now = req.get("now").and_then(|v| v.as_f64()).map(|m| from_ms(m as i64)).unwrap_or_default();
@@ -1081,7 +1130,7 @@ pub fn chain(req: &Value) -> Value {
     let est = STATE.with(|s| update(&mut s.borrow_mut(), obs, &want, &spots, &now));
     let est: serde_json::Map<String, Value> = est.into_iter().map(|(k, (iv, sd))| (k, json!([iv, sd]))).collect();
     // the stock's pace (from ``bars`` when sent, else the last ones sent for it): its regime, and its fat-tailed
-    // moves over each of ``days`` (expiration -> trading days), as quantiles
+    // moves to each of ``until``'s instants (``hours::span`` from now), as quantiles
     let und = jv::s(req, "und");
     // its realized volatility from the same 5-minute bars (``reprice::realized_vol``), kept for the requests without them
     if let Some(v) = req.get("bars").filter(|b| !jv::arr(Some(b)).is_empty()).and_then(rp::realized_vol) {
@@ -1106,10 +1155,10 @@ pub fn chain(req: &Value) -> Value {
         None => pace,
     };
     let pace = pace.map(|p| {
-        let moves: serde_json::Map<String, Value> = jv::obj(req.get("days"))
-            .map(|o| o.iter().filter_map(|(k, d)| {
-                let d = d.as_f64()?;
-                let mv = stock_moves(&p, drift, d, MOVE_DRAWS, 1);
+        let moves: serde_json::Map<String, Value> = jv::obj(req.get("until"))
+            .map(|o| o.iter().filter_map(|(k, t)| {
+                let t = from_ms(t.as_f64()? as i64);
+                let mv = stock_moves(&p, drift, &hours::span(&now, &t), MOVE_DRAWS, 1);
                 Some((k.clone(), json!(quantiles(&mv, MOVE_QS))))
             }).collect())
             .unwrap_or_default();
@@ -1242,13 +1291,13 @@ mod tests {
     #[test]
     fn moves_are_fat_tailed() {
         let p = pace(&bars_at(|_, _| 0.25, 78)).unwrap();
-        let m = p.moves(20.0, 20_000, 7);
+        let m = p.moves(&hours::Span { days: 20.0, ..Default::default() }, 20_000, 7);
         let n = m.len() as f64;
         let mean = m.iter().sum::<f64>() / n;
         let sd = (m.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt();
         let kurt = m.iter().map(|x| ((x - mean) / sd).powi(4)).sum::<f64>() / n;
         let skew = m.iter().map(|x| ((x - mean) / sd).powi(3)).sum::<f64>() / n;
-        // about the filtered volatility over 20 sessions, with fatter tails than a normal's 3 and a lean down
+        // about the filtered volatility over 20 sessions (their trading time alone), with fatter tails than a normal's 3 and a lean down
         assert!((sd / (0.25 * (20.0f64 / 252.0).sqrt()) - 1.0).abs() < 0.1, "{}", sd);
         assert!(kurt > 3.2, "{}", kurt);
         assert!(skew < 0.0, "{}", skew);
@@ -1285,10 +1334,49 @@ mod tests {
                 bars.push(json!({"t": t.to_rfc3339(), "c": p}));
             }
         }
-        let (v, _) = stock_vol(&Value::Array(bars.clone())).unwrap();
-        assert!((v - 0.25).abs() < 0.25 * 0.1, "{}", v);
+        // the pace within sessions; with no gaps in the bars, the gaps' variance is mostly the guess (``GAP_PRIOR``)
+        let p = pace(&Value::Array(bars.clone())).unwrap();
+        assert!((p.intra - 0.25).abs() < 0.25 * 0.1, "{}", p.intra);
+        let session = 0.25f64.powi(2) / 252.0;
+        assert!(p.gap > 0.5 * GAP_PRIOR * session && p.gap < GAP_PRIOR * session * 1.2, "{}", p.gap / session);
+        assert!((p.vol.powi(2) / 252.0 - (p.intra.powi(2) / 252.0 + p.gap)).abs() < 1e-12);
         // the same bars give the same answer (the filter is seeded)
-        assert_eq!(stock_vol(&Value::Array(bars)).unwrap().0, v);
+        assert_eq!(stock_vol(&Value::Array(bars)).unwrap().0, p.vol);
+    }
+
+    #[test]
+    fn gaps_count_apart_from_the_sessions_pace() {
+        // the same sessions, each opening 4% away from the last close: the pace within sessions is the same, the
+        // gaps' variance takes up the moves, and a forecast across a break is wider than one within a session
+        let gapped = |g: f64| {
+            let mut out = vec![];
+            let (mut p, mut sign, mut last) = (100.0, 1.0, None);
+            let sd = 0.25 / (78.0 * 252.0f64).sqrt();
+            for d in 1..=12u32 {
+                let day = date_ymd(2026, 11, d + 2);
+                if !rp::is_trading_day(day) {
+                    continue;
+                }
+                if last.is_some() {
+                    p *= (sign * g).exp();
+                }
+                for i in 0..78 {
+                    p *= (sign * sd).exp();
+                    sign = -sign;
+                    out.push(json!({"t": (from_ny(day, 9, 30, 0) + Duration::minutes(5 * i)).to_rfc3339(), "c": p}));
+                }
+                last = Some(day);
+            }
+            pace(&Value::Array(out)).unwrap()
+        };
+        let (calm, gappy) = (gapped(0.0), gapped(0.04));
+        assert!((gappy.intra / calm.intra - 1.0).abs() < 0.05, "{} {}", calm.intra, gappy.intra);
+        assert!(gappy.gap > 3.0 * calm.gap && gappy.gap < 0.04f64.powi(2), "{} {}", calm.gap, gappy.gap);
+        let sd = |s: &hours::Span| { let m = gappy.moves(s, 4000, 3); (m[(0.841 * 4000.0) as usize] - m[(0.159 * 4000.0) as usize]) / 2.0 };
+        let within = sd(&hours::Span { days: 1.0 / 13.0, ..Default::default() });
+        let across = sd(&hours::Span { days: 1.0 / 13.0, nights: 1.0, ..Default::default() });
+        let weekend = sd(&hours::Span { days: 1.0 / 13.0, weekends: 1.0, ..Default::default() });
+        assert!(across > 2.0 * within && weekend > across, "{} {} {}", within, across, weekend);
     }
 
     #[test]
@@ -1333,7 +1421,7 @@ mod tests {
                     bars.push(json!({"t": t.to_rfc3339(), "c": p}));
                 }
             }
-            stock_vol(&Value::Array(bars)).unwrap().0
+            pace(&Value::Array(bars)).unwrap().intra
         };
         let (mid, close) = (at(40), at(78));
         assert!((mid / 0.25 - 1.0).abs() < 0.12, "{}", mid);

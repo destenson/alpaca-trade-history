@@ -107,6 +107,13 @@ export function latestSessionOpen(ms = Date.now()) {
   while (!isTradingDay(day) || ms < regularOpen(day) + SIP_DELAY_MS + 5 * 6e4) day = prevTradingDay(day);
   return regularOpen(day);
 }
+/** The next regular session's open after `ms` (the engine's hours::next_open). */
+export function nextRegularOpen(ms = Date.now()) {
+  let day = nyDay(ms);
+  if (ms >= regularOpen(day)) day = addDays(day, 1);
+  while (!isTradingDay(day)) day = addDays(day, 1);
+  return regularOpen(day);
+}
 /** When an option expiring on `exp` stops trading: the regular close, 16:00 New York (early closes aren't applied,
  *  so every price stays as it was). */
 export const expClose = (exp) => regularClose(exp);

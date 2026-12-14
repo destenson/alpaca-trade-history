@@ -2,6 +2,7 @@
 //! stock from what it has seen up to a moment. The Backtesting tab (``backtest``) replays any model through it
 //! without knowing how the model works; a new model is a new ``StockModel`` and an entry in ``model``.
 
+use crate::hours::Span;
 use crate::kalman;
 use crate::util::Ts;
 
@@ -15,8 +16,8 @@ pub struct Seen<'a> {
 
 /// A model's forecast at one moment.
 pub trait Outlook {
-    /// ``n`` draws of the stock's log move over ``days`` trading days from the price then, sorted.
-    fn moves(&self, days: f64, n: usize) -> Vec<f64>;
+    /// ``n`` draws of the stock's log move over the span ``s`` (``hours::span``) from the price then, sorted.
+    fn moves(&self, s: &Span, n: usize) -> Vec<f64>;
 }
 
 pub trait StockModel {
@@ -52,8 +53,8 @@ struct KalmanOutlook {
 }
 
 impl Outlook for KalmanOutlook {
-    fn moves(&self, days: f64, n: usize) -> Vec<f64> {
-        kalman::stock_moves(&self.pace, self.drift, days, n, 1)
+    fn moves(&self, s: &Span, n: usize) -> Vec<f64> {
+        kalman::stock_moves(&self.pace, self.drift, s, n, 1)
     }
 }
 

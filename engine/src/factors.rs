@@ -469,7 +469,8 @@ fn combine(a: &Pace, b: &Pace, volatile: Option<f64>) -> Pace {
     let v = va + vb;
     // each part's variance has relative error twice its volatility's
     let rel = ((2.0 * a.rel * va).powi(2) + (2.0 * b.rel * vb).powi(2)).sqrt() / v / 2.0;
-    Pace { vol: v.sqrt(), rel, hs, volatile, base: (a.base.exp() + b.base.exp()).ln() }
+    let intra = (a.intra * a.intra + b.intra * b.intra).sqrt();
+    Pace { vol: v.sqrt(), rel, hs, volatile, base: (a.base.exp() + b.base.exp()).ln(), intra, gap: a.gap + b.gap }
 }
 
 fn r4(x: f64) -> f64 {

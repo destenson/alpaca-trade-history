@@ -79,6 +79,52 @@ pub fn next_trading_day(d: NaiveDate) -> NaiveDate {
     x
 }
 
+/// The time between two instants as a stock forecast counts it (``kalman::Pace::moves``): the trading time of the
+/// regular sessions in it (``days``, in full sessions of 6.5 hours) and the breaks between sessions it crosses, an
+/// overnight break between consecutive weekdays (``nights``) and a longer one over a weekend or holiday
+/// (``weekends``) counted apart. A break under way at the start counts as the share of its clock time still ahead,
+/// and a break counts once the next session opens, so a span ending at an open takes in the whole gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Span {
+    pub days: f64,
+    pub nights: f64,
+    pub weekends: f64,
+}
+
+/// The ``Span`` from ``from`` to ``to`` (empty when ``to`` isn't later).
+pub fn span(from: &Ts, to: &Ts) -> Span {
+    let mut s = Span::default();
+    if to <= from {
+        return s;
+    }
+    // from the last trading day before ``from``'s, so a break under way at ``from`` is counted
+    let mut d = ny_date(from) - Duration::days(1);
+    while !is_trading_day(d) {
+        d -= Duration::days(1);
+    }
+    loop {
+        let (open, close) = (regular_open(d), session_close(d));
+        if open >= *to {
+            break;
+        }
+        let (a, b) = (open.max(*from), close.min(*to));
+        if b > a {
+            s.days += (b - a).num_seconds() as f64 / (REGULAR_HOURS * 3600.0);
+        }
+        let n = next_trading_day(d);
+        let next = regular_open(n);
+        if next > *to {
+            break;
+        }
+        if next > *from {
+            let share = ((next - close.max(*from)).num_seconds() as f64 / (next - close).num_seconds() as f64).min(1.0);
+            if (n - d).num_days() > 1 { s.weekends += share } else { s.nights += share }
+        }
+        d = n;
+    }
+    s
+}
+
 /// Which stock session is trading at `t`, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Session {
@@ -278,6 +324,29 @@ mod tests {
         assert!(!options_open(&at(2026, 12, 7, 16, 0)));
         assert!(!options_open(&at(2026, 12, 7, 20, 30)));
         assert_eq!(next_trading_day(date_ymd(2026, 12, 24)), date_ymd(2026, 12, 28));
+    }
+
+    #[test]
+    fn spans_count_sessions_and_breaks() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // within a session: trading time only
+        let s = span(&at(2026, 12, 8, 10, 0), &at(2026, 12, 8, 13, 15));
+        assert!(near(s.days, 0.5) && s.nights == 0.0 && s.weekends == 0.0);
+        // across a weeknight: the session's last half hour, the gap, the next one's first half hour
+        let s = span(&at(2026, 12, 8, 15, 30), &at(2026, 12, 9, 10, 0));
+        assert!(near(s.days, 1.0 / 6.5) && near(s.nights, 1.0) && s.weekends == 0.0);
+        // to the open exactly takes the whole gap; from the middle of the break, the share still ahead
+        assert!(near(span(&at(2026, 12, 8, 16, 0), &at(2026, 12, 9, 9, 30)).nights, 1.0));
+        let s = span(&at(2026, 12, 9, 3, 0), &at(2026, 12, 9, 9, 30));
+        assert!(near(s.nights, 6.5 / 17.5) && s.days == 0.0);
+        // Friday to Monday is a weekend; Christmas Eve's early close to the Monday after is one long break
+        let s = span(&at(2026, 12, 11, 15, 0), &at(2026, 12, 14, 16, 0));
+        assert!(near(s.days, 1.0 + 1.0 / 6.5) && s.nights == 0.0 && near(s.weekends, 1.0));
+        let s = span(&at(2026, 12, 24, 12, 0), &at(2026, 12, 28, 9, 30));
+        assert!(near(s.days, 1.0 / 6.5) && near(s.weekends, 1.0));
+        // a week: four nights and the weekend
+        let s = span(&at(2026, 12, 7, 16, 0), &at(2026, 12, 14, 16, 0));
+        assert!(near(s.days, 5.0) && near(s.nights, 4.0) && near(s.weekends, 1.0));
     }
 
     #[test]

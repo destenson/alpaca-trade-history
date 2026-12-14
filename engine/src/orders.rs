@@ -288,7 +288,8 @@ fn pop_at(legs: &[LegIn], spot: f64, now: &Ts, expiry: Option<NaiveDate>, sm: &[
     let days = t * rp::TRADING_DAYS;
     let mu = drift.unwrap_or(0.0) * days;
     if let Some(p) = pace {
-        let xs: Vec<f64> = p.moves(days, POP_DRAWS, 1).iter().map(|m| spot * (k * m + mu).exp()).collect();
+        let span = crate::hours::span(now, &crate::hours::expiry_time(expiry));
+        let xs: Vec<f64> = p.moves(&span, POP_DRAWS, 1).iter().map(|m| spot * (k * m + mu).exp()).collect();
         let y = payoff_curves(legs, spot, now, 0.0, 0.0, &xs).expiry;
         return Some(y.iter().filter(|v| **v > 0.0).count() as f64 / xs.len() as f64);
     }
