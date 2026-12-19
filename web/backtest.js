@@ -1,6 +1,6 @@
 // The Backtesting tab: the header Model's stock model replayed bar by bar over the last trading days of a symbol,
 // against what its price then did. The engine does the work (engine/src/backtest.rs, through the model interface in
-// engine/src/stockmodel.rs), one trading day at a time in its own worker, so the charts fill in as the days come in;
+// engine/src/stockmodel.rs), one trading day at a time, every day asked at once and split over its workers (one per CPU core but one), so the charts fill in as the days come in;
 // this file downloads the bars, keeps each finished day's forecasts for the page's life, and draws the answer.
 
 import { INTRADAY_DAYS } from './data.js';
@@ -10,16 +10,16 @@ import { isTradingDay, prevTradingDay, nyDay, nyAt, REGULAR_OPEN, REGULAR_CLOSE 
 const TAB = 'backtest';
 /** The bars each timeframe a model reads (the engine's backtest::TIMEFRAMES ids) is downloaded as. */
 const SRC = { '5m': '5Min', '15m': '15Min', '1h': '1Hour' };
-/** Each timeframe the tab backtests on (the engine's backtest::TIMEFRAMES): its chip, its bars in a full session,
+/** Each timeframe the tab backtests on (the engine's backtest::TIMEFRAMES): its bar in minutes (0: a session), its chip, its bars in a full session,
  *  and its Period choices in trading days (the first the default). The engine makes their bars from the ones the
  *  model reads, so a longer timeframe downloads nothing else, just more days of them. */
 const TFS = {
-  '5m': { label: '5m', per: 78, periods: [1, 5, 10, 20] },
-  '15m': { label: '15m', per: 26, periods: [5, 10, 20, 40] },
-  '1h': { label: '1h', per: 7, periods: [10, 20, 40, 60] },
-  '2h': { label: '2h', per: 4, periods: [20, 40, 60, 120] },
-  '4h': { label: '4h', per: 2, periods: [40, 60, 120, 250] },
-  '1d': { label: 'Daily', per: 1, periods: [60, 120, 250] },
+  '5m': { mins: 5, label: '5m', per: 78, periods: [1, 5, 10, 20] },
+  '15m': { mins: 15, label: '15m', per: 26, periods: [5, 10, 20, 40] },
+  '1h': { mins: 60, label: '1h', per: 7, periods: [10, 20, 40, 60] },
+  '2h': { mins: 120, label: '2h', per: 4, periods: [20, 40, 60, 120] },
+  '4h': { mins: 240, label: '4h', per: 2, periods: [40, 60, 120, 250] },
+  '1d': { mins: 0, label: 'Daily', per: 1, periods: [60, 120, 250] },
 };
 /** How often the charts are drawn again while a replay is still coming in. */
 const DRAW_MS = 1500;
@@ -55,7 +55,7 @@ export function timeAxis(times, daily = false) {
   return { type: 'date', rangebreaks: breaks, hoverformat: daily ? '%a %b %-d' : '%a %b %-d, %H:%M' };
 }
 
-/** `acct`: api() (the Alpaca client), engine() (the compiled engine), call(which, req) (the backtest worker),
+/** `acct`: api() (the Alpaca client), engine() (the compiled engine), call(which, req, stale) (the backtest workers), workers (how many),
  *  traded() (every symbol in the trade history), explorer (the Strategy explorer, for its symbol lists). */
 export function initBacktest(acct) {
   const box = $('bt');
@@ -172,16 +172,33 @@ export function initBacktest(acct) {
     // the scoring takes only the bars from the stretch on
     const scored = bars.filter((x) => Date.parse(x.t) >= from);
     let drawn = 0;
+    // every day not kept yet is asked for at once, split into enough pieces of its session for every backtest worker
+    // to have one (a piece's forecasts are those of the bars starting in it, so the pieces make the same day), and
+    // taken in order as they finish
+    const stale = () => run !== st.run;
+    const mins = TFS[tf]?.mins || 0, per = TFS[tf]?.per || 1;
+    const pieces = Math.max(1, Math.min(per, Math.ceil((acct.workers || 1) / ds.length)));
+    const asked = ds.map((day) => {
+      if (days.has([sym, mid, tf, fd, day].join('|'))) return null;
+      const a = nyAt(day, REGULAR_OPEN), b = nyAt(day, REGULAR_CLOSE);
+      const dayBars = bars.filter((x) => { const t = Date.parse(x.t); return t > a - INTRADAY_DAYS * 864e5 - 864e5 && t < b; });
+      const cut = (j) => (j === pieces ? b : a + Math.round((j * per) / pieces) * mins * 6e4);
+      const calls = [];
+      for (let j = 0; j < pieces; j++) {
+        calls.push(acct.call(0, { model: mid, tf, window_days: INTRADAY_DAYS, from: new Date(cut(j)).toISOString(), to: new Date(cut(j + 1)).toISOString(), bars: dayBars, daily }, stale));
+      }
+      const all = Promise.all(calls).then((outs) => outs.flatMap((o) => o.points || []));
+      all.catch(() => {});
+      return all;
+    });
     for (let i = 0; i < ds.length; i++) {
       const day = ds[i];
       const k = [sym, mid, tf, fd, day].join('|');
       let p = days.get(k);
       if (!p) {
         status(`Replaying the model on ${sym}: day ${i + 1} of ${ds.length}…`);
-        const a = nyAt(day, REGULAR_OPEN), b = nyAt(day, REGULAR_CLOSE);
-        const req = { model: mid, tf, window_days: INTRADAY_DAYS, from: new Date(a).toISOString(), to: new Date(b).toISOString(),
-          bars: bars.filter((x) => { const t = Date.parse(x.t); return t > a - INTRADAY_DAYS * 864e5 - 864e5 && t < b; }), daily };
-        try { p = (await acct.call(0, req)).points || []; }
+        const b = nyAt(day, REGULAR_CLOSE);
+        try { p = await asked[i]; }
         catch (e) { if (run === st.run) status(e.message, true); return; }
         if (run !== st.run) return;
         if (lastT >= b) days.set(k, p);   // the day is over in the bars: its forecasts won't change

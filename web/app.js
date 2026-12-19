@@ -1846,21 +1846,45 @@ const strategies = initStrategies(loadScript, {
   // a screener list started (true) or finished (false) loading: the tab bar's spinner turns while any is
   busy: (on) => { screening = Math.max(0, screening + (on ? 1 : -1)); spin(); },
 });
-// The Backtesting tab: its replays run in a worker of their own (engine-worker.js), so a long one never holds up the
-// report's live rebuilds; on the page itself if workers can't start.
-let btWorker = null, btSeq = 0;
-const btPending = new Map();
-async function backtestCall(which, req) {
+// The Backtesting tab: its replays run in workers of their own (engine-worker.js), one for each of the machine's cores
+// but one, so a long replay is spread over them and never holds up the report's live rebuilds; on the page itself if
+// workers can't start. Each call goes to the first idle worker, in the order made (a score, which draws the charts, ahead of the queued forecasts); `stale()`, when given, is asked
+// as a queued call is about to start, so the calls of a replay already left behind are dropped.
+const BT_WORKERS = Math.max(1, (navigator.hardwareConcurrency || 2) - 1);
+let btPool = null, btSeq = 0;
+const btQueue = [];
+function btNext() {
+  for (const w of btPool) {
+    if (w.busy || w.dead) continue;
+    let job;
+    while ((job = btQueue.shift()) && job.stale?.()) job.reject(new Error('stale'));
+    if (!job) return;
+    w.busy = job;
+    w.worker.postMessage({ id: job.id, mod: job.mod, backtest: job.which, reqJson: job.reqJson });
+  }
+}
+async function backtestCall(which, req, stale) {
   const mod = await loadEngine();
-  if (btWorker === null) {
-    try {
-      btWorker = new Worker(new URL('./engine-worker.js', import.meta.url));
-      btWorker.onmessage = ({ data }) => { const p = btPending.get(data.id); if (!p) return; btPending.delete(data.id); if (data.error) p.reject(new Error(data.error)); else p.resolve(data.out); };
-      btWorker.onerror = (e) => { for (const p of btPending.values()) p.reject(new Error('The backtest stopped: ' + (e.message || 'worker error'))); btPending.clear(); btWorker = false; };
-    } catch (_) { btWorker = false; }
+  if (btPool === null) {
+    btPool = [];
+    for (let i = 0; i < BT_WORKERS; i++) {
+      let worker;
+      try { worker = new Worker(new URL('./engine-worker.js', import.meta.url)); } catch (_) { break; }
+      const w = { worker, busy: null, dead: false };
+      worker.onmessage = ({ data }) => { const j = w.busy; w.busy = null; if (j && j.id === data.id) { if (data.error) j.reject(new Error(data.error)); else j.resolve(data.out); } btNext(); };
+      worker.onerror = (e) => {
+        w.dead = true; worker.terminate();
+        if (w.busy) { w.busy.reject(new Error('The backtest stopped: ' + (e.message || 'worker error'))); w.busy = null; }
+        if (btPool.every((x) => x.dead)) for (const j of btQueue.splice(0)) j.reject(new Error('The backtest stopped: ' + (e.message || 'worker error')));
+        else btNext();
+      };
+      btPool.push(w);
+    }
   }
   const reqJson = JSON.stringify(req);
-  if (btWorker) return new Promise((resolve, reject) => { const id = ++btSeq; btPending.set(id, { resolve, reject }); btWorker.postMessage({ id, mod, backtest: which, reqJson }); });
+  if (btPool.some((w) => !w.dead)) {
+    return new Promise((resolve, reject) => { const job = { id: ++btSeq, mod, which, reqJson, stale, resolve, reject }; if (which === 1) btQueue.unshift(job); else btQueue.push(job); btNext(); });
+  }
   const x = (await WebAssembly.instantiate(mod, {})).exports;
   const b = new TextEncoder().encode(reqJson);
   const p = x.aa_alloc(b.length);
@@ -1874,6 +1898,7 @@ const backtest = initBacktest({
   api: () => (lastCreds ? new Alpaca(lastCreds) : null),
   engine: () => loadEngine(),
   call: backtestCall,
+  workers: BT_WORKERS,
   explorer: strategies,
   // every symbol in the trade history (option contracts as their underlyings), less the ignored ones
   traded: () => [...new Set((lastBundle?.activities || []).filter((a) => a.symbol).map((a) => undOf(a.symbol)))].filter((s) => !isIgnored(s)),
