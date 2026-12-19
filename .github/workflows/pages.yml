@@ -20,11 +20,9 @@ on:
     - cron: "0 4 * * *"
       timezone: "America/New_York"
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-  actions: write
+# Each job gets only the token permissions it needs (the build job runs the dev branch's code and a third-party
+# action, so it can't write anything). Actions are pinned to exact commits so a moved tag can't change what runs.
+permissions: {}
 
 concurrency:
   group: pages-${{ github.ref }}
@@ -34,6 +32,8 @@ jobs:
   dev-push:
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
       - name: Deploy from main (which also builds dev)
         env:
@@ -43,8 +43,11 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check out the dev branch
         id: dev
         run: |
@@ -57,7 +60,7 @@ jobs:
           fi
       - name: Rust toolchain (WebAssembly target)
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             engine
@@ -66,14 +69,16 @@ jobs:
       # minute, while the shipped engine is still built with full optimizations by build_site.py.
       # A dev push only tests dev: main is unchanged and was tested when it was deployed.
       - name: Test the analysis engine (Rust)
+        env:
+          DEPLOY_BRANCH: ${{ inputs.branch }}
         run: |
-          if [ "${{ inputs.branch }}" = "dev" ]; then
+          if [ "$DEPLOY_BRANCH" = "dev" ]; then
             cargo test --manifest-path dev-src/engine/Cargo.toml
           else
             cargo test --manifest-path engine/Cargo.toml
           fi
       - name: Configure Pages (source must be "GitHub Actions")
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
         with:
           enablement: true
       - name: Build site (main at the root)
@@ -81,16 +86,19 @@ jobs:
       - name: Build dev site (at /dev/)
         if: steps.dev.outputs.exists == 'true'
         run: python3 dev-src/scripts/build_site.py site/dev
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: site
 
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
