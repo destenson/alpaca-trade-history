@@ -206,6 +206,8 @@ struct Fc {
 /// * ``fc``: each forecast whose outcome is in the bars: when made, the time it aims at, the price then and at that
 ///   time, its quantiles at ``QS`` as prices, and ``path``: [time, quantiles as prices] at the end of each bar on the
 ///   way there (empty for forecasts of the session's close); ``z``: each one's error in its own standard deviations
+/// * ``pending``: the forecasts some bars ahead whose outcome isn't in the bars yet (the latest bars'): when made, the
+///   price then, and ``path`` as in ``fc``, running past the last bar
 /// * ``stats``: the share of outcomes inside ±1σ and ±2σ, the errors' mean (bias) and spread (band size, in σ), the
 ///   root mean square error of the center and of no move, and the share of called moves with the right direction
 /// * ``by_ahead``: [bars ahead, RMS error of the center, of no move] for 1 to ``AHEAD_MAX`` bars
@@ -228,6 +230,7 @@ fn score_(req: &Value) -> Result<Value, String> {
         (a.len() == 5).then(|| [0, 1, 2, 3, 4].map(|k| a[k].as_f64().unwrap_or(f64::NAN))).filter(|q| q.iter().all(|x| x.is_finite()))
     };
     let mut fcs: Vec<Fc> = vec![];
+    let mut pending: Vec<(Ts, f64, Vec<(Ts, [f64; 5])>)> = vec![];
     let mut by_ahead: Vec<(f64, f64, usize)> = vec![(0.0, 0.0, 0); AHEAD_MAX];
     let mut first: Option<Ts> = None;
     for p in jv::arr(req.get("points")) {
@@ -252,13 +255,18 @@ fn score_(req: &Value) -> Result<Value, String> {
         } else {
             pts.get(i + key.parse::<usize>().unwrap_or(1)).copied()
         };
-        if let Some(b) = target {
-            let path = if to_close {
-                vec![]
-            } else {
-                (1..=key.parse::<usize>().unwrap_or(1)).filter_map(|h| Some((pts.get(i + h)?.end, q5(qs.and_then(|o| o.get(h.to_string())))?))).collect()
-            };
-            fcs.push(Fc { made: pts[i].end, at: b.end, spot, actual: b.c, q, path });
+        // the path to the target, through each bar's end as they're laid out (``next_ends``), past the bars for a
+        // forecast whose outcome isn't in yet
+        let path: Vec<(Ts, [f64; 5])> = if to_close {
+            vec![]
+        } else {
+            let n = key.parse::<usize>().unwrap_or(1);
+            next_ends(pts[i].end, mins, n).into_iter().enumerate().filter_map(|(h, at)| Some((at, q5(qs.and_then(|o| o.get((h + 1).to_string())))?))).collect()
+        };
+        match target {
+            Some(b) => fcs.push(Fc { made: pts[i].end, at: b.end, spot, actual: b.c, q, path }),
+            None if !to_close => pending.push((pts[i].end, spot, path)),
+            None => {}
         }
     }
     if fcs.is_empty() {
@@ -307,6 +315,8 @@ fn score_(req: &Value) -> Result<Value, String> {
             "q": f.q.iter().map(|x| r6(f.spot * x.exp())).collect::<Vec<_>>(),
             "path": f.path.iter().map(|(t, q)| json!([ny(t, mins), q.iter().map(|x| r6(f.spot * x.exp())).collect::<Vec<_>>()])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "z": z.iter().map(|x| r6(*x)).collect::<Vec<_>>(),
+        "pending": pending.iter().map(|(made, spot, path)| json!({"made": ny(made, mins), "spot": spot,
+            "path": path.iter().map(|(t, q)| json!([ny(t, mins), q.iter().map(|x| r6(spot * x.exp())).collect::<Vec<_>>()])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "stats": {"n": fcs.len(), "in1": in1, "in2": in2, "bias": bias, "size": size, "rms": rms, "rms0": rms0,
             "dir": if called.is_empty() { Value::Null } else { json!(right as f64 / called.len() as f64) }, "called": called.len()},
         "by_ahead": by_ahead.iter().enumerate().filter(|(_, s)| s.2 > 0)
@@ -365,6 +375,23 @@ mod tests {
             }
             assert_eq!(jv::arr(s.get("by_ahead")).len(), AHEAD_MAX);
         }
+    }
+
+    #[test]
+    fn the_last_bars_forecasts_run_past_the_bars() {
+        // the stretch ends with the bars: the last 6 forecasts' outcomes aren't in yet
+        let (b, d) = bars(15);
+        let from = from_ny(crate::util::date_ymd(2026, 11, 20), 9, 30, 0);
+        let f = forecast(&json!({"bars": b, "daily": d, "window_days": 14, "from": from.to_rfc3339(), "to": (from + Duration::days(1)).to_rfc3339(), "model": "kalman", "tf": "1h"}));
+        let s = score(&json!({"tf": "1h", "bars_tf": "5m", "bars": b, "points": f["points"], "ahead": 6}));
+        let (fc, pend) = (jv::arr(s.get("fc")), jv::arr(s.get("pending")));
+        assert_eq!(fc.len() + pend.len(), 7);
+        assert_eq!(pend.len(), 6);
+        // the last one, made at the Friday's close, aims at Monday's sixth hour
+        let last = jv::arr(pend.last().unwrap().get("path"));
+        assert_eq!(last.len(), 6);
+        assert_eq!(last[5][0].as_str().unwrap(), "2026-11-23 15:30");
+        assert!(score(&json!({"tf": "1h", "bars_tf": "5m", "bars": b, "points": f["points"], "ahead": "close"}))["pending"].as_array().unwrap().is_empty());
     }
 
     #[test]

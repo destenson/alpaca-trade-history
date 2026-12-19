@@ -266,7 +266,7 @@ export function initBacktest(acct) {
     const sub = (id, t) => { cards[id].querySelector('.sub').textContent = t; };
     sub('price', close
       ? `Each ${tfName} close (solid) and the session's close (stepped), against the forecast of the session's close made at each bar (dash-dotted, at the time it was made) and its ±1σ and ±2σ bands. Circled: sessions' closes outside ±2σ.`
-      : `Each ${tfName} close (solid) against the model's forecast ${a.ahead} bars ahead, drawn from the price when it was made (dash-dotted, every ${a.ahead} bars), with its ±1σ and ±2σ bands widening toward its target. Circled: targets outside ±2σ. The tiles and the other charts count every bar's forecast.`);
+      : `Each ${tfName} close (solid) against the model's forecast ${a.ahead} bars ahead, one from every bar, drawn from the price when it was made (dash-dotted), with its ±1σ and ±2σ bands widening toward its target. Circled: closes outside the ±2σ of the forecast made ${a.ahead} bars earlier.`);
     sub('err', `Each outcome minus its forecast's center, ${aheadTxt}, in units of the forecast's σ. Dotted lines at ±1σ and ±2σ; red bars land outside ±2σ.`);
     const rs = a.rolling_sessions || 1, rn = rs * (TFS[tf]?.per || 1);
     cards.cov.querySelector('h3').textContent = rs === 1 ? 'Band coverage, rolling one session' : `Band coverage, rolling ${rs} sessions`;
@@ -276,8 +276,8 @@ export function initBacktest(acct) {
     const ink = tok('ink'), s1 = tok('series-1'), s2 = tok('series-2'), loss = tok('loss'), muted = tok('muted');
     const fc = a.fc, xs = fc.map((f) => (close ? f.made : f.at));
     // the bands: forecasts of the session's close, a session at a time (a cloud doesn't bridge the nights); forecasts
-    // some bars ahead, as fans drawn from when each was made, every `ahead` bars (the latest ending at the latest
-    // outcome), so each starts on the price it was made at instead of trailing the price by the bars ahead
+    // some bars ahead, as fans drawn from when each was made, one from every bar, so each starts on the price it was
+    // made at instead of trailing the price by the bars ahead
     const bands = [];
     let shown = fc.map((f, i) => i), cx = xs, cy = fc.map((f) => f.q[2]);
     if (close) {
@@ -291,18 +291,23 @@ export function initBacktest(acct) {
         }
       }
     } else {
-      const step = Math.max(1, +a.ahead || 1);
-      shown = shown.filter((i) => (fc.length - 1 - i) % step === 0 && fc[i].path && fc[i].path.length);
+      shown = shown.filter((i) => fc[i].path && fc[i].path.length);
+      // the scored forecasts', then the latest bars', whose outcomes are still ahead (past the last close)
+      const fans = [...shown.map((i) => fc[i]), ...(a.pending || []).filter((f) => f.path && f.path.length)];
       cx = []; cy = [];
+      // every bar's fan, overlapping: each band one trace of closed shapes (from the price, out along its upper
+      // edge, back along its lower), so the overlaps don't stack into a solid block
       for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
-        shown.forEach((i, k) => {
-          const f = fc[i], x = [f.made, ...f.path.map((p) => p[0])];
-          bands.push({ type: 'scatter', mode: 'lines', x, y: [f.spot, ...f.path.map((p) => p[1][lo])], line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
-            { type: 'scatter', mode: 'lines', x, y: [f.spot, ...f.path.map((p) => p[1][hi])], line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: k === 0, hoverinfo: 'skip' });
-        });
+        const x = [], y = [];
+        for (const f of fans) {
+          const ts = f.path.map((p) => p[0]);
+          x.push(f.made, ...ts, ...[...ts].reverse(), f.made, null);
+          y.push(f.spot, ...f.path.map((p) => p[1][hi]), ...f.path.map((p) => p[1][lo]).reverse(), f.spot, null);
+        }
+        bands.push({ type: 'scatter', mode: 'lines', x, y, line: { width: 0 }, fill: 'toself', fillcolor: rgba(s1, alpha), name, hoverinfo: 'skip' });
       }
       // the centers, one line broken between fans
-      for (const i of shown) { const f = fc[i]; cx.push(f.made, ...f.path.map((p) => p[0]), null); cy.push(f.spot, ...f.path.map((p) => p[1][2]), null); }
+      for (const f of fans) { cx.push(f.made, ...f.path.map((p) => p[0]), null); cy.push(f.spot, ...f.path.map((p) => p[1][2]), null); }
     }
     const out = shown.filter((i) => fc[i].actual < fc[i].q[0] || fc[i].actual > fc[i].q[4]);
     const price = [...bands,
