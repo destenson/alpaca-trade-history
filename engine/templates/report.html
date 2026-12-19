@@ -106,8 +106,8 @@ tr.grp-row td:first-child { padding-left: 2em; }
   font: inherit; font-size: 12px; color: var(--series-1); }
 .grp-all:hover { text-decoration: underline; }
 /* "Show only open positions" above All option strategies: the app's label.check, at the top right like "Expand all" */
-label.check.openonly { display: flex; flex-direction: row; align-items: center; justify-content: flex-end; gap: 8px;
-  margin: 0 0 6px; font-size: 13.5px; font-weight: 500; color: var(--ink); }
+label.check.openonly { display: flex; flex-direction: row; align-items: center; gap: 8px; width: fit-content;
+  margin: 0 0 6px auto; font-size: 13.5px; font-weight: 500; color: var(--ink); }
 /* "$" in tables: lighter and spaced so it is not misread as a 5 */
 td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
 .prose ul { margin: 4px 0; padding-left: 20px; } .prose li { margin: 6px 0; color: var(--ink-2); }
@@ -122,6 +122,7 @@ table[id^="t_read_"] tbody tr { cursor: pointer; }
 input.rd-on { margin: 0 8px 0 0; vertical-align: -2px; cursor: pointer; }
 .rp-table td, .rp-table th { white-space: nowrap; }
 [data-tip] { text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
+@media (hover: none) { [data-tip] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; } }   /* a long press shows the tooltip, not a text selection */
 [data-tip]:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; border-radius: 3px; }
 #tip { position: fixed; z-index: 50; max-width: 300px; padding: 7px 10px; border-radius: 8px; font-size: 12.5px;
   line-height: 1.4; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
@@ -541,7 +542,7 @@ on(window, 'popstate', (e) => {
   });
 })();
 // Tooltips: any element with data-tip (table headers, tile labels). A floating box instead of the native
-// title attribute so it isn't clipped by scrolling tables and also works on tap / keyboard focus.
+// title attribute so it isn't clipped by scrolling tables and also works on a long press / keyboard focus.
 (function () {
   const box = document.createElement('div');
   box.id = 'tip'; box.hidden = true; box.setAttribute('role', 'tooltip');
@@ -577,15 +578,44 @@ on(window, 'popstate', (e) => {
     pendT = setTimeout(() => { pending = null; if (el.isConnected) place(el); }, HOVER_MS);
   });
   on(document, 'pointerout', (e) => {
+    if (e.pointerType === 'touch') return;     // a lifted finger leaves too: a long-pressed tooltip stays up
     if (pending && !pending.contains(e.relatedTarget)) unpend();
     if (cur && !cur.contains(e.relatedTarget)) hide();
   });
-  on(document, 'focusin', (e) => { const el = e.target.closest('[data-tip]'); if (el) { unpend(); place(el); } });
-  on(document, 'focusout', hide);
-  on(document, 'pointerdown', (e) => {          // tap to show / tap elsewhere to hide
+  // On a touch screen a tap only does what the element does (a header sorts its table): the tooltip shows on a long
+  // press, and the next touch anywhere (on the tooltip itself too) hides it. The tap that ends a long press doesn't sort.
+  const PRESS_MS = 500;
+  let press = null;                // { el, x, y, t }: a finger resting on a data-tip element
+  let swallow = false;             // a long press showed the tooltip: its click (and context menu) do nothing
+  let touchAt = -Infinity;         // the last touch: the focus a tap gives a header doesn't show the tooltip
+  const cancelPress = () => { if (press) { clearTimeout(press.t); press = null; } };
+  const longPress = (el) => { cancelPress(); swallow = true; if (el.isConnected) { unpend(); place(el); } };
+  on(document, 'focusin', (e) => {
     const el = e.target.closest('[data-tip]');
-    if (e.pointerType === 'touch' && el) { if (cur === el) hide(); else place(el); } else if (!el) hide();
+    if (el && performance.now() - touchAt > 1000) { unpend(); place(el); }
   });
+  on(document, 'focusout', hide);
+  on(document, 'pointerdown', (e) => {
+    const el = e.target.closest('[data-tip]');
+    if (e.pointerType !== 'touch') { if (!el) hide(); return; }
+    touchAt = performance.now(); swallow = false; cancelPress(); hide();
+    if (el) press = { el, x: e.clientX, y: e.clientY, t: setTimeout(() => longPress(el), PRESS_MS) };
+  });
+  on(document, 'pointermove', (e) => {
+    if (press && e.pointerType === 'touch' && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) cancelPress();
+  });
+  on(document, 'pointerup', cancelPress);
+  on(document, 'pointercancel', cancelPress);
+  on(document, 'contextmenu', (e) => {          // a long press the browser saw first
+    const el = e.target.closest('[data-tip]');
+    if (!el || performance.now() - touchAt > 2000) return;
+    e.preventDefault();
+    if (!swallow) longPress(el);
+  }, true);
+  on(document, 'click', (e) => {
+    if (swallow && e.target.closest('[data-tip]')) { e.preventDefault(); e.stopPropagation(); }
+    swallow = false;
+  }, true);
   on(window, 'scroll', hide, { capture: true, passive: true });
   on(window, 'keydown', (e) => { if (e.key === 'Escape') hide(); });
 })();
