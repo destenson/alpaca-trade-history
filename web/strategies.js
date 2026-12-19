@@ -2257,9 +2257,14 @@ export function initStrategies(loadScript, acct) {
     st.limit = mode === 'roll' ? null : mode === 'pos' ? x.net : x.net * unitOf();
     st.limitAuto = null;
     st.limitName = mode === 'pos' ? 'your cost' : null;
+    // a roll: the position's quotes as they are now (its model values are lost once another expiration loads), and the
+    // builder moves on to the next expiration at the same strikes
+    st.rollQ = mode === 'roll' ? Object.fromEntries(x.legs.filter((l) => l.t !== 'S').map((l) => [l.symbol, { ...st.quotes[l.symbol] }])) : null;
     editingBanner();
     renderOrders(false); renderPositions(false);
     update();
+    const exps = [...$('sExp').options].map((o) => o.value), next = exps[exps.indexOf(exp) + 1];
+    if (mode === 'roll' && exps.includes(exp) && next) { st.exp = next; $('sExp').value = next; await loadExp(false); }
   }
   function editingBanner() {
     const x = st.order?.x, p = st.posx;
@@ -2683,6 +2688,44 @@ export function initStrategies(loadScript, acct) {
     return out;
   }
 
+  // Rolling a position: what closing it brings in now (paid when negative), in dollars, at the mid, the natural price or
+  // the model value (the mid without one); its quotes as loaded, else as they were when Roll… was pressed
+  function rollClose(kind) {
+    let v = 0;
+    for (const l of st.posx.legs) {
+      if (l.t === 'S') continue;
+      const now = st.quotes[l.symbol] || {}, q = { ...(st.rollQ?.[l.symbol] || {}) };
+      if (now.bid != null && now.ask != null) Object.assign(q, { bid: now.bid, ask: now.ask });
+      if (q.bid == null || q.ask == null) return null;
+      const p = kind === 'natural' ? (l.n > 0 ? q.bid : q.ask) : kind === 'model' ? modelPx(q) || (q.bid + q.ask) / 2 : (q.bid + q.ask) / 2;
+      v += l.n * p * 100;
+    }
+    return v;
+  }
+  // the roll's rows, one value per price column (`cols`, update's): closing the old position now (your limit's column
+  // closes it at the mid, as the roll order is priced), its P/L against its cost, the roll's net cash, and the new
+  // position's chance of profit and expected P/L at expiration (the scan's figures, see oddsBase)
+  function rollRows(cols) {
+    const old = st.posx.legs.filter((l) => l.t !== 'S'), basis = old.reduce((a, l) => a + l.basis, 0);
+    const kindOf = (x) => (x.name === 'natural' || x.name === 'model' ? x.name : 'mid');
+    const signed = (v) => (v === null ? '–' : (v >= 0 ? '+' : '') + usd(v, 0));
+    const base = oddsBase(st.exp, st.quotes, st.spot, st.closed);
+    const legs = st.legs.filter((l) => l.t !== 'S').map((l) => ({ t: l.t, q: l.r, strike: l.strike, cost: 0 }));
+    const odds = (net) => {
+      if (!base || net === null || !legs.length) return null;
+      const a = analyze(legs, -net * 100), { edges, win } = profitZones(legs, net, a);
+      return { pop: popOn(edges, win, base.cdf), ev: (legs.reduce((t, l) => t + l.q * base.ev0(l.t, l.strike), 0) - net) * 100 * st.qty };
+    };
+    const close = cols.map((x) => (x.pos ? null : rollClose(kindOf(x))));
+    const od = cols.map((x) => (x.pos ? null : odds(x.net)));
+    return [
+      ['Close now', close.map((v, i) => (cols[i].pos ? '' : signed(v)))],
+      ['Close now P/L', close.map((v, i) => (cols[i].pos ? '' : signed(v === null ? null : v - basis)))],
+      ['Roll net', close.map((v, i) => (cols[i].pos ? '' : signed(v === null || cols[i].net === null ? null : v - cols[i].net * st.qty * 100)))],
+      ['Chance of profit (new)', od.map((o, i) => (cols[i].pos ? '' : o ? `${(o.pop * 100).toFixed(0)}%` : '–'))],
+      ['Expected P/L (new)', od.map((o, i) => (cols[i].pos ? '' : signed(o ? o.ev : null)))],
+    ];
+  }
   // the trade as P/L legs (shares at the current price) plus the option premium as a constant
   function tradeAt(net) {
     if (net === null) return null;
@@ -2708,7 +2751,7 @@ export function initStrategies(loadScript, acct) {
     const cols = [...(at.lim && !limIsModel ? [[limName, lim, at.lim]] : []), ['mid', n.mid, at.mid], ['natural', n.nat, at.nat], ['model', n.model, at.model, limIsModel]]
       .map(([name, net, t, hl]) => ({ name, net, s: t && analyze(t.legs, t.c), hl: hl || name === limName }));
     // with your open position in this name (not when the builder already shows that position)
-    const held = st.showPos && st.mode !== 'pos' ? heldLegs() : [];
+    const held = st.showPos && st.mode !== 'pos' && st.mode !== 'roll' ? heldLegs() : [];
     const prim = at.lim || at.mid;
     if (held.length && prim) cols.push({ name: `+ your position`, net: null, pos: true, s: analyze([...held, ...prim.legs], prim.c) });
     st.view.held = held;
@@ -2726,6 +2769,7 @@ export function initStrategies(loadScript, acct) {
       ['Max loss', all(loss), 'loss'],
       [`Breakeven${sm && sm.be.length > 1 ? 's' : ''} (exp)`, all((s) => (s.be.length ? s.be.map((x) => x.toFixed(2)).join(', ') : 'none'))],
       ['Reward / risk', all(ror)],
+      ...(st.mode === 'roll' && st.posx ? rollRows(cols) : []),
     ];
     // a price at which the trade can't make money (a debit above what it can ever be worth, or a credit below
     // what it can cost): usually a very wide or stale quote
@@ -3145,6 +3189,7 @@ export function initStrategies(loadScript, acct) {
       label: `${st.und} roll · close ${legTxtP(old)} ${expLabel(x.exp)} → ${nameOf(st.pick, st.side)} ${neu.map((l) => `${l.r > 0 ? '+' : '−'}${l.strike}${l.t}`).join(' ')} ${expLabel(st.exp)}`,
       mid: per(cm, n.mid), natural: per(cn, n.nat),
       prefill: Math.round(per(cm, limitOf(n)) * 100) / 100,
+      closeNet: cm / q,
       maxloss: pay.maxL,
     });
   }
@@ -3226,6 +3271,44 @@ export function initStrategies(loadScript, acct) {
     if (id === 'put-fly') return out.filter((x) => eq(x[0] - x[1], x[1] - x[2]));
     return out;
   }
+  // The distribution the chance of profit and expected P/L are read from, for expiration `exp` (the scan's and a roll's):
+  // `ev0(t, k)`, a contract's expected payoff per share, and `cdf(x)`, the chance the stock finishes at or below x; `mq`:
+  // the engine's moves when they are used. null without the expiration's chain or the stock's price.
+  function oddsBase(exp, quotes, spot, closed) {
+    const atModel = useModel(closed);
+    const chain = st.chain?.[exp];
+    if (!chain || !spot) return null;
+    const T = yearsTo(exp);
+    const q = (t, k) => quotes[chain[t].get(k)];
+    const all = [...chain.C.keys()].sort((a, b) => a - b);
+    const ivOf = (x) => (atModel ? x?.miv || x?.iv : x?.iv);
+    // the market's smile: every strike's own IV (chance of profit and expected P/L price each strike at its
+    // own IV, not the at-the-money one for all)
+    const sm = smile(all.map((k) => [k, ivOf(q('C', k)), chain.P.has(k) ? ivOf(q('P', k)) : null]), spot);
+    const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t);   // expected payoff per share
+    // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
+    const mq = kalmanish() ? kf.pace[st.und]?.moves?.[exp] : null;
+    // otherwise from the smile, centered where the stock's pull toward its fair value takes it
+    const pl = kf.pull[st.und];
+    const mu = pl ? pl.gap * (1 - Math.exp(-pl.rate * T)) : 0;
+    const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x, mu);
+    return { ev0, mq, cdf };
+  }
+  // chance of profit: the stretches between breakevens where the P/L at expiration of `legs` filled at `net` (per
+  // unit, debit positive; `a`: their analyze) is positive
+  function profitZones(legs, net, a) {
+    const edges = [0, ...a.be, Infinity];
+    const win = edges.slice(0, -1).map((e, i) => pnlAt(legs, edges[i + 1] === Infinity ? e * 1.5 + 1 : (e + edges[i + 1]) / 2, -net * 100) > 0);
+    return { edges, win };
+  }
+  // the chance of finishing in those stretches under `cf` (kept in order so no stretch counts below zero)
+  function popOn(edges, win, cf) {
+    const F = edges.map(cf);
+    for (let i = 1; i < F.length; i++) F[i] = Math.max(F[i], F[i - 1]);
+    let p = 0;
+    for (let i = 0; i < edges.length - 1; i++) if (win[i]) p += F[i + 1] - F[i];
+    return p;
+  }
   // `closed`: whether the market is closed. Each contract is priced at its entry price (entryPx: the model
   // value, from its last trade in the latest session at the stock's price now, or the mid, as the header's
   // Pricing says); at the model, the smile is the one those trades imply
@@ -3254,16 +3337,7 @@ export function initStrategies(loadScript, acct) {
       for (let i = i0; i >= 0; i -= step) keep.add(ks[Math.round(i)]);
       ks = ks.filter((k) => keep.has(k));
     }
-    // the market's smile: every strike's own IV (chance of profit and expected P/L price each strike at its
-    // own IV, not the at-the-money one for all)
-    const sm = smile(all.map((k) => [k, ivOf(q('C', k)), chain.P.has(k) ? ivOf(q('P', k)) : null]), spot);
-    const ev0 = (t, k) => bs(spot, k, T, volAt(sm, k), t);   // expected payoff per share
-    // at Model: Kalman filter, from the stock's fat-tailed moves to this expiration when the engine has them
-    const mq = kalmanish() ? kf.pace[st.und]?.moves?.[exp] : null;
-    // otherwise from the smile, centered where the stock's pull toward its fair value takes it
-    const pl = kf.pull[st.und];
-    const mu = pl ? pl.gap * (1 - Math.exp(-pl.rate * T)) : 0;
-    const cdf = mq?.length > 1 ? (x) => moveCdf(mq, spot, x) : (x) => smileCdf(sm, spot, T, x, mu);
+    const { ev0, mq, cdf } = oddsBase(exp, quotes, spot, closed);
     // and how uncertain the chance of profit is there: the moves one standard error of the filtered pace (rel)
     // larger and smaller (moves k times as large: the price at x is as likely as at spot·(x/spot)^(1/k) was)
     const rel = mq?.length > 1 ? Math.min(Math.max(kf.pace[st.und]?.rel ?? 0, 0), 0.9) : 0;
@@ -3310,17 +3384,8 @@ export function initStrategies(loadScript, acct) {
           // the move the price needs to reach the profit zone by expiration, in standard deviations (that
           // expiration's at-the-money IV over the time left): 0 when it's already in it
           const beMove = p0 > 0 ? 0 : a.be.length ? Math.min(...a.be.map((b) => Math.abs(Math.log(b / spot)))) / sig : Infinity;
-          // chance of profit: the stretches between breakevens where the P/L is positive
-          // (probabilities from the smile, kept in order so no stretch counts below zero)
-          const edges = [0, ...a.be, Infinity];
-          const win = edges.slice(0, -1).map((e, i) => pnlAt(legs, edges[i + 1] === Infinity ? e * 1.5 + 1 : (e + edges[i + 1]) / 2, -net * 100) > 0);
-          const popOf = (cf) => {
-            const F = edges.map(cf);
-            for (let i = 1; i < F.length; i++) F[i] = Math.max(F[i], F[i - 1]);
-            let p = 0;
-            for (let i = 0; i < edges.length - 1; i++) if (win[i]) p += F[i + 1] - F[i];
-            return p;
-          };
+          const { edges, win } = profitZones(legs, net, a);
+          const popOf = (cf) => popOn(edges, win, cf);
           const pop = popOf(cdf);
           // whether any of the profit zone lies within the model's ±REACH_SD range of the price at expiration (the same
           // distribution as the chance of profit), so the scan can leave out candidates that only pay far from it

@@ -2578,7 +2578,8 @@ function openOrderDialog(d, place = false) {
   ordCur.overlap = o.synthetic && typeof ref.overlap === 'string' ? ref.overlap.slice(0, 300) : '';
   // a new closing order whose legs other open limit orders already close (e.g. legging out of a position
   // that has a closing order for all of it): those are cancelled in the same step and this one placed
-  ordCur.conflicts = ordCur.closing ? closingConflicts(o) : [];
+  // a roll: the open orders closing the contracts it closes (a take-profit's closing order) are cancelled the same way
+  ordCur.conflicts = ordCur.closing ? closingConflicts(o) : ordCur.roll ? closingConflicts({ legs: o.legs.filter((l) => /_to_close$/.test(l.position_intent)) }) : [];
   if (ordCur.conflicts.length) ordCur.overlap = '';
   $('ordWhat').textContent = `${label} · ${qty} ${mleg ? (qty === 1 ? 'spread' : 'spreads') : !isOpt ? (qty === 1 ? 'share' : 'shares') : (qty === 1 ? 'contract' : 'contracts')} · ${(o.time_in_force || '').toUpperCase()} · ${o.status}` +
     (lastCreds?.env === 'paper' ? ' · paper account' : ' · LIVE account');
@@ -2631,13 +2632,17 @@ function openOrderDialog(d, place = false) {
   slSync();
   // an order that only opens option contracts can carry a take-profit (this app places the closing order on
   // the fill); a changed order (or the one a swap replaces) shows the one it has
-  ordCur.tpOk = tpEligible(o) && !ordCur.roll && !ordCur.closing;
+  // a roll can carry one for the contracts it opens, priced from what they fill at; it starts at the take-profit of the
+  // closing order it cancels (rollTpCarry)
+  ordCur.tpOk = ordCur.roll ? tpEligible(tpOpenOf(o)) : tpEligible(o) && !ordCur.closing;
+  if (ordCur.roll) Object.assign(ordCur, { tpView: tpOpenOf(o), tpG: tpOpenOf(o).g || 1, closeNet: num(ref.closeNet) ?? 0 });
   ordCur.tp0 = ordCur.tpOk && !place ? tpFor(o)?.pct ?? null : null;
   ordCur.tpTag = ordCur.tpOk && !place ? tpTagOf(o) : null;
   $('ordTpRow').hidden = !ordCur.tpOk;
   $('ordTpOn').checked = ordCur.tp0 !== null;
   $('ordTp').value = ordCur.tp0 !== null ? String(ordCur.tp0) : '';
   tpSync();
+  if (ordCur.roll && ordCur.tpOk && ordCur.conflicts.length) rollTpCarry(ordCur);
   $('ordKill').hidden = place;
   if (ordCur.basis !== null) syncProfit();
   // clicked Unrealized: set the limit that closes at that profit
@@ -2685,15 +2690,15 @@ function tpSync() {
   const v = tpVals(), nl = c ? newLimit() : null;
   let t = '';
   if (on && nl !== null) {
-    const net = signedOf(c, nl), mx = tpMaxPct(c.order, net);
+    const { o: tv, net, qty } = tpNetOf(c, nl), mx = tpMaxPct(tv, net);
     const maxTxt = mx === null ? ' Max profit can\'t be told for legs expiring on different days.' : ` Max profit at this limit: ${tpPctTxt(mx)}.`;
     if (!(Math.abs(net) > 0)) t = 'A take-profit needs a premium: enter a limit other than 0.';
     else if (v?.pct) {
       const close = tpClosePx(net, v.pct);
       const closeTxt = c.mleg ? dc(close, true) : `${close > 0 ? 'buy' : 'sell'} at ${money2(close)}`;
       t = (mx !== null && v.pct > mx + 1e-9 ? `More than the max profit. ` : '') +
-        `Once it fills, this app places a GTC closing order for what filled: ${closeTxt} if it fills at this limit, ` +
-        `a profit of ${money2(v.pct / 100 * Math.abs(net) * c.qty * c.mult)} (${v.pct}% of the premium). The price is worked out from the actual fill.` + maxTxt;
+        `Once it fills, this app places a GTC closing order for what ${c.roll ? 'it opened' : 'filled'}: ${closeTxt} if it fills at this limit${c.roll ? ' with the closing legs at their mid' : ''}, ` +
+        `a profit of ${money2(v.pct / 100 * Math.abs(net) * qty * c.mult)} (${v.pct}% of the ${c.roll ? 'new position\'s ' : ''}premium). The price is worked out from the actual fill.` + maxTxt;
     } else t = maxTxt.trim();
     t += ' Works while this app is open on a device signed in to this account.';
   }
@@ -2725,7 +2730,7 @@ function setOrdMode() {
     $('ordGo').textContent = 'Review cancel & re-place';
     $('ordMode').textContent = `Your open ${ordCur.conflicts.length === 1 ? 'order' : 'orders'} closing these contracts (` +
       ordCur.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ') +
-      `) will be cancelled and this closing order placed instead.`;
+      `) will be cancelled and ${ordCur.roll ? 'the roll' : 'this closing order'} placed instead.`;
     $('ordMode').hidden = false;
   }
   $('ordTitle').textContent = ordCur?.roll ? 'Roll position' : ordCur?.swap ? 'Change open order' : ordCur?.opening ? 'Place new order' : ordCur?.buyNew ? 'New limit buy' : ordCur?.closing ? 'Close this position' : ordCur?.place ? 'Place this order again' : ordCur?.qtyEdit ? 'Change order' : 'Change limit price';
@@ -2886,8 +2891,8 @@ $('ordGo').addEventListener('click', async () => {
     const tp = tpVals();
     if (tp) {
       if (!tp.pct) { showOrdErr('Enter the take-profit as a percent of the premium, e.g. 30, or untick Take-profit.'); return; }
-      const net = signedOf(c, nl), mx = tpMaxPct(c.order, net);
-      if (!(Math.abs(net) > 0)) { showOrdErr('A take-profit needs a premium: enter a limit other than 0.'); return; }
+      const { o: tv, net } = tpNetOf(c, nl), mx = tpMaxPct(tv, net);
+      if (!(Math.abs(net) > 0)) { showOrdErr(c.roll ? 'A take-profit needs a premium: the new position opens for nothing at this limit.' : 'A take-profit needs a premium: enter a limit other than 0.'); return; }
       if (mx !== null && tp.pct > mx + 1e-9) { showOrdErr(`At this limit the most it can make is ${tpPctTxt(mx)}: enter a take-profit of at most that.`); return; }
       if (net < 0 && !(tpClosePx(net, tp.pct) > 0)) { showOrdErr(`At ${tp.pct}% of the premium the closing order would be $0.00, which Alpaca can't take: enter less.`); return; }
     }
@@ -2995,6 +3000,10 @@ $('ordGo').addEventListener('click', async () => {
       ? `Cancel your open order (${legText(c.swap)}, quantity ${c.swap.qty}, at ${dc(swapLim(c.swap), true)}), then place a ${T} order to open: ` +
         `${legText(c.order)}, quantity ${c.qty}, at ${dc(nl, c.mleg)}${c.mleg ? ' per spread' : ` per contract (${c.order.side})`} (${units}: ${sideTot} if it fills, before fees). ` +
         'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
+      : c.roll && c.conflicts?.length
+      ? `Cancel your open ${c.conflicts.length === 1 ? 'order' : 'orders'} closing this position (${c.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ')}), ` +
+        `then place a ${T} roll order: ${legText(c.order)}, quantity ${c.qty}, at ${dc(nl, c.mleg)} per spread (${units}: ${sideTot} if it fills, before fees). ` +
+        `Two separate steps: if Alpaca rejects the roll, the cancelled ${c.conflicts.length === 1 ? 'order is' : 'orders are'} placed again at ${c.conflicts.length === 1 ? 'its' : 'their'} old ${c.conflicts.length === 1 ? 'price' : 'prices'}.` + tifNote
       : c.roll
       ? `Place a ${T} roll order: ${legText(c.order)}, quantity ${c.qty}, at ${dc(nl, c.mleg)} per spread (${units}: ${sideTot} if it fills, before fees). ` +
         'One order: the closing and opening legs fill together or not at all.' + tifNote
@@ -3172,7 +3181,7 @@ $('ordGo').addEventListener('click', async () => {
     const res = await placeRetry(nb);
     tpMove(res);
     if (c.conflicts?.length) {
-      await afterOrderChange(`· ${c.und}: open closing ${c.conflicts.length === 1 ? 'order' : 'orders'} cancelled and the new closing order placed at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
+      await afterOrderChange(`· ${c.und}: open closing ${c.conflicts.length === 1 ? 'order' : 'orders'} cancelled and the ${c.roll ? 'roll order' : 'new closing order'} placed at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
       return;
     }
     await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}${c.noExt && !c.sl ? ' with extended hours' : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
@@ -3187,7 +3196,7 @@ $('ordGo').addEventListener('click', async () => {
       const old = c.stopLeg ? { stop: +c.stopLeg.stop_price, limit: c.stopLeg.limit_price != null ? +c.stopLeg.limit_price : null } : null;
       if (c.conflicts?.length) {
         for (const x of c.conflicts) await placeRetry(orderBody(x, +x.limit_price));
-        await afterOrderChange(`· ${c.und}: Alpaca rejected the new closing order (${e.message}); the cancelled ${c.conflicts.length === 1 ? 'order was' : 'orders were'} placed again at the old ${c.conflicts.length === 1 ? 'price' : 'prices'}`, true);
+        await afterOrderChange(`· ${c.und}: Alpaca rejected the ${c.roll ? 'roll order' : 'new closing order'} (${e.message}); the cancelled ${c.conflicts.length === 1 ? 'order was' : 'orders were'} placed again at the old ${c.conflicts.length === 1 ? 'price' : 'prices'}`, true);
         return;
       }
       if (c.swap) {
@@ -3250,6 +3259,42 @@ function tpFor(o) {
 const tpLegs = (o) => (o.legs?.length ? o.legs : [o]);
 // an order that only opens option contracts: the kind a take-profit can follow
 const tpEligible = (o) => !!o && o.type === 'limit' && tpLegs(o).every((l) => OCC.test(l.symbol || '') && /_to_open$/.test(l.position_intent || ''));
+// The part of a roll `o` that opens contracts, as an order of its own (legs at their ratios over `g`, their gcd, and
+// `g` times the quantity; one leg: a single-leg order), so a take-profit follows what it opened; `o` itself otherwise
+function tpOpenOf(o) {
+  const legs = o?.legs || [];
+  if (!legs.some((l) => /_to_close$/.test(l.position_intent || ''))) return o;
+  const op = legs.filter((l) => /_to_open$/.test(l.position_intent || ''));
+  if (!op.length) return { ...o, legs: [] };
+  const g = op.reduce((a, l) => gcdN(a, Math.round(+l.ratio_qty || 1)), 0) || 1;
+  const times = (v) => (v == null ? v : String(+v * g));
+  if (op.length === 1) {
+    const l = op[0], r = Math.round(+l.ratio_qty || 1);
+    return { ...o, g: r, order_class: 'simple', legs: undefined, symbol: l.symbol, side: l.side, position_intent: l.position_intent,
+      filled_avg_price: l.filled_avg_price, qty: o.qty == null ? o.qty : String(+o.qty * r), filled_qty: o.filled_qty == null ? o.filled_qty : String(+o.filled_qty * r) };
+  }
+  return { ...o, g, legs: op.map((l) => ({ ...l, ratio_qty: String(Math.round(+l.ratio_qty || 1) / g) })), qty: times(o.qty), filled_qty: times(o.filled_qty) };
+}
+const gcdN = (a, b) => (b ? gcdN(b, a % b) : Math.abs(a));
+// The order a take-profit is priced on and its net price per unit (debit positive) at limit `nl`, with its quantity: a roll's
+// opening part, its closing legs taken at their mid (closeNet, per roll unit)
+const tpNetOf = (c, nl) => (c.roll ? { o: c.tpView, net: (nl - c.closeNet) / c.tpG, qty: c.qty * c.tpG } : { o: c.order, net: signedOf(c, nl), qty: c.qty });
+// A roll that cancels a take-profit's closing order ("tp-<opening order id>"): its percent, from the opening order's tag or
+// from its fill and the closing order's limit, starts the roll's own take-profit (when it is still unticked)
+async function rollTpCarry(c) {
+  const x = c.conflicts.find((y) => /^tp-/.test(y.client_order_id || ''));
+  if (!x || !lastCreds) return;
+  let pct = null;
+  try {
+    const o0 = await new Alpaca(lastCreds).getOrder(x.client_order_id.slice(3));
+    pct = tpTagOf(o0);
+    const net = o0 ? tpFillNet(o0) : null;
+    if (pct === null && net !== null && Math.abs(net) > 0) pct = Math.round((-swapLim(x) - net) / Math.abs(net) * 100);
+  } catch (_) { return; }
+  if (!(pct > 0) || ordCur !== c || $('ordTpOn').checked) return;
+  $('ordTpOn').checked = true; $('ordTp').value = String(pct);
+  tpSync();
+}
 // The most profit at expiration, as a percent of the premium, for a net price `net` per order unit (debit
 // positive): null when it can't be told (legs expiring on different days), Infinity when it is unlimited
 function tpMaxPct(o, net) {
@@ -3326,6 +3371,7 @@ async function tpCheck(open = null) {
       let o;
       try { o = await api.getOrder(id); } catch (e) { continue; }       // another account's order, or offline: kept
       if (!o) continue;
+      o = tpOpenOf(o);          // a roll: only the contracts it opened
       if (o.status === 'replaced') { if (o.replaced_by) tpSet(o.replaced_by, t.pct); tpSet(id, 0); continue; }
       const done = ['filled', 'canceled', 'expired', 'rejected', 'done_for_day'].includes(o.status);
       if (!done) continue;
