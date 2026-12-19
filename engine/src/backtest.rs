@@ -194,6 +194,8 @@ struct Fc {
     spot: f64,
     actual: f64,
     q: [f64; 5],
+    /// The forecast's quantiles at each bar's end on the way to ``at`` (``at`` the last), for drawing it from when it was made.
+    path: Vec<(Ts, [f64; 5])>,
 }
 
 /// How the forecasts (``forecast``'s ``points``, gathered over the stretch) did. ``req``: ``tf``, ``points``,
@@ -202,7 +204,8 @@ struct Fc {
 /// Its answer, for the Backtesting tab's tiles and charts (prices as dollars, errors as log moves):
 /// * ``closes``: the regular-hours closes from the first forecast on ([time, close], New York time)
 /// * ``fc``: each forecast whose outcome is in the bars: when made, the time it aims at, the price then and at that
-///   time, and its quantiles at ``QS`` as prices; ``z``: each one's error in its own standard deviations
+///   time, its quantiles at ``QS`` as prices, and ``path``: [time, quantiles as prices] at the end of each bar on the
+///   way there (empty for forecasts of the session's close); ``z``: each one's error in its own standard deviations
 /// * ``stats``: the share of outcomes inside ±1σ and ±2σ, the errors' mean (bias) and spread (band size, in σ), the
 ///   root mean square error of the center and of no move, and the share of called moves with the right direction
 /// * ``by_ahead``: [bars ahead, RMS error of the center, of no move] for 1 to ``AHEAD_MAX`` bars
@@ -250,7 +253,12 @@ fn score_(req: &Value) -> Result<Value, String> {
             pts.get(i + key.parse::<usize>().unwrap_or(1)).copied()
         };
         if let Some(b) = target {
-            fcs.push(Fc { made: pts[i].end, at: b.end, spot, actual: b.c, q });
+            let path = if to_close {
+                vec![]
+            } else {
+                (1..=key.parse::<usize>().unwrap_or(1)).filter_map(|h| Some((pts.get(i + h)?.end, q5(qs.and_then(|o| o.get(h.to_string())))?))).collect()
+            };
+            fcs.push(Fc { made: pts[i].end, at: b.end, spot, actual: b.c, q, path });
         }
     }
     if fcs.is_empty() {
@@ -296,7 +304,8 @@ fn score_(req: &Value) -> Result<Value, String> {
         "tf": tf,
         "closes": pts.iter().filter(|p| p.start >= from).map(|p| json!([ny(&p.end, mins), p.c])).collect::<Vec<_>>(),
         "fc": fcs.iter().map(|f| json!({"made": ny(&f.made, mins), "at": ny(&f.at, mins), "spot": f.spot, "actual": f.actual,
-            "q": f.q.iter().map(|x| r6(f.spot * x.exp())).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "q": f.q.iter().map(|x| r6(f.spot * x.exp())).collect::<Vec<_>>(),
+            "path": f.path.iter().map(|(t, q)| json!([ny(t, mins), q.iter().map(|x| r6(f.spot * x.exp())).collect::<Vec<_>>()])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "z": z.iter().map(|x| r6(*x)).collect::<Vec<_>>(),
         "stats": {"n": fcs.len(), "in1": in1, "in2": in2, "bias": bias, "size": size, "rms": rms, "rms0": rms0,
             "dir": if called.is_empty() { Value::Null } else { json!(right as f64 / called.len() as f64) }, "called": called.len()},

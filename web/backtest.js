@@ -266,7 +266,7 @@ export function initBacktest(acct) {
     const sub = (id, t) => { cards[id].querySelector('.sub').textContent = t; };
     sub('price', close
       ? `Each ${tfName} close (solid) and the session's close (stepped), against the forecast of the session's close made at each bar (dash-dotted, at the time it was made) and its ±1σ and ±2σ bands. Circled: sessions' closes outside ±2σ.`
-      : `Each ${tfName} close (solid) against the forecast for it made ${a.ahead} bars earlier (dash-dotted), with the forecast's ±1σ and ±2σ bands. Circled: closes outside ±2σ.`);
+      : `Each ${tfName} close (solid) against the model's forecast ${a.ahead} bars ahead, drawn from the price when it was made (dash-dotted, every ${a.ahead} bars), with its ±1σ and ±2σ bands widening toward its target. Circled: targets outside ±2σ. The tiles and the other charts count every bar's forecast.`);
     sub('err', `Each outcome minus its forecast's center, ${aheadTxt}, in units of the forecast's σ. Dotted lines at ±1σ and ±2σ; red bars land outside ±2σ.`);
     const rs = a.rolling_sessions || 1, rn = rs * (TFS[tf]?.per || 1);
     cards.cov.querySelector('h3').textContent = rs === 1 ? 'Band coverage, rolling one session' : `Band coverage, rolling ${rs} sessions`;
@@ -275,24 +275,41 @@ export function initBacktest(acct) {
     sub('hist', `The errors ${aheadTxt}, in σ, against a normal curve. Wider than the curve: the bands are too narrow; fat tails: moves the model doesn't expect.`);
     const ink = tok('ink'), s1 = tok('series-1'), s2 = tok('series-2'), loss = tok('loss'), muted = tok('muted');
     const fc = a.fc, xs = fc.map((f) => (close ? f.made : f.at));
-    // the bands, a session at a time (a cloud doesn't bridge the nights), except on 1h bars and longer, where a
-    // session holds only a few forecasts (one cloud), unless each session's forecasts aim at its own close
-    const bands = [], oneCloud = !close && !['5m', '15m'].includes(tf);
-    for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
-      let first = true;
-      for (const day of oneCloud ? [''] : [...new Set(xs.map((x) => x.slice(0, 10)))]) {
-        const ix = xs.map((x, i) => (x.startsWith(day) ? i : -1)).filter((i) => i >= 0);
-        bands.push({ type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[lo]), line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
-          { type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[hi]), line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: first, hoverinfo: 'skip' });
-        first = false;
+    // the bands: forecasts of the session's close, a session at a time (a cloud doesn't bridge the nights); forecasts
+    // some bars ahead, as fans drawn from when each was made, every `ahead` bars (the latest ending at the latest
+    // outcome), so each starts on the price it was made at instead of trailing the price by the bars ahead
+    const bands = [];
+    let shown = fc.map((f, i) => i), cx = xs, cy = fc.map((f) => f.q[2]);
+    if (close) {
+      for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
+        let first = true;
+        for (const day of [...new Set(xs.map((x) => x.slice(0, 10)))]) {
+          const ix = xs.map((x, i) => (x.startsWith(day) ? i : -1)).filter((i) => i >= 0);
+          bands.push({ type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[lo]), line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
+            { type: 'scatter', mode: 'lines', x: ix.map((i) => xs[i]), y: ix.map((i) => fc[i].q[hi]), line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: first, hoverinfo: 'skip' });
+          first = false;
+        }
       }
+    } else {
+      const step = Math.max(1, +a.ahead || 1);
+      shown = shown.filter((i) => (fc.length - 1 - i) % step === 0 && fc[i].path && fc[i].path.length);
+      cx = []; cy = [];
+      for (const [lo, hi, alpha, name] of [[0, 4, 0.10, '±2σ'], [1, 3, 0.20, '±1σ']]) {
+        shown.forEach((i, k) => {
+          const f = fc[i], x = [f.made, ...f.path.map((p) => p[0])];
+          bands.push({ type: 'scatter', mode: 'lines', x, y: [f.spot, ...f.path.map((p) => p[1][lo])], line: { width: 0 }, hoverinfo: 'skip', showlegend: false, legendgroup: name },
+            { type: 'scatter', mode: 'lines', x, y: [f.spot, ...f.path.map((p) => p[1][hi])], line: { width: 0 }, fill: 'tonexty', fillcolor: rgba(s1, alpha), name, legendgroup: name, showlegend: k === 0, hoverinfo: 'skip' });
+        });
+      }
+      // the centers, one line broken between fans
+      for (const i of shown) { const f = fc[i]; cx.push(f.made, ...f.path.map((p) => p[0]), null); cy.push(f.spot, ...f.path.map((p) => p[1][2]), null); }
     }
-    const out = fc.map((f, i) => i).filter((i) => fc[i].actual < fc[i].q[0] || fc[i].actual > fc[i].q[4]);
+    const out = shown.filter((i) => fc[i].actual < fc[i].q[0] || fc[i].actual > fc[i].q[4]);
     const price = [...bands,
-      { type: 'scatter', mode: 'lines', name: close ? 'Forecast of the close, when made' : `Forecast, made ${a.ahead} bars earlier`, x: xs, y: fc.map((f) => f.q[2]), line: { color: s1, width: 1.5, dash: 'dashdot' }, hovertemplate: '%{y:$.2f}<extra>forecast</extra>' },
+      { type: 'scatter', mode: 'lines', name: close ? 'Forecast of the close, when made' : `Forecast ${a.ahead} bars ahead, from when made`, x: cx, y: cy, line: { color: s1, width: 1.5, dash: 'dashdot' }, hovertemplate: '%{y:$.2f}<extra>forecast</extra>' },
       { type: 'scatter', mode: 'lines', name: `${a.sym} close`, x: a.closes.map((c) => c[0]), y: a.closes.map((c) => c[1]), line: { color: ink, width: 1.6 }, hovertemplate: '%{y:$.2f}<extra>close</extra>' }];
     if (close) price.push({ type: 'scatter', mode: 'lines', name: 'Session\'s close', x: xs, y: fc.map((f) => f.actual), line: { color: tok('series-2'), width: 1.4, shape: 'hv' }, hovertemplate: '%{y:$.2f}<extra>session\'s close</extra>' });
-    price.push({ type: 'scatter', mode: 'markers', name: 'Outside ±2σ', x: out.map((i) => xs[i]), y: out.map((i) => fc[i].actual), marker: { color: loss, size: 7, symbol: 'circle-open', line: { width: 2, color: loss } }, hovertemplate: '%{y:$.2f}<extra>outside ±2σ</extra>' });
+    price.push({ type: 'scatter', mode: 'markers', name: 'Outside ±2σ', x: out.map((i) => (close ? xs[i] : fc[i].at)), y: out.map((i) => fc[i].actual), marker: { color: loss, size: 7, symbol: 'circle-open', line: { width: 2, color: loss } }, hovertemplate: '%{y:$.2f}<extra>outside ±2σ</extra>' });
     plot('price', price, { height: 380, margin: { l: 50, r: 16, t: 30, b: 36 }, hovermode: 'x unified', xaxis: timeAxis(a.closes.map((c) => c[0]), daily), yaxis: { tickprefix: '$' } });
     const ex = fc.map((f) => f.made);
     plot('err', [{ type: 'bar', name: 'Error (σ)', x: ex, y: a.z, marker: { color: a.z.map((z) => (Math.abs(z) > 2 ? loss : s1)) }, hovertemplate: '%{y:.2f}σ<extra>made %{x}</extra>' }],
