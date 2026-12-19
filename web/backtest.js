@@ -66,7 +66,7 @@ export function initBacktest(acct) {
   // each timeframe's period (the one saved before there were timeframes was the 5-minute one's)
   const periods = { ...(saved.period ? { '5m': saved.period } : {}), ...(saved.periods || {}) };
   // Forecast ahead as picked (on daily bars, made at the session's close, "To the session's close" shows as 6 bars)
-  st.ahead = ['6', '12', 'close'].includes(saved.ahead) ? saved.ahead : $('bAhead').value;
+  st.ahead = ['1', '2', '4', '6', '12', 'close'].includes(saved.ahead) ? saved.ahead : $('bAhead').value;
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify({ tf: st.tf, ahead: st.ahead, periods })); } catch (_) { /* storage unavailable */ } };
   // the Period choices of the timeframe picked, and Forecast ahead's
   function fillPeriods() {
@@ -268,6 +268,7 @@ export function initBacktest(acct) {
     const a = st.answer, show = !!a && !st.unavailable;
     tiles.hidden = !show;
     for (const c of Object.values(cards)) c.hidden = !show;
+    if (show) cards.tod.hidden = !(a.by_time || []).length;
     if (!show || sec.offsetParent === null) return;
     const s = a.stats, tf = a.tf, close = a.ahead === 'close', daily = tf === '1d', tfName = daily ? 'daily' : tf;
     const aheadTxt = close ? 'to the session\'s close' : daily ? `${a.ahead} trading days ahead`
@@ -290,6 +291,11 @@ export function initBacktest(acct) {
     sub('cov', `The share of the last ${rs === 1 ? 'session\'s' : `${rs} sessions'`} worth of forecasts (${rn}) whose outcome landed inside each band (fewer at the start). A good band stays near its dotted line: 68% for ±1σ, 95% for ±2σ.`);
     sub('ahead', `The root mean square error of the forecast's center, 1 to 12 bars ahead, against assuming no move. Below the dotted line, the model's center adds something.`);
     sub('hist', `The errors ${aheadTxt}, in σ, against a normal curve. Wider than the curve: the bands are too narrow; fat tails: moves the model doesn't expect.`);
+    sub('covAhead', `The share of forecasts whose outcome landed inside each band, 1 to 12 bars ahead. A good band stays near its dotted line at every distance: 68% for ±1σ, 95% for ±2σ.`);
+    sub('calib', `The share of outcomes ${aheadTxt} inside each level's band, from 10% to 98%, each band read between the forecast's own percentiles. A well-sized forecast sits on the dotted diagonal; below it, the bands are too narrow; above, too wide.`);
+    sub('tod', `The share of forecasts ${aheadTxt} whose outcome landed inside each band, by the half hour of the session each was made in (named by the half hour's end, New York time). Dotted: 68% for ±1σ, 95% for ±2σ.`);
+    sub('vol', `The forecasts ${aheadTxt} in thirds by their own σ, from the calmest to the busiest, and the share of each third whose outcome landed inside each band. Dotted: 68% for ±1σ, 95% for ±2σ.`);
+    sub('brk', `The forecasts ${aheadTxt} whose target is in the session they were made in, against those whose target is past a night's break, and the share of each whose outcome landed inside each band. Dotted: 68% for ±1σ, 95% for ±2σ.`);
     const ink = tok('ink'), s1 = tok('series-1'), s2 = tok('series-2'), loss = tok('loss'), muted = tok('muted');
     const fc = a.fc, xs = fc.map((f) => (close ? f.made : f.at));
     // the bands: forecasts of the session's close, a session at a time (a cloud doesn't bridge the nights); forecasts
@@ -349,6 +355,23 @@ export function initBacktest(acct) {
     plot('ahead', [{ type: 'scatter', mode: 'lines+markers', name: modelName, x: a.by_ahead.map((r) => r[0]), y: a.by_ahead.map((r) => r[1] * 100), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.3f}%<extra>model</extra>' },
       { type: 'scatter', mode: 'lines+markers', name: 'No move (the price then)', x: a.by_ahead.map((r) => r[0]), y: a.by_ahead.map((r) => r[2] * 100), line: { color: muted, width: 1.4, dash: 'dot' }, marker: { color: muted }, hovertemplate: '%{y:.3f}%<extra>no move</extra>' }],
     { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, xaxis: { title: { text: daily ? 'trading days ahead' : `bars ahead (${tf})` }, dtick: 1 }, yaxis: { title: { text: 'RMS error' }, ticksuffix: '%' } });
+    const ca = a.cov_ahead || [];
+    plot('covAhead', [{ type: 'scatter', mode: 'lines+markers', name: 'Inside ±1σ', x: ca.map((r) => r[0]), y: ca.map((r) => r[1] * 100), customdata: ca.map((r) => r[3]), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.0f}% of %{customdata:,}<extra>inside ±1σ</extra>' },
+      { type: 'scatter', mode: 'lines+markers', name: 'Inside ±2σ', x: ca.map((r) => r[0]), y: ca.map((r) => r[2] * 100), customdata: ca.map((r) => r[3]), line: { color: s2, width: 1.6 }, marker: { color: s2 }, hovertemplate: '%{y:.0f}% of %{customdata:,}<extra>inside ±2σ</extra>' }],
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, xaxis: { title: { text: daily ? 'trading days ahead' : `bars ahead (${tf})` }, dtick: 1 }, yaxis: { ticksuffix: '%', range: [0, 102] }, shapes: [line(68, s1), line(95, s2)] });
+    const cb = a.calib || [];
+    plot('calib', [{ type: 'scatter', mode: 'lines+markers', name: modelName, x: cb.map((r) => r[0] * 100), y: cb.map((r) => r[1] * 100), line: { color: s1, width: 1.6 }, hovertemplate: '%{y:.0f}% inside<extra>%{x}% band</extra>' },
+      { type: 'scatter', mode: 'lines', name: 'Well sized', x: [0, 100], y: [0, 100], line: { color: muted, width: 1.4, dash: 'dot' }, hoverinfo: 'skip' }],
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, xaxis: { title: { text: 'band level' }, ticksuffix: '%', range: [0, 100] }, yaxis: { title: { text: 'outcomes inside' }, ticksuffix: '%', range: [0, 102] } });
+    // the time of day, the volatility thirds and the overnight break: each group's coverage, as bars
+    const groups = (id, rows, l, extra = () => '') => plot(id, [
+      { type: 'bar', name: 'Inside ±1σ', x: rows.map((r) => r[0]), y: rows.map((r) => r[1] * 100), customdata: rows.map((r) => `${r[3].toLocaleString()} forecasts${extra(r)}`), marker: { color: s1 }, hovertemplate: '%{y:.0f}%<extra>inside ±1σ · %{customdata}</extra>' },
+      { type: 'bar', name: 'Inside ±2σ', x: rows.map((r) => r[0]), y: rows.map((r) => r[2] * 100), customdata: rows.map((r) => `${r[3].toLocaleString()} forecasts${extra(r)}`), marker: { color: s2 }, hovertemplate: '%{y:.0f}%<extra>inside ±2σ · %{customdata}</extra>' }],
+    { height: 300, margin: { l: 44, r: 16, t: 30, b: 40 }, barmode: 'group', bargap: 0.25, yaxis: { ticksuffix: '%', range: [0, 102] }, shapes: [line(68, s1), line(95, s2)], ...l });
+    if (!cards.tod.hidden) groups('tod', a.by_time, { xaxis: { title: { text: 'made by (New York time)' }, type: 'category' } });
+    const sdPct = (x) => `${((Math.exp(x) - 1) * 100).toFixed(2)}%`;
+    groups('vol', a.by_vol || [], { xaxis: { type: 'category' } }, (r) => ` · σ ${sdPct(r[4])} to ${sdPct(r[5])}`);
+    groups('brk', a.by_break || [], { xaxis: { type: 'category' } }, (r) => ` · band size ${r[4].toFixed(2)}`);
     const nx = Array.from({ length: 81 }, (_, i) => -4 + i / 10);
     plot('hist', [{ type: 'histogram', name: 'Errors', x: a.z, histnorm: 'probability density', xbins: { start: -4, end: 4, size: 0.4 }, marker: { color: s1, opacity: 0.75 } },
       { type: 'scatter', mode: 'lines', name: 'Normal (a well-sized band)', x: nx, y: nx.map((x) => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI)), line: { color: s2, width: 1.6 }, hoverinfo: 'skip' }],
@@ -378,7 +401,9 @@ export function initBacktest(acct) {
       tiles = el('div', { class: 'tiles', hidden: '' });
       sec = el('section', { id: TAB, class: 'tab' }, el('h2', { text: 'Backtesting' }), box, tiles,
         card('price', 'Price and the model\'s forecast', true), card('err', 'Forecast error'), card('cov', 'Band coverage, rolling one session'),
-        card('ahead', 'Error by how far ahead'), card('hist', 'Error distribution'));
+        card('ahead', 'Error by how far ahead'), card('covAhead', 'Band coverage by how far ahead'), card('hist', 'Error distribution'),
+        card('calib', 'Calibration across band levels'), card('tod', 'Band coverage by time of day'), card('vol', 'Band coverage by volatility'),
+        card('brk', 'Band coverage across the overnight break'));
       box.hidden = false;
       const notes = root.querySelector('section.tab#notes');
       if (notes) notes.before(sec); else [...root.querySelectorAll('section.tab')].pop().after(sec);

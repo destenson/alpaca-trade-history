@@ -27,6 +27,29 @@ const DRAWS: usize = 2000;
 const QS: [f64; 5] = [0.022_750_13, 0.158_655_25, 0.5, 0.841_344_75, 0.977_249_87];
 /// A full regular session, in minutes.
 const SESSION_MINS: f64 = 390.0;
+/// The band levels the calibration chart checks, as the share of outcomes a well-sized band of that level holds.
+const LEVELS: [f64; 11] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.98];
+/// The width of the time-of-day chart's slices of the session, in minutes (every timeframe's bars end on one).
+const SLICE_MINS: i64 = 30;
+
+/// The standard normal quantile at ``p`` (0 < p < 1), by bisection on the distribution function.
+fn nquantile(p: f64) -> f64 {
+    let (mut lo, mut hi) = (-8.0, 8.0);
+    for _ in 0..60 {
+        let m = 0.5 * (lo + hi);
+        if crate::pricing::ncdf(m) < p { lo = m } else { hi = m }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Where the log move ``e`` falls in a forecast's distribution, in σ: through its quantiles at ``QS`` (-2σ to 2σ),
+/// straight between them and on past the outer ones, so it is within ±1 exactly when ``e`` is inside the ±1σ band,
+/// and within ±2 inside the ±2σ band.
+fn sigmas(q: &[f64; 5], e: f64) -> f64 {
+    let k = if e < q[1] { 0 } else if e < q[2] { 1 } else if e < q[3] { 2 } else { 3 };
+    let w = q[k + 1] - q[k];
+    if w > 0.0 { k as f64 - 2.0 + (e - q[k]) / w } else if e < q[k] { -2.0 } else { 2.0 }
+}
 
 /// One forecast's distribution: its log moves' quantiles at ``QS``.
 fn band(moves: &[f64]) -> Option<[f64; 5]> {
@@ -211,6 +234,14 @@ struct Fc {
 /// * ``stats``: the share of outcomes inside ±1σ and ±2σ, the errors' mean (bias) and spread (band size, in σ), the
 ///   root mean square error of the center and of no move, and the share of called moves with the right direction
 /// * ``by_ahead``: [bars ahead, RMS error of the center, of no move] for 1 to ``AHEAD_MAX`` bars
+/// * ``cov_ahead``: [bars ahead, share inside ±1σ, inside ±2σ, how many] for 1 to ``AHEAD_MAX`` bars
+/// * ``calib``: [level, share inside] for each of ``LEVELS``, the band between the forecast's quantiles (``sigmas``)
+/// * ``by_time``: [the end of a ``SLICE_MINS`` slice of the session (New York), inside ±1σ, ±2σ, how many] by the
+///   slice each forecast was made in (empty on daily bars)
+/// * ``by_vol``: [Calm, Normal or Busy, inside ±1σ, ±2σ, how many, the third's least and greatest σ] in thirds by
+///   the forecasts' own σ (log terms)
+/// * ``by_break``: [within a session or across a night, inside ±1σ, ±2σ, how many, band size] by whether the
+///   forecast's target is in the session it is made in
 /// * ``rolling``: [time, share inside ±1σ, inside ±2σ] over the last ``rolling_sessions`` sessions' worth of
 ///   forecasts (fewer at first): one session, or as many as make at least ``ROLLING_MIN`` forecasts
 pub fn score(req: &Value) -> Value {
@@ -232,6 +263,8 @@ fn score_(req: &Value) -> Result<Value, String> {
     let mut fcs: Vec<Fc> = vec![];
     let mut pending: Vec<(Ts, f64, Vec<(Ts, [f64; 5])>)> = vec![];
     let mut by_ahead: Vec<(f64, f64, usize)> = vec![(0.0, 0.0, 0); AHEAD_MAX];
+    // the forecasts inside ±1σ and ±2σ, by bars ahead
+    let mut cov_ahead: Vec<(usize, usize)> = vec![(0, 0); AHEAD_MAX];
     let mut first: Option<Ts> = None;
     for p in jv::arr(req.get("points")) {
         let (Some(t), Some(spot)) = (rp::ts(&jv::s(p, "t")), jv::fpos(p, "s")) else { continue };
@@ -245,6 +278,9 @@ fn score_(req: &Value) -> Result<Value, String> {
             s.0 += (e - q[2]).powi(2);
             s.1 += e * e;
             s.2 += 1;
+            let c = &mut cov_ahead[h - 1];
+            c.0 += (e >= q[1] && e <= q[3]) as usize;
+            c.1 += (e >= q[0] && e <= q[4]) as usize;
         }
         let Some(q) = q5(qs.and_then(|o| o.get(&key))) else { continue };
         let target = if to_close {
@@ -306,6 +342,47 @@ fn score_(req: &Value) -> Result<Value, String> {
             json!([ny(&fcs[k].made, mins), s.iter().filter(|f| inside(f, 1, 3)).count() as f64 / m, s.iter().filter(|f| inside(f, 0, 4)).count() as f64 / m])
         })
         .collect();
+    // the share of outcomes inside each level's band, taking the band between the forecast's quantiles (``sigmas``)
+    let u: Vec<f64> = fcs.iter().map(|f| sigmas(&f.q, (f.actual / f.spot).ln())).collect();
+    let calib: Vec<Value> = LEVELS.iter().map(|&p| {
+        let k = nquantile(0.5 + p / 2.0);
+        json!([p, u.iter().filter(|x| x.abs() <= k).count() as f64 / n])
+    }).collect();
+    // coverage of a group of forecasts (by index): [share inside ±1σ, inside ±2σ, how many, band size]
+    let cover = |ix: &[usize]| -> (f64, f64, usize, f64) {
+        let m = ix.len() as f64;
+        let mean = ix.iter().map(|&i| z[i]).sum::<f64>() / m;
+        (ix.iter().filter(|&&i| inside(&fcs[i], 1, 3)).count() as f64 / m, ix.iter().filter(|&&i| inside(&fcs[i], 0, 4)).count() as f64 / m, ix.len(),
+            (ix.iter().map(|&i| (z[i] - mean).powi(2)).sum::<f64>() / m).sqrt())
+    };
+    // by the slice of the session each forecast was made in (named by the time the slice ends), on intraday bars
+    let mut slices: std::collections::BTreeMap<i64, Vec<usize>> = Default::default();
+    if mins > 0 {
+        for (i, f) in fcs.iter().enumerate() {
+            let k = ((f.made - hours::regular_open(ny_date(&f.made))).num_minutes() + SLICE_MINS - 1) / SLICE_MINS;
+            slices.entry(k).or_default().push(i);
+        }
+    }
+    let open0 = hours::regular_open(crate::util::date_ymd(2026, 12, 1));
+    let by_time: Vec<Value> = slices.iter().map(|(k, ix)| {
+        let c = cover(ix);
+        json!([to_ny(&(open0 + Duration::minutes(k * SLICE_MINS))).format("%H:%M").to_string(), c.0, c.1, c.2])
+    }).collect();
+    // in thirds by the forecasts' own spread (half the ±1σ band's width, in log terms): calm, normal, busy
+    let mut by_sd: Vec<usize> = (0..fcs.len()).collect();
+    by_sd.sort_by(|&a, &b| (fcs[a].q[3] - fcs[a].q[1]).total_cmp(&(fcs[b].q[3] - fcs[b].q[1])));
+    let by_vol: Vec<Value> = if fcs.len() < 3 { vec![] } else {
+        ["Calm", "Normal", "Busy"].iter().enumerate().map(|(j, name)| {
+            let ix = &by_sd[j * fcs.len() / 3..(j + 1) * fcs.len() / 3];
+            let c = cover(ix);
+            let sd = |i: usize| (fcs[i].q[3] - fcs[i].q[1]) / 2.0;
+            json!([name, c.0, c.1, c.2, sd(ix[0]), sd(ix[ix.len() - 1])])
+        }).collect()
+    };
+    // within the session they're made in, and across the break into a later one
+    let (within, across): (Vec<usize>, Vec<usize>) = (0..fcs.len()).partition(|&i| ny_date(&fcs[i].made) == ny_date(&fcs[i].at));
+    let by_break: Vec<Value> = [("Within a session", within), ("Across a night", across)].into_iter().filter(|g| !g.1.is_empty())
+        .map(|(name, ix)| { let c = cover(&ix); json!([name, c.0, c.1, c.2, c.3]) }).collect();
     let r6 = |x: f64| (x * 1e6).round() / 1e6;
     let from = first.unwrap_or(pts[0].start);
     Ok(json!({
@@ -321,6 +398,12 @@ fn score_(req: &Value) -> Result<Value, String> {
             "dir": if called.is_empty() { Value::Null } else { json!(right as f64 / called.len() as f64) }, "called": called.len()},
         "by_ahead": by_ahead.iter().enumerate().filter(|(_, s)| s.2 > 0)
             .map(|(h, s)| json!([h + 1, (s.0 / s.2 as f64).sqrt(), (s.1 / s.2 as f64).sqrt()])).collect::<Vec<_>>(),
+        "cov_ahead": cov_ahead.iter().zip(&by_ahead).enumerate().filter(|(_, (_, s))| s.2 > 0)
+            .map(|(h, (c, s))| json!([h + 1, c.0 as f64 / s.2 as f64, c.1 as f64 / s.2 as f64, s.2])).collect::<Vec<_>>(),
+        "calib": calib,
+        "by_time": by_time,
+        "by_vol": by_vol,
+        "by_break": by_break,
         "rolling": rolling,
         "rolling_sessions": sessions,
     }))
@@ -374,7 +457,30 @@ mod tests {
                 assert!(fc.len() >= 78 - 12);
             }
             assert_eq!(jv::arr(s.get("by_ahead")).len(), AHEAD_MAX);
+            assert_eq!(jv::arr(s.get("cov_ahead")).len(), AHEAD_MAX);
+            // every breakdown covers every scored forecast once
+            let n = s["stats"]["n"].as_u64().unwrap();
+            for key in ["by_time", "by_vol", "by_break"] {
+                assert_eq!(jv::arr(s.get(key)).iter().map(|r| r[3].as_u64().unwrap()).sum::<u64>(), n, "{}", key);
+            }
+            let calib = jv::arr(s.get("calib"));
+            assert_eq!(calib.len(), LEVELS.len());
+            assert!(calib.windows(2).all(|w| w[0][1].as_f64() <= w[1][1].as_f64()));
+            if ahead == json!("close") {
+                assert_eq!(jv::arr(s.get("by_break")).len(), 1);
+            }
         }
+    }
+
+    #[test]
+    fn sigmas_run_through_the_quantiles() {
+        let q = [-0.02, -0.01, 0.0, 0.01, 0.03];
+        assert_eq!(sigmas(&q, 0.0), 0.0);
+        assert_eq!(sigmas(&q, -0.01), -1.0);
+        assert!((sigmas(&q, 0.02) - 1.5).abs() < 1e-12);
+        assert!((sigmas(&q, 0.05) - 3.0).abs() < 1e-12);
+        assert!((sigmas(&q, -0.03) + 3.0).abs() < 1e-12);
+        assert!((nquantile(0.841_344_75) - 1.0).abs() < 1e-6);
     }
 
     #[test]
