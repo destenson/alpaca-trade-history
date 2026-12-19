@@ -470,7 +470,10 @@ fn combine(a: &Pace, b: &Pace, volatile: Option<f64>) -> Pace {
     // each part's variance has relative error twice its volatility's
     let rel = ((2.0 * a.rel * va).powi(2) + (2.0 * b.rel * vb).powi(2)).sqrt() / v / 2.0;
     let intra = (a.intra * a.intra + b.intra * b.intra).sqrt();
-    Pace { vol: v.sqrt(), rel, hs, volatile, base: (a.base.exp() + b.base.exp()).ln(), intra, gap: a.gap + b.gap }
+    // the time of day's pace: each part's, weighted by its share of the variance within sessions
+    let (wa, wb) = (a.intra * a.intra, b.intra * b.intra);
+    let tod = if a.tod.len() == b.tod.len() && wa + wb > 0.0 { a.tod.iter().zip(&b.tod).map(|(x, y)| (wa * x + wb * y) / (wa + wb)).collect() } else { vec![] };
+    Pace { vol: v.sqrt(), rel, hs, volatile, base: (a.base.exp() + b.base.exp()).ln(), intra, gap: a.gap + b.gap, tod }
 }
 
 fn r4(x: f64) -> f64 {

@@ -89,6 +89,33 @@ pub struct Span {
     pub days: f64,
     pub nights: f64,
     pub weekends: f64,
+    /// ``days`` split by the part of the session it falls in (``tod_edges``), in full sessions
+    pub slots: [f64; TOD_SLOTS],
+}
+
+/// How many parts of the session the stock's time-of-day pace is kept for (``tod_edges``).
+pub const TOD_SLOTS: usize = 20;
+
+/// The parts of a session the stock's pace is told apart by, as minutes from its open, for a session of ``len``
+/// minutes: 5 minutes at a time over the first half hour and the last 10 minutes, where the pace changes fastest
+/// (the open's first minutes and the closing auction), and half hours in between (the last one up to 10 minutes
+/// before the close, shorter on an early close).
+pub fn tod_edges(len: i64) -> [i64; TOD_SLOTS + 1] {
+    const FROM_OPEN: [i64; TOD_SLOTS - 2] = [0, 5, 10, 15, 20, 25, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360];
+    let mut e = [0; TOD_SLOTS + 1];
+    for (k, m) in FROM_OPEN.iter().enumerate() {
+        e[k] = (*m).min(len - 10).max(0);
+    }
+    e[TOD_SLOTS - 2] = (len - 10).max(0);
+    e[TOD_SLOTS - 1] = (len - 5).max(0);
+    e[TOD_SLOTS] = len.max(0);
+    e
+}
+
+/// The part of a session of ``len`` minutes (``tod_edges``) that the minute ``mins`` after its open falls in.
+pub fn tod_slot(mins: i64, len: i64) -> usize {
+    let e = tod_edges(len);
+    (0..TOD_SLOTS).rev().find(|&k| mins >= e[k] && e[k + 1] > e[k]).unwrap_or(0)
 }
 
 /// The ``Span`` from ``from`` to ``to`` (empty when ``to`` isn't later).
@@ -110,6 +137,16 @@ pub fn span(from: &Ts, to: &Ts) -> Span {
         let (a, b) = (open.max(*from), close.min(*to));
         if b > a {
             s.days += (b - a).num_seconds() as f64 / (REGULAR_HOURS * 3600.0);
+            // the same time by part of the session
+            let (x0, x1) = ((a - open).num_seconds() as f64, (b - open).num_seconds() as f64);
+            let e = tod_edges((close - open).num_minutes());
+            for (k, slot) in s.slots.iter_mut().enumerate() {
+                let (s0, s1) = (e[k] as f64 * 60.0, e[k + 1] as f64 * 60.0);
+                let o = x1.min(s1) - x0.max(s0);
+                if o > 0.0 {
+                    *slot += o / (REGULAR_HOURS * 3600.0);
+                }
+            }
         }
         let n = next_trading_day(d);
         let next = regular_open(n);
@@ -347,6 +384,27 @@ mod tests {
         // a week: four nights and the weekend
         let s = span(&at(2026, 12, 7, 16, 0), &at(2026, 12, 14, 16, 0));
         assert!(near(s.days, 5.0) && near(s.nights, 4.0) && near(s.weekends, 1.0));
+    }
+
+    #[test]
+    fn spans_split_their_trading_time_by_part_of_the_session() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // 5-minute parts over the first half hour and the last 10 minutes, half hours between
+        let e = tod_edges(390);
+        assert_eq!((e[0], e[6], e[7], e[17], e[18], e[19], e[20]), (0, 30, 60, 360, 380, 385, 390));
+        assert_eq!((tod_slot(0, 390), tod_slot(7, 390), tod_slot(45, 390), tod_slot(379, 390), tod_slot(388, 390)), (0, 1, 6, 17, 19));
+        // an early close (210 minutes): the half hours stop 10 minutes before it, and the last 10 still split in two
+        let e = tod_edges(210);
+        assert_eq!((e[12], e[13], e[17], e[18], e[19], e[20]), (200, 200, 200, 200, 205, 210));
+        assert_eq!(tod_slot(207, 210), 19);
+        // a whole week's slots add up to its trading time; the first 10 minutes of a session are two parts
+        let s = span(&at(2026, 12, 7, 16, 0), &at(2026, 12, 14, 16, 0));
+        assert!(near(s.slots.iter().sum::<f64>(), s.days));
+        let s = span(&at(2026, 12, 8, 9, 30), &at(2026, 12, 8, 9, 40));
+        assert!(near(s.slots[0], 5.0 / 390.0) && near(s.slots[1], 5.0 / 390.0) && near(s.slots.iter().sum::<f64>(), s.days));
+        // the session's last 10 minutes on Christmas Eve's early close
+        let s = span(&at(2026, 12, 24, 12, 50), &at(2026, 12, 24, 13, 0));
+        assert!(near(s.slots[18], 5.0 / 390.0) && near(s.slots[19], 5.0 / 390.0));
     }
 
     #[test]

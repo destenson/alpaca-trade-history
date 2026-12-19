@@ -642,7 +642,7 @@ pub fn fair_value(sym: &str, s: f64, at: &Ts, iv: f64, sd: f64) -> Option<(f64, 
 /// The stock's half hours from its 5-minute bars ([{t, c}], any order; regular sessions only): each one's mean
 /// squared return over its time of day's usual share of the day's pace, its count, and whether it opens a session;
 /// and the gaps between sessions (``Gap``), which the half hours leave out. None with too few bars.
-fn half_hours(bars: &Value) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>)> {
+fn half_hours(bars: &Value) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>, Vec<f64>)> {
     half_hours_of(&regular_closes(bars))
 }
 
@@ -662,7 +662,7 @@ pub fn regular_closes(bars: &Value) -> Vec<(Ts, f64)> {
 }
 
 /// ``half_hours`` from regular-hours closes, oldest first (``regular_closes``).
-fn half_hours_of(pts: &[(Ts, f64)]) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>)> {
+fn half_hours_of(pts: &[(Ts, f64)]) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>, Vec<f64>)> {
     let open = hours::open_time();
     if pts.len() < 21 {
         return None;
@@ -714,7 +714,42 @@ fn half_hours_of(pts: &[(Ts, f64)]) -> Option<(Vec<(bool, f64, f64)>, Vec<Gap>)>
         obs.push((last_day.map(|d| d != day).unwrap_or(false), ss / n as f64 / factor(slot), n as f64));
         last_day = Some(day);
     }
-    (!obs.is_empty()).then_some((obs, gaps))
+    // the forecasts' time of day: each part of the session's (``hours::tod_edges``) mean squared 5-minute return over
+    // the days, over all half hours' (``all``), shrunk toward 1 as the half hours' are, then scaled so a whole
+    // session's averages 1
+    let mut parts: BTreeMap<(NaiveDate, usize), (f64, usize)> = BTreeMap::new();
+    for w in pts.windows(2) {
+        let (d0, d1) = (ny_date(&w[0].0), ny_date(&w[1].0));
+        let r = (w[1].1 / w[0].1).ln();
+        if d0 != d1 || !r.is_finite() {
+            continue;
+        }
+        let o = hours::regular_open(d1);
+        let len = (hours::session_close(d1) - o).num_minutes();
+        let b = parts.entry((d1, hours::tod_slot((w[1].0 - o).num_minutes(), len))).or_insert((0.0, 0));
+        b.0 += r * r;
+        b.1 += 1;
+    }
+    let mut by_part = [(0.0, 0.0); hours::TOD_SLOTS];
+    for ((_, k), (ss, n)) in &parts {
+        if *n > 0 {
+            by_part[*k].0 += ss / *n as f64;
+            by_part[*k].1 += 1.0;
+        }
+    }
+    let edges = hours::tod_edges((hours::REGULAR_HOURS * 60.0) as i64);
+    let mut tod: Vec<f64> = by_part.iter().map(|&(sum, k)| if all > 0.0 { ((sum + SLOT_SHRINK * all) / (k + SLOT_SHRINK) / all).clamp(0.1, 10.0) } else { 1.0 }).collect();
+    // the open's first 5 minutes fall in the gap from the last close to the first bar's (``gap_var``), so they have
+    // no returns of their own: they take the next 5 minutes' pace
+    if by_part[0].1 == 0.0 {
+        tod[0] = tod[1];
+    }
+    let width = |k: usize| (edges[k + 1] - edges[k]) as f64;
+    let m = tod.iter().enumerate().map(|(k, f)| f * width(k)).sum::<f64>() / edges[hours::TOD_SLOTS] as f64;
+    if m > 0.0 {
+        tod.iter_mut().for_each(|f| *f /= m);
+    }
+    (!obs.is_empty()).then_some((obs, gaps, tod))
 }
 
 /// The stock's usual pace: the log of its half hours' mean squared return (a mean, not a median: with fat tails the
@@ -798,6 +833,8 @@ pub struct Pace {
     pub intra: f64,
     /// the variance of the log move across an overnight break between weekdays (``gap_var``)
     pub gap: f64,
+    /// each part of the session's pace (``hours::tod_edges``) against the session's average (``half_hours``; empty: even)
+    pub tod: Vec<f64>,
 }
 
 /// A gap's variance relative to a session's usual variance, where the stock's own gaps are few (``gap_var``), and how
@@ -828,18 +865,18 @@ const HALF_HOURS: f64 = 13.0;
 /// The stock's pace from its 5-minute bars (see ``Pace``); the filters are seeded, so the same bars always give
 /// the same answer.
 pub fn pace(bars: &Value) -> Option<Pace> {
-    let (obs, gaps) = half_hours(bars)?;
-    pace_from(&obs, &gaps, true)
+    let (obs, gaps, tod) = half_hours(bars)?;
+    pace_from(&obs, &gaps, tod, true)
 }
 
 /// ``pace`` from regular-hours closes, oldest first (``regular_closes``); without ``regime``, ``volatile`` is left
 /// out (it takes a second filter, and only the explorer's regime note reads it).
 pub fn pace_of_closes(pts: &[(Ts, f64)], regime: bool) -> Option<Pace> {
-    let (obs, gaps) = half_hours_of(pts)?;
-    pace_from(&obs, &gaps, regime)
+    let (obs, gaps, tod) = half_hours_of(pts)?;
+    pace_from(&obs, &gaps, tod, regime)
 }
 
-fn pace_from(obs: &[(bool, f64, f64)], gaps: &[Gap], regime: bool) -> Option<Pace> {
+fn pace_from(obs: &[(bool, f64, f64)], gaps: &[Gap], tod: Vec<f64>, regime: bool) -> Option<Pace> {
     let mut pf = pace_filter(&obs, false)?;
     let (h, var) = (pf.mean()[0], pf.covariance()[0]);
     let base = usual(obs);
@@ -853,7 +890,7 @@ fn pace_from(obs: &[(bool, f64, f64)], gaps: &[Gap], regime: bool) -> Option<Pac
     pf.resample().ok()?;
     let hs = pf.particles.iter().map(|p| p.state[0]).filter(|h| h.is_finite()).collect();
     let volatile = if regime { pace_filter(&obs, true).map(|r| r.mean()[1]).filter(|p| p.is_finite()) } else { None };
-    Some(Pace { vol, rel, hs, volatile, base, intra, gap })
+    Some(Pace { vol, rel, hs, volatile, base, intra, gap, tod })
 }
 
 /// The stock's annualized volatility now and its relative standard error (see ``pace``).
@@ -909,6 +946,15 @@ impl Pace {
         let want = self.intra * (days.max(0.0) / rp::TRADING_DAYS).sqrt();
         if sd > 0.0 && want > 0.0 { want / sd } else { 1.0 }
     }
+    /// The span's trading time weighted by the pace of the parts of the session it covers (``tod``): the busy open
+    /// and close count for more than a quiet midday; the span's plain ``days`` where either side doesn't split it.
+    pub fn busy_days(&self, s: &hours::Span) -> f64 {
+        let split: f64 = s.slots.iter().sum();
+        if self.tod.len() != s.slots.len() || !(split > 0.0) {
+            return s.days;
+        }
+        s.slots.iter().zip(&self.tod).map(|(d, f)| d * f).sum::<f64>() * s.days / split
+    }
     /// The variance of the gaps across the breaks a span crosses (``hours::Span``), a weekend's ``WEEKEND_GAP``
     /// overnight ones.
     pub fn gap_over(&self, s: &hours::Span) -> f64 {
@@ -918,7 +964,7 @@ impl Pace {
     /// and skewed to the downside at the filtered pace (see ``path``, ``scale``), and across each break between them,
     /// the gap (``gap_over``); no drift (their mean price is the one now).
     pub fn moves(&self, s: &hours::Span, n: usize, seed: u64) -> Vec<f64> {
-        let days = s.days;
+        let days = self.busy_days(s);
         let k = self.scale(days, seed ^ 0x5ca1e);
         let gap = self.gap_over(s).sqrt();
         let mut rng = Rng::new(seed);
@@ -1377,6 +1423,35 @@ mod tests {
         assert!((v[0].0 - 0.3).abs() < 0.01, "{:?}", v);
         assert!((v[1].0 - 0.32).abs() < 0.01, "{:?}", v);
         assert!(v[0].1 > 0.0 && v[0].1 < 0.05);
+    }
+
+    #[test]
+    fn forecasts_follow_the_time_of_days_pace() {
+        // 10 sessions of 5-minute bars, three times as lively in the first hour as later
+        let mut rng = Rng::new(5);
+        let (mut bars, mut p) = (vec![], 100.0);
+        for d in 1..=14u32 {
+            let day = date_ymd(2026, 11, d + 2);
+            if !rp::is_trading_day(day) {
+                continue;
+            }
+            for i in 0..78 {
+                let t = from_ny(day, 9, 30, 0) + Duration::minutes(5 * i);
+                p *= ((if i < 12 { 0.003 } else { 0.001 }) * rng.normal()).exp();
+                bars.push(json!({"t": t.to_rfc3339(), "c": p}));
+            }
+        }
+        let pace = pace(&Value::Array(bars)).unwrap();
+        assert_eq!(pace.tod.len(), hours::TOD_SLOTS);
+        assert!(pace.tod[3] > 3.0 * pace.tod[12], "{:?}", pace.tod);
+        // the same half hour of trading: at the open the forecast is far wider than in the afternoon
+        let at = |h: u32, m: u32| from_ny(date_ymd(2026, 11, 23), h, m, 0);
+        let sd = |a: Ts, b: Ts| { let m = pace.moves(&hours::span(&a, &b), 4000, 3); (m[(0.841 * 4000.0) as usize] - m[(0.159 * 4000.0) as usize]) / 2.0 };
+        let (open, late) = (sd(at(9, 35), at(10, 5)), sd(at(14, 0), at(14, 30)));
+        assert!(open > 2.0 * late, "{} {}", open, late);
+        // a whole session takes the session's whole variance, as without the time of day
+        let whole = hours::span(&at(9, 30), &at(16, 0));
+        assert!((pace.busy_days(&whole) - whole.days).abs() < 0.02, "{}", pace.busy_days(&whole));
     }
 
     #[test]
