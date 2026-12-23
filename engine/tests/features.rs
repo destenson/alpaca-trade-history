@@ -755,3 +755,45 @@ fn money_weighted_return_weights_deposits_by_time_invested() {
     // no flows over no time: nothing to solve
     assert!(mwr_log_growth(&[d("2025-01-01")], &[1000.0], 1000.0).is_none());
 }
+
+#[test]
+fn stock_positions_show_weight_and_pnl_if_filled() {
+    let pos = |sym: &str, qty: i64, px: f64| json!({"symbol": sym, "asset_class": "us_equity", "qty": qty.to_string(), "avg_entry_price": "10",
+        "market_value": (qty as f64 * px).to_string(), "cost_basis": (qty * 10).to_string(), "current_price": px.to_string()});
+    let order = |id: &str, sym: &str, qty: i64, typ: &str| json!({"id": id, "symbol": sym, "qty": qty.to_string(), "filled_qty": "0", "side": "sell", "type": typ,
+        "limit_price": "15", "status": "new", "time_in_force": "gtc", "order_class": "simple", "submitted_at": "2026-11-20T15:00:00Z"});
+    let fill = |sym: &str, qty: i64| json!({"activity_type": "FILL", "id": format!("f{sym}"), "symbol": sym, "side": "buy", "qty": qty.to_string(), "price": "10", "transaction_time": "2026-11-20T15:00:00Z", "order_id": "o1", "type": "fill"});
+    let b = json!({
+        "account": {"equity": "10000"},
+        "activities": [{"activity_type": "CSD", "id": "d1", "date": "2026-11-01", "net_amount": "9000"}, fill("AAA", 100), fill("BBB", 50), fill("CCC", 10)],
+        "positions": [pos("AAA", 100, 12.0), pos("BBB", 50, 9.0), pos("CCC", 10, 11.0)],
+        // AAA's order closes all of it, BBB's only a part, CCC has none
+        "orders": [order("sell-aaa", "AAA", 100, "limit"), order("sell-bbb", "BBB", 20, "limit")],
+        "bars": {}, "option_snapshots": {}, "stock_snapshots": {},
+    });
+    let out = reports(&b, &json!({"benchmarks": []}));
+    let html = out.as_object().unwrap().values().filter_map(|v| v.as_str()).find(|s| s.contains("id=\"t_pos\"")).expect("the positions table");
+    let t = &html[html.find("id=\"t_pos\"").unwrap()..];
+    let t = &t[..t.find("</table>").unwrap()];
+    let text = |s: &str| {
+        let (mut o, mut tag) = (String::new(), false);
+        for ch in s.chars() {
+            match ch { '<' => tag = true, '>' => tag = false, c if !tag => o.push(c), _ => {} }
+        }
+        o.replace("&amp;", "&").trim().to_string()
+    };
+    let heads: Vec<String> = t.split("<th ").skip(1).map(|h| text(&format!("<th {}", h.split("</th>").next().unwrap()))).collect();
+    let at = |n: &str| heads.iter().position(|h| h == n).unwrap_or_else(|| panic!("{n} in {heads:?}"));
+    assert_eq!(at("P&L if filled"), at("P&L at natural") + 1);
+    let cell = |sym: &str, col: &str| {
+        let r = t.split("<tr").find(|r| r.contains(&format!("{sym}<")) || r.contains(&format!(">{sym} "))).unwrap();
+        r.split("<td").nth(at(col) + 1).map(|c| c.to_string()).unwrap()
+    };
+    let shown = |sym: &str, col: &str| text(&format!("<td{}", cell(sym, col)));
+    assert_eq!([shown("AAA", "Weight"), shown("BBB", "Weight"), shown("CCC", "Weight")], ["12.0%", "4.5%", "1.1%"]);
+    assert!(cell("AAA", "Weight").contains("0.12"), "sorted by the number");
+    // 100 × $15 − the $1,000 paid, and it opens that order
+    assert!(shown("AAA", "P&L if filled").contains("500.00"), "{}", shown("AAA", "P&L if filled"));
+    assert!(cell("AAA", "P&L if filled").contains("data-oid=\"sell-aaa\""));
+    assert_eq!([shown("BBB", "P&L if filled"), shown("CCC", "P&L if filled")], ["–", "–"]);
+}

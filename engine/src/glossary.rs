@@ -51,6 +51,7 @@ pub fn tip(label: &str) -> Option<&'static str> {
         "%" => "Unrealized P&L as a percentage of the cost basis.",
         "Price" => "Last price from Alpaca.",
         "Value" => "Current market value. Red for short positions (what it would cost to buy them back).",
+        "Weight" => "Share of the portfolio: current market value as a percentage of the account's equity. Negative for short positions; above 100% in total when the account borrows on margin.",
         "Cost" => "What you paid (red) or received (blue) to open these legs, fees included.",
         "Strategy" => "How legs opened together on one underlying are grouped and named (verticals, condors, …).",
         "DTE" => "Days to expiration (at entry for closed strategies; until expiry for orders).",

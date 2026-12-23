@@ -127,8 +127,7 @@ fn position_close_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[Pendi
     let what = if p.is_option { leg(&p.symbol) } else { format!("{} sh", p.symbol) };
     let mut refs = json!({"basis": jr(basis, 2), "target": jr(upl, 2),
         "label": format!("{} close · {}{} {}", p.underlying, if p.qty > 0.0 { "+" } else { "" }, util::g(p.qty), what)});
-    let exact = orders.iter().find(|o| o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == p.symbol && (o.legs[0].ratio * o.units + p.qty).abs() < 1e-9);
-    let id = match exact {
+    let id = match closing_order_of(p, orders) {
         Some(o) => {
             refs["scale"] = jf(o.units * mult);
             o.id.clone()
@@ -146,6 +145,27 @@ fn position_close_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[Pendi
         }
     };
     Cell::OrderF(upl, id, refs.to_string())
+}
+
+/// A position's P&L if filled cell: the P&L if the open limit order that closes exactly this position fills at
+/// its limit, clicking it opens the popup on that profit; – without such an order.
+fn position_fill_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[PendingOrder]) -> Cell {
+    let Some((o, net)) = closing_order_of(p, orders).and_then(|o| o.net.map(|n| (o, n))) else { return Cell::N };
+    let pnl = -net * o.units * p.multiplier - basis;
+    match position_close_cell(p, basis, orders) {
+        Cell::OrderF(_, id, refs) => {
+            let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
+            v["target"] = Value::Null;
+            v["profit"] = json!(true);
+            Cell::OrderF(pnl, id, v.to_string())
+        }
+        _ => Cell::F(pnl),
+    }
+}
+
+/// The open limit order that closes exactly this position, if there is one.
+fn closing_order_of<'o>(p: &crate::analysis::OpenPos, orders: &'o [PendingOrder]) -> Option<&'o PendingOrder> {
+    orders.iter().find(|o| o.order_type == "limit" && o.legs.len() == 1 && o.legs[0].symbol == p.symbol && (o.legs[0].ratio * o.units + p.qty).abs() < 1e-9)
 }
 
 /// For an order that only closes positions: the cost basis of what it closes and the dollars per point of
@@ -1044,9 +1064,9 @@ impl<'a> Report<'a> {
         let orders = O::parse_orders(&a.bundle.orders);
         let cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Cost basis", "Unrealized", "P&L at natural", "%"];
         let priced: Vec<&str> = self.priced_cols(&["Price", "Value", "Unrealized", "%"]).to_vec();
-        let mk = || {
-            Tbl::new(&cols)
-                .priced(&priced)
+        let mk = |cols: &[&str], priced: &[&str]| {
+            Tbl::new(cols)
+                .priced(priced)
                 .f("Qty", |c| match c {
                     Cell::S(t) => t.clone(),
                     c if c.f().is_nan() => String::new(),
@@ -1059,6 +1079,8 @@ impl<'a> Report<'a> {
                 .f("Cost basis", super::fm(false, 2))
                 .f("Unrealized", super::fm(true, 2))
                 .f("P&L at natural", super::fm(true, 2))
+                .f("P&L if filled", super::fm(true, 2))
+                .f("Weight", super::fp(false, 1))
                 .f("%", super::fp(true, 1))
         };
         let this_year = chrono::Datelike::year(&self.today());
@@ -1092,15 +1114,22 @@ impl<'a> Report<'a> {
                 Cell::F(if b != 0.0 { (x.market_value - b) / b.abs() } else { f64::NAN }),
             ]
         };
-        let mut st = mk();
+        // the stock table's own columns: each position's share of the account's equity (the header's), and what
+        // its open closing order makes if it fills
+        let equity = a.stats.as_ref().map(|s| s.ending_equity).or_else(|| a.bundle.account.as_ref().and_then(|x| crate::jv::ff(x, "equity"))).filter(|e| *e > 0.0).unwrap_or(f64::NAN);
+        let stock_cols = ["Symbol", "Qty", "Avg cost (eff.)", "Broker avg", "Price", "Value", "Weight", "Cost basis", "Unrealized", "P&L at natural", "P&L if filled", "%"];
+        let mut st = mk(&stock_cols, self.priced_cols(&["Price", "Value", "Weight", "Unrealized", "%"]));
         for x in op.iter().filter(|x| !x.is_option) {
-            st.push(row(x));
+            let mut r = row(x);
+            r.insert(9, position_fill_cell(x, basis(x), &orders));
+            r.insert(6, Cell::F(x.market_value / equity));
+            st.push(r);
             st.badge("Symbol", xb[&x.symbol].clone());
         }
         if !st.rows.is_empty() {
             parts.push(format!(
                 "<figure class=\"card wide\"><h3>Open stock positions</h3><p class=\"sub\">Avg cost = fee-inclusive cost basis ÷ quantity from the ledger; “Broker avg” is Alpaca’s figure for comparison. Click Unrealized to close a position at a chosen profit.</p>{}</figure>",
-                table(&st, "t_pos", &["Unrealized", "P&L at natural", "%"])
+                table(&st, "t_pos", &["Unrealized", "P&L at natural", "P&L if filled", "%"])
             ));
         }
         parts.push(self.dividend_card());
@@ -1110,7 +1139,7 @@ impl<'a> Report<'a> {
             by.entry(x.underlying.as_str()).or_default().push(x);
         }
         if !by.is_empty() {
-            let mut ot = mk();
+            let mut ot = mk(&cols, &priced);
             for (und, xs) in &by {
                 let val: f64 = xs.iter().map(|x| x.market_value).sum();
                 let all: Vec<(String, f64)> = xs.iter().map(|x| (x.symbol.clone(), x.qty)).collect();
@@ -1206,7 +1235,7 @@ impl<'a> Report<'a> {
             un.entry(if x.is_option { x.underlying.as_str() } else { x.symbol.as_str() }).or_default().push(x);
         }
         if !un.is_empty() {
-            let mut nt = mk();
+            let mut nt = mk(&cols, &priced);
             let n_pos: usize = un.values().map(|v| v.len()).sum();
             for (und, xs) in &un {
                 let val: f64 = xs.iter().map(|x| x.market_value).sum();
