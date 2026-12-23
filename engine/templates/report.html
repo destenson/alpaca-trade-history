@@ -366,7 +366,7 @@ on(root, 'click', (e) => {
   if (!tr || e.target.closest('button, a, input, select')) return;
   let sel, opt;
   if (tr.closest('#t_strats')) {
-    if (tr.cells[7]?.dataset.v !== 'Open') return;
+    if (tr.cells[8]?.dataset.v !== 'Open') return;
     const und = tr.cells[1]?.dataset.v;
     const card = [...tr.closest('section.tab').querySelectorAll('figure.card')].find((c) => c.querySelector('select.interp') && c.querySelector('h3 a.tk')?.textContent === und);
     if (!card) return;

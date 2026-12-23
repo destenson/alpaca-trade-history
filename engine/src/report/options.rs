@@ -197,7 +197,8 @@ impl<'a> Report<'a> {
         let (reprice_card, underlying_cards) = self.open_options();
         parts.push(reprice_card);
 
-        let mut tb = Tbl::new(&["Opened", "Underlying", "Strategy", "Legs", "DTE (open)", "Net premium", "Max risk", "Outcome", "Days", "P&L", "P&L at natural", "P&L at model", "P&L if filled", "Return on risk"])
+        let mut tb = Tbl::new(&["Opened", "Underlying", "Strategy", "Legs", "Price now", "DTE (open)", "Net premium", "Max risk", "Outcome", "Days", "P&L", "P&L at natural", "P&L at model", "P&L if filled", "Return on risk"])
+            .f("Price now", super::fm(false, 2))
             .f("Net premium", super::fm(true, 2))
             .f("Max risk", super::fm(false, 2))
             .f("Days", super::fnum(1))
@@ -210,6 +211,14 @@ impl<'a> Report<'a> {
             .priced(self.priced_cols(&["P&L", "Return on risk"]));
         let mut rows: Vec<&ComboRow> = c.iter().collect();
         crate::util::sort_by(&mut rows, |x, y| y.open_time.cmp(&x.open_time));
+        // each underlying's current price, as its card below shows it
+        let mut spots: HashMap<&str, f64> = HashMap::new();
+        for r in &rows {
+            spots.entry(r.underlying.as_str()).or_insert_with(|| {
+                let live = self.market().and_then(|m| m.underlyings.get(&r.underlying)).and_then(|u| u.spot).filter(|s| *s != 0.0);
+                live.or_else(|| spot_from(self.a, &r.underlying)).unwrap_or(f64::NAN)
+            });
+        }
         let closers = if self.share { HashMap::new() } else { self.close_targets() };
         // open strategies: the P&L with what they still hold closed at the natural instead of the mid
         let mark: HashMap<&str, f64> = self.a.open_positions.iter().map(|p| (p.symbol.as_str(), p.price)).collect();
@@ -230,7 +239,7 @@ impl<'a> Report<'a> {
         let bands = if self.share { HashMap::new() } else { self.position_bands() };
         for r in rows {
             if let Some(parts) = splits.get(&r.combo_id).filter(|_| r.is_open) {
-                self.push_split_rows(&mut tb, r, parts, &mark, &models, &bands);
+                self.push_split_rows(&mut tb, r, parts, spots[r.underlying.as_str()], &mark, &models, &bands);
                 continue;
             }
             let natural = match held_by.get(&r.combo_id).filter(|_| r.is_open) {
@@ -246,6 +255,7 @@ impl<'a> Report<'a> {
                 Cell::s(&r.underlying),
                 Cell::s(&r.strategy),
                 Cell::s(&r.legs),
+                Cell::F(spots[r.underlying.as_str()]),
                 Cell::I(r.dte),
                 Cell::F(r.net_premium),
                 Cell::F(r.max_risk),
@@ -1250,7 +1260,7 @@ impl<'a> Report<'a> {
     /// Each part shows its own legs' entry premium, risk and P&L; the last part (the legs no order closes, or else
     /// the last order's) also carries what the strategy's already-closed legs made, so the rows add up to the
     /// strategy's own.
-    fn push_split_rows(&self, tb: &mut Tbl, r: &ComboRow, parts: &[IndexMap<String, f64>], mark: &HashMap<&str, f64>, models: &HashMap<String, f64>, bands: &HashMap<String, f64>) {
+    fn push_split_rows(&self, tb: &mut Tbl, r: &ComboRow, parts: &[IndexMap<String, f64>], spot: f64, mark: &HashMap<&str, f64>, models: &HashMap<String, f64>, bands: &HashMap<String, f64>) {
         let a = self.a;
         let Some(c0) = a.ledger.combos.get(r.combo_id.wrapping_sub(1)) else { return };
         // per contract held by the strategy: (qty, cost) of its lots
@@ -1297,6 +1307,7 @@ impl<'a> Report<'a> {
                 Cell::s(&r.underlying),
                 Cell::s(&c.strategy),
                 Cell::s(&legs_txt),
+                Cell::F(spot),
                 Cell::I(exps.iter().min().map(|e| (*e - open_d).num_days()).unwrap_or(r.dte)),
                 Cell::F(cash),
                 Cell::F(mr),
