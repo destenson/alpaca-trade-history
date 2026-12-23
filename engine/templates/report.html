@@ -118,7 +118,7 @@ td .cur { color: var(--muted); margin-right: 0.18em; font-weight: 400; }
   border-radius: 8px; padding: 6px 8px; max-width: 100%; flex: 1 1 auto; }
 .interp-view .tablewrap { max-height: none; margin-bottom: 8px; }
 table[id^="t_read_"] tbody tr { cursor: pointer; }
-#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr, #t_strats tbody tr:has(td[data-v="Open"]) { cursor: pointer; }
+#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr, #t_pos tbody tr, #t_strats tbody tr:has(td[data-v="Open"]) { cursor: pointer; }
 input.rd-on { margin: 0 8px 0 0; vertical-align: -2px; cursor: pointer; }
 .rp-table td, .rp-table th { white-space: nowrap; }
 [data-tip] { text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 3px; }
@@ -360,9 +360,10 @@ on(root, 'click', (e) => {
 });
 // an order's row in the Orders tab tables: pick that order in its underlying's card and scroll to it; an
 // open strategy's row in the Options tab's strategies table: pick it ("One position") in its underlying's
-// card (when the card lists strategies one by one) and scroll to it
+// card (when the card lists strategies one by one) and scroll to it; a stock's row in the Positions tab: pick
+// it in the Stock transactions card and scroll to it
 on(root, 'click', (e) => {
-  const tr = e.target.closest('#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr, #t_strats tbody tr');
+  const tr = e.target.closest('#t_orders tbody tr, #t_payoff tbody tr, #t_fill tbody tr, #t_pos tbody tr, #t_strats tbody tr');
   if (!tr || e.target.closest('button, a, input, select')) return;
   let sel, opt;
   if (tr.closest('#t_strats')) {

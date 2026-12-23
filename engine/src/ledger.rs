@@ -318,6 +318,22 @@ pub struct Lot {
     pub origin: &'static str,
     pub fee_per_unit: f64,
     pub order_key: String,
+    /// index of the event that opened it (see `StockMove`)
+    pub event: usize,
+}
+
+/// What one event did to a stock position: its row in the Positions tab's stock transactions.
+#[derive(Clone, Debug)]
+pub struct StockMove {
+    /// index of the event in `Ledger::events` (a split's first entry)
+    pub event: usize,
+    /// change in shares
+    pub qty: f64,
+    /// what the shares it closed made, fees included; None when it closed none
+    pub realized: Option<f64>,
+    /// shares held after it, and what they cost
+    pub held: f64,
+    pub cost: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -435,6 +451,8 @@ pub struct Ledger {
     pub events: Vec<Event>,
     pub closed: Vec<ClosedTrade>,
     pub open_lots: IndexMap<String, Vec<Lot>>,
+    /// each stock's entries and exits, oldest first
+    pub stock_moves: IndexMap<String, Vec<StockMove>>,
     pub combos: Vec<Combo>, // id = index + 1
     pub warnings: Vec<String>,
     /// what was held at the end of each day that had events (symbol, quantity), for rebuilding daily equity
@@ -526,6 +544,12 @@ impl Book {
         }
         self.lots.get_mut(sym).unwrap()
     }
+    /// The move event `event` made in stock `sym`, `before` it the shares held.
+    fn stock_move(&mut self, sym: &str, event: usize, before: f64, realized: Option<f64>) -> StockMove {
+        let held = self.position(sym);
+        let cost = self.get(sym).iter().map(|l| l.qty * l.price * l.multiplier).sum();
+        StockMove { event, qty: held - before, realized, held, cost }
+    }
     fn position(&mut self, sym: &str) -> f64 {
         self.get(sym).iter().map(|l| l.qty).sum()
     }
@@ -536,11 +560,12 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
     let mut closed: Vec<ClosedTrade> = Vec::new();
     let mut combos: Vec<Combo> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut stock_moves: IndexMap<String, Vec<StockMove>> = IndexMap::new();
     let mut forming: HashMap<String, usize> = HashMap::new();
     let mut order_combo: HashMap<String, usize> = HashMap::new();   // order id -> the strategy its fills opened
     let mut pending: IndexMap<String, Vec<usize>> = IndexMap::new();
 
-    fn flush_split(sym: &str, pending: &mut IndexMap<String, Vec<usize>>, book: &mut Book, events: &[Event], warnings: &mut Vec<String>) {
+    fn flush_split(sym: &str, pending: &mut IndexMap<String, Vec<usize>>, book: &mut Book, events: &[Event], warnings: &mut Vec<String>, moves: &mut IndexMap<String, Vec<StockMove>>) {
         let Some(evs) = pending.shift_remove(sym) else { return };
         if evs.is_empty() {
             return;
@@ -562,6 +587,10 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
         for l in book.get(sym).iter_mut() {
             l.qty *= ratio;
             l.price /= ratio;
+        }
+        if held.abs() > EPS {
+            let m = book.stock_move(sym, evs[0], held, None);
+            moves.entry(sym.to_string()).or_default().push(m);
         }
     }
 
@@ -605,7 +634,7 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
             let keys: Vec<String> = pending.keys().cloned().collect();
             for s in keys {
                 if s != ev.symbol || ev.kind != Kind::Split {
-                    flush_split(&s, &mut pending, &mut book, &events, &mut warnings);
+                    flush_split(&s, &mut pending, &mut book, &events, &mut warnings, &mut stock_moves);
                 }
             }
             daily_qty.insert(pd, holdings(&book));
@@ -660,7 +689,7 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
         let keys: Vec<String> = pending.keys().cloned().collect();
         for s in keys {
             if s != ev.symbol || ev.kind != Kind::Split {
-                flush_split(&s, &mut pending, &mut book, &events, &mut warnings);
+                flush_split(&s, &mut pending, &mut book, &events, &mut warnings, &mut stock_moves);
             }
         }
         if ev.kind == Kind::Split {
@@ -669,6 +698,7 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
         }
         if ev.kind.is_position() {
             let kind: &'static str = ev.kind.name();
+            let (before, n_closed) = (book.position(&ev.symbol), closed.len());
             // close existing opposite lots FIFO
             let mut q = ev.qty;
             {
@@ -769,12 +799,22 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
                     origin: if ev.kind == Kind::Delivery { "assignment" } else { "trade" },
                     fee_per_unit: if ev.qty != 0.0 { ev.fee / ev.qty.abs() } else { 0.0 },
                     order_key: ev.order_id.clone().unwrap_or_else(|| iso_key(&ev.time)),
+                    event: idx,
                 };
                 book.get(&ev.symbol).push_back(lot);
             }
+            if !ev.is_option {
+                let done = &closed[n_closed..];
+                let realized = (!done.is_empty()).then(|| done.iter().map(|c| c.pnl()).sum());
+                let m = book.stock_move(&ev.symbol, idx, before, realized);
+                stock_moves.entry(ev.symbol.clone()).or_default().push(m);
+            }
         } else if ev.kind == Kind::Spin {
-            let lot = Lot { qty: ev.qty, price: ev.price, time: ev.time, multiplier: 1.0, combo_id: None, origin: "spinoff", fee_per_unit: 0.0, order_key: String::new() };
+            let lot = Lot { qty: ev.qty, price: ev.price, time: ev.time, multiplier: 1.0, combo_id: None, origin: "spinoff", fee_per_unit: 0.0, order_key: String::new(), event: idx };
+            let before = book.position(&ev.symbol);
             book.get(&ev.symbol).push_back(lot);
+            let m = book.stock_move(&ev.symbol, idx, before, None);
+            stock_moves.entry(ev.symbol.clone()).or_default().push(m);
             warnings.push(format!(
                 "{} spinoff {} x{} booked at {} (basis not transferred from parent)",
                 ev.ny_date().format("%Y-%m-%d"),
@@ -783,13 +823,16 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
                 g(ev.price)
             ));
         } else if ev.kind == Kind::TransferIn && ev.qty.abs() > EPS {
-            let lot = Lot { qty: ev.qty, price: ev.price, time: ev.time, multiplier: 1.0, combo_id: None, origin: "transfer", fee_per_unit: 0.0, order_key: String::new() };
+            let lot = Lot { qty: ev.qty, price: ev.price, time: ev.time, multiplier: 1.0, combo_id: None, origin: "transfer", fee_per_unit: 0.0, order_key: String::new(), event: idx };
+            let before = book.position(&ev.symbol);
             book.get(&ev.symbol).push_back(lot);
+            let m = book.stock_move(&ev.symbol, idx, before, None);
+            stock_moves.entry(ev.symbol.clone()).or_default().push(m);
         }
     }
     let keys: Vec<String> = pending.keys().cloned().collect();
     for s in keys {
-        flush_split(&s, &mut pending, &mut book, &events, &mut warnings);
+        flush_split(&s, &mut pending, &mut book, &events, &mut warnings, &mut stock_moves);
     }
     if let Some(pd) = cur_day {
         daily_qty.insert(pd, holdings(&book));
@@ -821,7 +864,7 @@ pub fn build_ledger(events: Vec<Event>, combo_window_s: f64) -> Ledger {
     }
     let open_lots: IndexMap<String, Vec<Lot>> =
         book.lots.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k, v.into_iter().collect())).collect();
-    Ledger { events, closed, open_lots, combos, warnings, daily_qty }
+    Ledger { events, closed, open_lots, stock_moves, combos, warnings, daily_qty }
 }
 
 /// datetime.isoformat() of a UTC instant ('2026-01-05T15:00:00+00:00').

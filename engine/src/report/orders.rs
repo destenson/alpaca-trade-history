@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 
-use super::{jf, jr, jraw, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, S};
+use super::{iso, jf, jr, jraw, jvec, leg, lim, pn, slug, spot_from, table, when, Cell, Report, Tbl, GAIN, LOSS, S};
 use crate::analysis::Recon;
+use crate::ledger::Kind;
 use crate::orders::{self as O, PendingOrder};
 use crate::reprice as rp;
 use crate::util::{self, commas, esc, interp, linspace, money, pct, pyfmt_pct};
@@ -1010,6 +1011,136 @@ impl<'a> Report<'a> {
         )
     }
 
+    /// Each open stock position's entries and exits since it was last at zero shares, one stock at a time, and how
+    /// what is left of each entry adds up to the position's unrealized P&L.
+    fn stock_transactions(&self) -> String {
+        struct Row {
+            order: Option<String>,
+            time: crate::util::Ts,
+            action: &'static str,
+            qty: f64,
+            amount: f64, // Σ shares × price
+            realized: Option<f64>,
+            held: f64,
+            cost: f64,
+            left: Option<(f64, f64)>, // shares still held and their cost, for an entry
+        }
+        let a = self.a;
+        let l = &a.ledger;
+        let (mut opts, mut views) = (String::new(), String::new());
+        for p in a.open_positions.iter().filter(|p| !p.is_option) {
+            let Some(moves) = l.stock_moves.get(&p.symbol) else { continue };
+            // the position was opened by the first move after the last one that left no shares, or turned it around
+            let mut from = 0;
+            for (i, m) in moves.iter().enumerate() {
+                if m.held.abs() < 1e-9 {
+                    from = i + 1;
+                } else if (m.held > 0.0) != (m.held - m.qty > 0.0) {
+                    from = i;
+                }
+            }
+            let lots = l.open_lots.get(&p.symbol).map(|v| v.as_slice()).unwrap_or(&[]);
+            let mut rows: Vec<Row> = Vec::new();
+            for m in &moves[from..] {
+                let e = &l.events[m.event];
+                let action = match (e.kind, m.qty > 0.0) {
+                    (Kind::Trade, true) => "buy",
+                    (Kind::Trade, false) => "sell",
+                    (Kind::Delivery, true) => "buy (option delivery)",
+                    (Kind::Delivery, false) => "sell (option delivery)",
+                    (Kind::Split, _) => "split",
+                    (Kind::Spin, _) => "spinoff",
+                    _ => "transfer",
+                };
+                // what an entry still holds: the lots it opened
+                let opened = e.kind != Kind::Split && (m.held > 0.0) == (m.qty > 0.0);
+                let left = opened.then(|| lots.iter().filter(|x| x.event == m.event).fold((0.0, 0.0), |s, x| (s.0 + x.qty, s.1 + x.qty * x.price * x.multiplier)));
+                // an order's partial fills are one row
+                if let Some(r) = rows.last_mut().filter(|r| r.order.is_some() && r.order == e.order_id && r.action == action) {
+                    r.qty += m.qty;
+                    r.amount += m.qty * e.price;
+                    r.realized = match (r.realized, m.realized) {
+                        (Some(x), Some(y)) => Some(x + y),
+                        (x, y) => x.or(y),
+                    };
+                    (r.held, r.cost) = (m.held, m.cost);
+                    r.left = match (r.left, left) {
+                        (Some(x), Some(y)) => Some((x.0 + y.0, x.1 + y.1)),
+                        (x, y) => x.or(y),
+                    };
+                    continue;
+                }
+                rows.push(Row {
+                    order: e.order_id.clone(),
+                    time: e.time,
+                    action,
+                    qty: m.qty,
+                    amount: if e.kind == Kind::Split { f64::NAN } else { m.qty * e.price },
+                    realized: m.realized,
+                    held: m.held,
+                    cost: m.cost,
+                    left,
+                });
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let mut t = Tbl::new(&["Date", "Action", "Qty", "Price (eff.)", "Realized", "Shares held", "Cost basis", "Avg cost (eff.)", "Still held", "Unrealized"])
+                .priced(self.priced_cols(&["Unrealized"]))
+                .f("Qty", super::fg())
+                .f("Price (eff.)", super::fnum(4))
+                .f("Realized", super::fm(true, 2))
+                .f("Shares held", super::fg())
+                .f("Cost basis", super::fm(false, 2))
+                .f("Avg cost (eff.)", super::fnum(4))
+                .f("Still held", |c| if c.f().is_nan() { "–".into() } else { util::g(c.f()) })
+                .f("Unrealized", super::fm(true, 2))
+                .tip("Price (eff.)", "Price per share with fees included.")
+                .tip("Realized", "What the shares this exit closed made against what they cost, oldest shares first, fees included. It is not part of Unrealized.")
+                .tip("Shares held", "Shares held after this transaction.")
+                .tip("Cost basis", "What the shares held after this transaction cost, fees included.")
+                .tip("Avg cost (eff.)", "Cost basis ÷ shares held after this transaction, fees included.")
+                .tip("Still held", "Shares of this entry held now: exits close the oldest shares first. After a split, counted in today's shares.")
+                .tip("Unrealized", "What this entry's shares still held are worth now minus what they cost.");
+            for r in &rows {
+                let left = r.left.filter(|x| x.0.abs() > 1e-9);
+                t.push(vec![
+                    Cell::s(iso(&r.time)),
+                    Cell::s(r.action),
+                    Cell::F(r.qty),
+                    Cell::F(r.amount / r.qty),
+                    Cell::of(r.realized),
+                    Cell::F(r.held),
+                    Cell::F(r.cost),
+                    Cell::F(r.cost / r.held),
+                    Cell::of(r.left.map(|x| x.0)),
+                    Cell::of(left.map(|x| x.0 * p.price * p.multiplier - x.1)),
+                ]);
+            }
+            let n = views.matches("interp-view").count();
+            let basis = a.close_basis(&[(p.symbol.clone(), p.qty)]);
+            let held: f64 = lots.iter().map(|x| x.qty).sum();
+            let note = if (held - p.qty).abs() > 1e-6 {
+                format!("Alpaca lists {} shares, but the downloaded history adds up to {}, so these rows don’t add up to the position’s unrealized P&amp;L.", util::g(p.qty), util::g(held))
+            } else if p.market_value.is_nan() {
+                "Alpaca has no price for this position, so it has no unrealized P&amp;L.".to_string()
+            } else {
+                format!("Unrealized adds up to the position’s: {} share{} at {} = {}, less their cost basis of {}, is {}.", util::g(p.qty), if p.qty.abs() == 1.0 { "" } else { "s" }, util::num(p.price, 4),
+                    money(p.market_value, false, 2), money(basis, false, 2), money(p.market_value - basis, true, 2))
+            };
+            opts.push_str(&format!("<option value=\"tx_{}\" data-o=\"{}\">{}</option>", n, esc(&p.symbol), esc(&p.symbol)));
+            views.push_str(&format!("<div class=\"interp-view\" id=\"tx_{}\"{}>{}<p class=\"note\">{}</p></div>", n, if n == 0 { "" } else { " hidden" },
+                table(&t, &format!("t_tx_{}", n), &["Realized", "Unrealized"]), note));
+        }
+        if views.is_empty() {
+            return String::new();
+        }
+        format!(
+            "<figure class=\"card wide\"><h3>Stock transactions</h3><p class=\"sub\">Every entry and exit since the position was opened, fees included; exits close the oldest shares first.</p><label class=\"pick\">Stock <select class=\"interp\" data-box=\"tx\">{}</select></label><div id=\"tx\">{}</div></figure>",
+            opts, views
+        )
+    }
+
     pub fn positions(&mut self) {
         let a = self.a;
         let op = &a.open_positions;
@@ -1134,10 +1265,11 @@ impl<'a> Report<'a> {
         }
         if !st.rows.is_empty() {
             parts.push(format!(
-                "<figure class=\"card wide\"><h3>Open stock positions</h3><p class=\"sub\">Avg cost = fee-inclusive cost basis ÷ quantity from the ledger; “Broker avg” is Alpaca’s figure for comparison. Click Unrealized to close a position at a chosen profit.</p>{}</figure>",
+                "<figure class=\"card wide\"><h3>Open stock positions</h3><p class=\"sub\">Avg cost = fee-inclusive cost basis ÷ quantity from the ledger; “Broker avg” is Alpaca’s figure for comparison. Click Unrealized to close a position at a chosen profit, or a position’s row to see its transactions below.</p>{}</figure>",
                 table(&st, "t_pos", &["Unrealized", "P&L at natural", "P&L if filled", "%"])
             ));
         }
+        parts.push(self.stock_transactions());
         parts.push(self.dividend_card());
         // options: one collapsible group per underlying, its total first
         let mut by: std::collections::BTreeMap<&str, Vec<&crate::analysis::OpenPos>> = std::collections::BTreeMap::new();

@@ -821,3 +821,52 @@ fn close_popup_carries_the_basis_of_each_smaller_quantity() {
     }
     assert!((got[2] - refs["basis"].as_f64().unwrap()).abs() < 0.006);
 }
+
+#[test]
+fn stock_transactions_add_up_to_the_unrealized_pnl() {
+    let fill = |id: &str, oid: &str, sym: &str, side: &str, qty: f64, px: f64, t: &str| json!({"activity_type": "FILL", "id": id, "symbol": sym, "side": side, "qty": qty.to_string(), "price": px.to_string(), "transaction_time": format!("{t}T15:00:00Z"), "order_id": oid, "type": "fill"});
+    let split = |id: &str, qty: &str| json!({"activity_type": "SPLIT", "id": id, "date": "2026-11-10", "created_at": "2026-11-10T06:00:00Z", "symbol": "BBB", "qty": qty});
+    let b = json!({
+        "activities": [{"activity_type": "CSD", "id": "d1", "date": "2026-10-01", "net_amount": "9000"},
+            // an earlier position, closed in full: left out
+            fill("1", "o1", "AAA", "buy", 5.0, 10.0, "2026-10-02"), fill("2", "o2", "AAA", "sell", 5.0, 11.0, "2026-10-05"),
+            // one order's two partial fills are one row
+            fill("3", "o3", "AAA", "buy", 20.0, 20.0, "2026-10-06"), fill("4", "o3", "AAA", "buy", 40.0, 20.0, "2026-10-06"),
+            fill("5", "o4", "AAA", "buy", 40.0, 22.0, "2026-10-20"), fill("6", "o5", "AAA", "sell", 70.0, 23.0, "2026-11-03"),
+            fill("7", "o6", "BBB", "buy", 10.0, 30.0, "2026-11-02"), split("8", "-10"), split("9", "20"),
+            // sold through zero: the short starts with that sale
+            fill("10", "o7", "CCC", "buy", 10.0, 5.0, "2026-11-02"), fill("11", "o8", "CCC", "sell", 15.0, 6.0, "2026-11-03")],
+        "positions": [
+            {"symbol": "AAA", "asset_class": "us_equity", "qty": "30", "avg_entry_price": "22", "market_value": "735", "cost_basis": "660", "current_price": "24.5"},
+            {"symbol": "BBB", "asset_class": "us_equity", "qty": "20", "avg_entry_price": "15", "market_value": "320", "cost_basis": "300", "current_price": "16"},
+            {"symbol": "CCC", "asset_class": "us_equity", "qty": "-5", "avg_entry_price": "6", "market_value": "-35", "cost_basis": "-30", "current_price": "7"}],
+        "bars": {}, "orders": [], "option_snapshots": {}, "stock_snapshots": {},
+    });
+    let out = reports(&b, &json!({"benchmarks": []}));
+    let html = out["full"].as_str().unwrap();
+    // data-v of every cell, row by row, of a stock's table
+    let rows = |sym: &str| -> Vec<Vec<String>> {
+        let o = &html[..html.find(&format!("data-o=\"{sym}\"")).unwrap()];
+        let n = o[o.rfind("value=\"tx_").unwrap() + 10..].split('"').next().unwrap().to_string();
+        let t = &html[html.find(&format!("id=\"t_tx_{n}\"")).unwrap()..];
+        let t = &t[..t.find("</table>").unwrap()];
+        t.split("<tr>").skip(2).map(|r| r.split("data-v=\"").skip(1).map(|c| c.split('"').next().unwrap().to_string()).collect()).collect()
+    };
+    let col = |r: &[Vec<String>], i: usize| r.iter().map(|x| x[i].clone()).collect::<Vec<_>>();
+    let a = rows("AAA");
+    assert_eq!(col(&a, 1), ["buy", "buy", "sell"]);
+    assert_eq!(col(&a, 2), ["60.0", "40.0", "-70.0"]);
+    assert_eq!(a[2][4], "190.0", "60 × $3 + 10 × $1");
+    assert_eq!(col(&a, 5), ["60.0", "100.0", "30.0"]);
+    assert_eq!(col(&a, 6), ["1200.0", "2080.0", "660.0"]);
+    assert_eq!(col(&a, 8)[..2], ["0.0", "30.0"]);
+    assert_eq!(a[1][9], "75.0", "30 × ($24.50 − $22)");
+    let s = rows("BBB");
+    assert_eq!(col(&s, 1), ["buy", "split"]);
+    assert_eq!([&s[0][8], &s[0][9], &s[1][5], &s[1][7]], ["20.0", "20.0", "20.0", "15.0"]);
+    let c = rows("CCC");
+    assert_eq!(c.len(), 1);
+    assert_eq!([&c[0][2], &c[0][4], &c[0][5], &c[0][8], &c[0][9]], ["-15.0", "10.0", "-5.0", "-5.0", "-5.0"]);
+    // the shared copy lists no positions, so no transactions either
+    assert!(!out["share"].as_str().unwrap().contains("t_tx_"));
+}
