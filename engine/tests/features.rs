@@ -797,3 +797,27 @@ fn stock_positions_show_weight_and_pnl_if_filled() {
     assert!(cell("AAA", "P&L if filled").contains("data-oid=\"sell-aaa\""));
     assert_eq!([shown("BBB", "P&L if filled"), shown("CCC", "P&L if filled")], ["–", "–"]);
 }
+
+#[test]
+fn close_popup_carries_the_basis_of_each_smaller_quantity() {
+    let fill = |id: &str, qty: i64, px: f64, t: &str| json!({"activity_type": "FILL", "id": id, "symbol": "ZZZ270115C00010000", "side": "buy", "qty": qty.to_string(), "price": px.to_string(), "transaction_time": t, "order_id": id, "type": "fill"});
+    let b = json!({
+        "activities": [{"activity_type": "CSD", "id": "d1", "date": "2026-11-01", "net_amount": "5000"},
+            fill("o1", 1, 1.0, "2026-11-18T15:00:00Z"), fill("o2", 2, 3.0, "2026-11-20T15:00:00Z")],
+        "positions": [{"symbol": "ZZZ270115C00010000", "asset_class": "us_option", "qty": "3", "avg_entry_price": "2.333333", "market_value": "1200", "cost_basis": "700", "current_price": "4"}],
+        "bars": {}, "orders": [], "option_snapshots": {}, "stock_snapshots": {},
+    });
+    let a = analyze(&b, &[]);
+    let basis = |q: f64| a.close_basis(&[("ZZZ270115C00010000".to_string(), q)]);
+    let out = reports(&b, &json!({"benchmarks": []}));
+    let html = out.as_object().unwrap().values().filter_map(|v| v.as_str()).find(|s| s.contains("id=\"t_pos_opt\"")).unwrap();
+    let t = &html[html.find("id=\"t_pos_opt\"").unwrap()..];
+    let at = t.find("data-ref=\"").unwrap() + 10;
+    let refs: Value = serde_json::from_str(&t[at..at + t[at..].find('"').unwrap()].replace("&quot;", "\"").replace("&amp;", "&")).unwrap();
+    let got: Vec<f64> = refs["bases"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert_eq!(got.len(), 3);
+    for (i, g) in got.iter().enumerate() {
+        assert!((g - basis(i as f64 + 1.0)).abs() < 0.006, "{got:?}");
+    }
+    assert!((got[2] - refs["basis"].as_f64().unwrap()).abs() < 0.006);
+}

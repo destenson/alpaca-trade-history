@@ -871,7 +871,7 @@ impl<'a> Report<'a> {
                     }
                 }
                 for (l, basis, xs, now, what) in cands {
-                    let (id, _, fill) = closer(&l, basis, f64::NAN, &orders, "0");
+                    let (id, _, fill) = closer(a, &l, basis, f64::NAN, &orders, "0");
                     let Some((pnl, net)) = fill else { continue };
                     if seen.contains(&id) {
                         continue;
@@ -909,7 +909,7 @@ impl<'a> Report<'a> {
                     Cell::F(grp.value),
                     match legs_of(&grp.units).filter(|_| !self.share) {
                         Some(l) => {
-                            let (id, refs, _) = closer(&l, gb, grp.value, &orders, &format!("{}{}", i, j));
+                            let (id, refs, _) = closer(a, &l, gb, grp.value, &orders, &format!("{}{}", i, j));
                             Cell::OrderF(grp.value - gb, id, refs)
                         }
                         None => Cell::F(grp.value - gb),
@@ -918,7 +918,7 @@ impl<'a> Report<'a> {
                     model_cell(model_units(&mprices, und, &grp.units) - gb),
                     // the open order that closes exactly these legs, if it fills at its limit
                     match legs_of(&grp.units).filter(|_| !self.share) {
-                        Some(l) => match closer(&l, gb, f64::NAN, &orders, "0") {
+                        Some(l) => match closer(a, &l, gb, f64::NAN, &orders, "0") {
                             (id, refs, Some((pnl, _))) => {
                                 let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
                                 v["profit"] = json!(true);
@@ -1032,9 +1032,9 @@ impl<'a> Report<'a> {
                 let mut close_cell = Cell::N;
                 let mut unreal_cell = Cell::F(grp.value - gb);
                 if let Some(l) = legs_of(&grp.units).filter(|_| !self.share) {
-                    let (id, refs, fill) = closer(&l, gb, grp.value, &orders, &format!("{}{}", i, k));
+                    let (id, refs, fill) = closer(a, &l, gb, grp.value, &orders, &format!("{}{}", i, k));
                     unreal_cell = Cell::OrderF(grp.value - gb, id, refs);
-                    if let (id, refs, Some((pnl, net))) = (closer(&l, gb, f64::NAN, &orders, "0").0, closer(&l, gb, f64::NAN, &orders, "0").1, fill.or(closer(&l, gb, f64::NAN, &orders, "0").2)) {
+                    if let (id, refs, Some((pnl, net))) = (closer(a, &l, gb, f64::NAN, &orders, "0").0, closer(a, &l, gb, f64::NAN, &orders, "0").1, fill.or(closer(a, &l, gb, f64::NAN, &orders, "0").2)) {
                         let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
                         v["profit"] = json!(true);
                         close_cell = Cell::OrderF(pnl, id, v.to_string());
@@ -1143,7 +1143,7 @@ impl<'a> Report<'a> {
             let value: f64 = lg.iter().map(|x| x.3).sum();
             let qty: Vec<(String, f64)> = lg.iter().map(|x| (x.0.clone(), x.1)).collect();
             let basis = a.close_basis(&qty);
-            let (id, refs, fill) = closer(&qty, basis, value, &orders, &cid.to_string());
+            let (id, refs, fill) = closer(a, &qty, basis, value, &orders, &cid.to_string());
             let if_filled = fill.map(|f| f.0);
             if !id.is_empty() {
                 out.insert(cid, (id, refs.to_string(), if_filled));
@@ -1291,7 +1291,7 @@ impl<'a> Report<'a> {
             let natural = pnl + g.iter().map(|(s, q)| q * (natural_px(a, s, *q) - px(s)) * 100.0).sum::<f64>();
             let model = pnl + g.iter().map(|(s, q)| q * (models.get(s).copied().unwrap_or(f64::NAN) - px(s)) * 100.0).sum::<f64>();
             let qty: Vec<(String, f64)> = g.iter().map(|(s, q)| (s.clone(), *q)).collect();
-            let (id, refs, fill) = if self.share { (String::new(), String::new(), None) } else { closer(&qty, own_cost - extra, value, &orders, &format!("{}{}", r.combo_id, i)) };
+            let (id, refs, fill) = if self.share { (String::new(), String::new(), None) } else { closer(a, &qty, own_cost - extra, value, &orders, &format!("{}{}", r.combo_id, i)) };
             tb.push(vec![
                 Cell::s(iso(&r.open_time)),
                 Cell::s(&r.underlying),
@@ -1348,10 +1348,22 @@ fn strat_pm<'l>(tb: &mut Tbl, bands: &HashMap<String, f64>, legs: impl Iterator<
     }
 }
 
+/// The cost basis of closing only part of `legs` (symbol, signed qty), for the popup's quantity: one per whole
+/// quantity 1..=`units`, the last being `basis`. None when it is the same share of `basis` for every quantity
+/// (stocks, and anything outside a cost group), or for more quantities than a popup needs to carry.
+pub(super) fn partial_bases(a: &crate::analysis::Analysis, legs: &[(String, f64)], basis: f64, units: f64) -> Option<Value> {
+    if !(2.0..=500.0).contains(&units) || units.fract() != 0.0 || legs.iter().any(|x| crate::occ::parse_occ(&x.0).is_none()) {
+        return None;
+    }
+    let of = |q: f64| a.close_basis(&legs.iter().map(|x| (x.0.clone(), x.1 * q / units)).collect::<Vec<_>>());
+    let all = of(units);
+    Some((1..=units as i64).map(|q| jr(basis - all + of(q as f64), 2)).collect())
+}
+
 /// What the change-price popup needs to close `legs` (symbol, signed qty) at a chosen profit against
 /// `basis`: the open limit order that closes exactly these legs (to change it), or a new closing order
 /// ("new:<key>", legs reversed). Also, for an existing order, the P&L if it fills and its net price.
-pub fn closer(legs: &[(String, f64)], basis: f64, value: f64, orders: &[O::PendingOrder], key: &str) -> (String, String, Option<(f64, f64)>) {
+pub fn closer(a: &crate::analysis::Analysis, legs: &[(String, f64)], basis: f64, value: f64, orders: &[O::PendingOrder], key: &str) -> (String, String, Option<(f64, f64)>) {
     let und = crate::occ::underlying_of(&legs[0].0);
     let leg_txt = legs.iter().map(|x| format!("{}{} {}", if x.1 > 0.0 { "+" } else { "" }, util::g(x.1), super::leg(&x.0))).collect::<Vec<_>>().join(", ");
     let exact = orders.iter().find(|o| {
@@ -1362,6 +1374,10 @@ pub fn closer(legs: &[(String, f64)], basis: f64, value: f64, orders: &[O::Pendi
     let mut refs = json!({"basis": jr(basis, 2), "label": format!("{} close · {}", und, leg_txt)});
     if !value.is_nan() {
         refs["target"] = jr(value - basis, 2);
+    }
+    let units = exact.map(|o| o.units).unwrap_or_else(|| legs.iter().map(|x| x.1.abs().round() as u64).fold(0, gcd).max(1) as f64);
+    if let Some(b) = partial_bases(a, legs, basis, units) {
+        refs["bases"] = b;
     }
     let fill = exact.and_then(|o| o.net.map(|n| (-n * o.units * 100.0 - basis, n)));
     let id = match exact {
@@ -1379,7 +1395,7 @@ pub fn closer(legs: &[(String, f64)], basis: f64, value: f64, orders: &[O::Pendi
             if !overlap.is_empty() {
                 refs["overlap"] = json!(overlap.join("; "));
             }
-            let q = legs.iter().map(|x| x.1.abs().round() as u64).fold(0, gcd).max(1) as f64;
+            let q = units;
             refs["scale"] = jf(q * 100.0);
             refs["new"] = json!({"qty": q, "legs": legs.iter().map(|x| json!({
                 "symbol": x.0, "side": if x.1 > 0.0 { "sell" } else { "buy" },

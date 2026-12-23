@@ -118,7 +118,7 @@ fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {
 
 /// A position's unrealized P&L, clickable to close it at a chosen profit: the open single-leg limit order
 /// that closes exactly this position (to change it), or a new closing order ("new:p") for it.
-fn position_close_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[PendingOrder]) -> Cell {
+fn position_close_cell(a: &crate::analysis::Analysis, p: &crate::analysis::OpenPos, basis: f64, orders: &[PendingOrder]) -> Cell {
     let upl = p.market_value - basis;
     if upl.is_nan() || p.qty == 0.0 || p.qty.fract() != 0.0 {
         return Cell::F(upl);
@@ -127,6 +127,9 @@ fn position_close_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[Pendi
     let what = if p.is_option { leg(&p.symbol) } else { format!("{} sh", p.symbol) };
     let mut refs = json!({"basis": jr(basis, 2), "target": jr(upl, 2),
         "label": format!("{} close · {}{} {}", p.underlying, if p.qty > 0.0 { "+" } else { "" }, util::g(p.qty), what)});
+    if let Some(b) = super::options::partial_bases(a, &[(p.symbol.clone(), p.qty)], basis, p.qty.abs()) {
+        refs["bases"] = b;
+    }
     let id = match closing_order_of(p, orders) {
         Some(o) => {
             refs["scale"] = jf(o.units * mult);
@@ -149,10 +152,10 @@ fn position_close_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[Pendi
 
 /// A position's P&L if filled cell: the P&L if the open limit order that closes exactly this position fills at
 /// its limit, clicking it opens the popup on that profit; – without such an order.
-fn position_fill_cell(p: &crate::analysis::OpenPos, basis: f64, orders: &[PendingOrder]) -> Cell {
+fn position_fill_cell(a: &crate::analysis::Analysis, p: &crate::analysis::OpenPos, basis: f64, orders: &[PendingOrder]) -> Cell {
     let Some((o, net)) = closing_order_of(p, orders).and_then(|o| o.net.map(|n| (o, n))) else { return Cell::N };
     let pnl = -net * o.units * p.multiplier - basis;
-    match position_close_cell(p, basis, orders) {
+    match position_close_cell(a, p, basis, orders) {
         Cell::OrderF(_, id, refs) => {
             let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
             v["target"] = Value::Null;
@@ -169,12 +172,15 @@ fn closing_order_of<'o>(p: &crate::analysis::OpenPos, orders: &'o [PendingOrder]
 }
 
 /// For an order that only closes positions: the cost basis of what it closes and the dollars per point of
-/// price (units × multiplier), so the popup can work from a target profit; `profit` opens it on that input.
-fn with_basis(c: Cell, basis: f64, scale: f64, profit: bool) -> Cell {
+/// price (units × multiplier), with the basis of closing less of it (`bases`), so the popup can work from a target profit; `profit` opens it on that input.
+fn with_basis(c: Cell, basis: f64, bases: &Option<Value>, scale: f64, profit: bool) -> Cell {
     match c {
         Cell::Order(t, id, refs) => {
             let mut v: Value = serde_json::from_str(&refs).unwrap_or(json!({}));
             v["basis"] = jr(basis, 2);
+            if let Some(b) = bases {
+                v["bases"] = b.clone();
+            }
             v["scale"] = jf(scale);
             if profit {
                 v["profit"] = json!(true);
@@ -1109,7 +1115,7 @@ impl<'a> Report<'a> {
                 Cell::F(x.price),
                 Cell::F(x.market_value),
                 Cell::F(b),
-                position_close_cell(x, b, &orders),
+                position_close_cell(a, x, b, &orders),
                 Cell::F(nat(x) - b),
                 Cell::F(if b != 0.0 { (x.market_value - b) / b.abs() } else { f64::NAN }),
             ]
@@ -1121,7 +1127,7 @@ impl<'a> Report<'a> {
         let mut st = mk(&stock_cols, self.priced_cols(&["Price", "Value", "Weight", "Unrealized", "%"]));
         for x in op.iter().filter(|x| !x.is_option) {
             let mut r = row(x);
-            r.insert(9, position_fill_cell(x, basis(x), &orders));
+            r.insert(9, position_fill_cell(a, x, basis(x), &orders));
             r.insert(6, Cell::F(x.market_value / equity));
             st.push(r);
             st.badge("Symbol", xb[&x.symbol].clone());
@@ -1149,7 +1155,7 @@ impl<'a> Report<'a> {
                 // the whole underlying's options: close them all at a chosen profit
                 let legs: Vec<(String, f64)> = xs.iter().filter(|x| x.qty.fract() == 0.0).map(|x| (x.symbol.clone(), x.qty)).collect();
                 let tot_upl = if legs.len() == xs.len() && !upl.is_nan() && legs.len() <= 4 {
-                    let (id, refs, _) = super::options::closer(&legs, cost, val, &orders, "1");
+                    let (id, refs, _) = super::options::closer(a, &legs, cost, val, &orders, "1");
                     Cell::OrderF(upl, id, refs)
                 } else {
                     Cell::F(upl)
@@ -1255,7 +1261,7 @@ impl<'a> Report<'a> {
                 }
                 let opts: Vec<(String, f64)> = xs.iter().filter(|x| x.is_option && x.qty.fract() == 0.0).map(|x| (x.symbol.clone(), x.qty)).collect();
                 let tot_upl = if opts.len() == xs.len() && opts.len() <= 4 && !upl.is_nan() {
-                    let (id, refs, _) = super::options::closer(&opts, cost, val, &orders, "2");
+                    let (id, refs, _) = super::options::closer(a, &opts, cost, val, &orders, "2");
                     Cell::OrderF(upl, id, refs)
                 } else {
                     Cell::F(upl)
@@ -1345,7 +1351,8 @@ impl<'a> Report<'a> {
                 Some(n) if all_close && !o.net_is_estimate => -n * units * o.mult() - basis,
                 _ => f64::NAN,
             };
-            let wb = |c: Cell, profit: bool| if pnl.is_nan() { c } else { with_basis(c, basis, units * o.mult(), profit) };
+            let bases = super::options::partial_bases(a, &closed_legs, basis, units);
+            let wb = |c: Cell, profit: bool| if pnl.is_nan() { c } else { with_basis(c, basis, &bases, units * o.mult(), profit) };
             tb.push(vec![
                 Cell::I(k),
                 Cell::s(&o.underlying),

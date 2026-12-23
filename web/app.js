@@ -1909,7 +1909,7 @@ function closeTarget(legs, basis, value, label, extra = {}) {
     (o.legs?.length ? o.legs : [o]).every((l) => legs.some((x) => x.symbol === l.symbol && Math.abs(sz(o, l) + x.qty) < 1e-9)));
   const ref = { basis, label, ...extra };
   if (Number.isFinite(value)) ref.target = value - basis;
-  if (exact) return { id: exact.id, ref: { ...ref, scale: (exact.legs?.length ? +exact.qty : 1) * 100 } };
+  if (exact) return { id: exact.id, ref: { ...ref, scale: +exact.qty * 100 } };
   const g = legs.reduce((a, x) => { let b = Math.round(Math.abs(x.qty)); while (b) [a, b] = [b, a % b]; return a; }, 0) || 1;
   ref.scale = g * 100;
   ref.new = { qty: g, legs: legs.map((x) => ({ symbol: x.symbol, side: x.qty > 0 ? 'sell' : 'buy',
@@ -2569,10 +2569,15 @@ function openOrderDialog(d, place = false) {
   // option order that only opens defaults to DAY; a changed order keeps its own
   const closes = (o.legs?.length ? o.legs : [o]).some((l) => /_to_close$/.test(l.position_intent || ''));
   $('ordTif').value = place ? (closes || !isOpt ? 'gtc' : 'day') : o.time_in_force === 'day' ? 'day' : 'gtc';
-  // shares are editable for a new buy and for an existing stock order (a plan click can prefill N)
-  ordCur.qtyEdit = !!o.buyNew || (!mleg && !isOpt && !o.synthetic && o.type === 'limit' && o.order_class !== 'oco');
+  // the quantity is editable for a new buy, for an existing stock order (a plan click can prefill N), and for an
+  // order that closes a position, new or existing: there it starts at the order's own (all of it) and stops at what is held
+  const closeQty = !!ordCur.closing || (!place && !swapOf && isOpt && num(ref.basis) !== null && closes && o.type === 'limit' && o.order_class !== 'oco');
+  ordCur.qtyMax = closeQty ? heldUnits(o) : null;
+  ordCur.qtyEdit = !!o.buyNew || (closeQty && ordCur.qtyMax >= 1) || (!mleg && !isOpt && !o.synthetic && o.type === 'limit' && o.order_class !== 'oco');
   ordCur.qty0 = qty;
   $('ordQtyRow').hidden = !ordCur.qtyEdit;
+  $('ordQtyRow').firstChild.textContent = !isOpt ? 'Shares' : mleg ? 'Spreads' : 'Contracts';
+  $('ordQty').max = ordCur.qtyMax ? String(ordCur.qtyMax) : '';
   const qPre = Number(ref.qty);
   $('ordQty').value = String(ordCur.qtyEdit && Number.isInteger(qPre) && qPre >= 1 && qPre <= 100000 && !o.buyNew ? qPre : qty);
   ordCur.overlap = o.synthetic && typeof ref.overlap === 'string' ? ref.overlap.slice(0, 300) : '';
@@ -2581,6 +2586,8 @@ function openOrderDialog(d, place = false) {
   // a roll: the open orders closing the contracts it closes (a take-profit's closing order) are cancelled the same way
   ordCur.conflicts = ordCur.closing ? closingConflicts(o) : ordCur.roll ? closingConflicts({ legs: o.legs.filter((l) => /_to_close$/.test(l.position_intent)) }) : [];
   if (ordCur.conflicts.length) ordCur.overlap = '';
+  ordCur.conflictsAll = ordCur.conflicts;
+  if (ordCur.closing) conflictSync();
   $('ordWhat').textContent = `${label} · ${qty} ${mleg ? (qty === 1 ? 'spread' : 'spreads') : !isOpt ? (qty === 1 ? 'share' : 'shares') : (qty === 1 ? 'contract' : 'contracts')} · ${(o.time_in_force || '').toUpperCase()} · ${o.status}` +
     (lastCreds?.env === 'paper' ? ' · paper account' : ' · LIVE account');
   const refs = [[o.synthetic ? null : place ? 'was' : 'now', mleg ? lim : (o.side === 'sell' ? -lim : lim)], ['mid', num(ref.mid)], ['natural', num(ref.natural)], ['est.', num(ref.est)]]
@@ -2615,6 +2622,8 @@ function openOrderDialog(d, place = false) {
   const basis = num(ref.basis), scale = num(ref.scale);
   ordCur.basis = basis !== null && scale > 0 && (!place || o.synthetic) ? basis : null;
   ordCur.scale = scale;
+  ordCur.bases = Array.isArray(ref.bases) && ref.bases.length === qty ? ref.bases : null;
+  ordCur.value = num(ref.target) !== null && basis !== null ? basis + ref.target : null;       // what all of it is worth now
   $('ordProfitRow').hidden = ordCur.basis === null;
   // stock closing orders can carry a stop-loss: an OCO (take-profit limit + stop) — Alpaca has no OCO for options
   const isOco = o.order_class === 'oco';
@@ -2656,6 +2665,37 @@ function openOrderDialog(d, place = false) {
   // "Cancel order…" on an order's payoff card: open straight at the cancel confirmation
   if (ref.kill && !place && !$('ordKill').hidden) { $('ordKill').click(); $('ordKill').focus(); }
 }
+// how many units of order `o` (its quantity) the held positions can close
+function heldUnits(o) {
+  return Math.min(...(o.legs?.length ? o.legs : [o]).map((l) => {
+    const p = lastPositions.find((x) => x.symbol === l.symbol), q = p ? +p.qty : 0;
+    return (l.side === 'sell') === (q > 0) ? Math.floor(Math.abs(q) / (o.legs?.length ? +l.ratio_qty || 1 : 1) + 1e-9) : 0;
+  }));
+}
+// the quantity typed, or the order's own when it isn't editable (or isn't a whole number yet)
+function qtyNow(c) {
+  const q = c.qtyEdit ? Number($('ordQty').value) : c.qty0;
+  return Number.isInteger(q) && q >= 1 ? q : c.qty0;
+}
+// what the typed quantity closes: its cost basis and its dollars per point of price. The engine sends the basis of each
+// smaller quantity of an option position (Analysis::close_basis); without them it works the same way, what stays open
+// counting at its value now; shares cost the same share of the basis each.
+function closingPart(c) {
+  const q = qtyNow(c), f = q / c.qty0, b = c.bases?.[q - 1];
+  const basis = f === 1 ? c.basis : typeof b === 'number' ? b : c.mult === 100 && c.value !== null && f < 1 ? c.basis - (1 - f) * c.value : c.basis * f;
+  return { basis, scale: c.scale * f };
+}
+// the open closing orders the new one must replace: none while the position covers them and the typed quantity together
+function conflictSync() {
+  const c = ordCur, q = qtyNow(c), units = (o, l) => (o.legs?.length ? (+l.ratio_qty || 1) : 1);
+  const fits = (c.order.legs?.length ? c.order.legs : [c.order]).every((l) => {
+    const held = Math.abs(+(lastPositions.find((x) => x.symbol === l.symbol)?.qty || 0));
+    const taken = c.conflictsAll.reduce((t, o) => t + (o.legs?.length ? o.legs : [o]).filter((m) => m.symbol === l.symbol && m.side === l.side)
+      .reduce((u, m) => u + units(o, m) * (+o.qty - (+o.filled_qty || 0)), 0), 0);
+    return taken + units(c.order, l) * q <= held + 1e-9;
+  });
+  c.conflicts = fits ? [] : c.conflictsAll;
+}
 // stop-loss inputs: enabled with the checkbox; the note shows the P&L at the stop against the cost basis
 function slVals() {
   const c = ordCur;
@@ -2670,7 +2710,7 @@ function slSync() {
   let t = '';
   if (on && v?.stop && c.basis !== null) {
     const px = v.limit ?? v.stop, sgn = c.order.side === 'sell' ? 1 : -1;
-    const pnl = sgn * px * c.qty - c.basis;
+    const pnl = sgn * px * qtyNow(c) - closingPart(c).basis;
     t = `At the stop: ${pnl < 0 ? '−' : '+'}${money2(pnl)} vs. cost basis` + (v.limit ? ' (if it fills at the stop limit)' : ' (a stop becomes a market order: it can fill worse in a gap)');
   } else if (on) t = c.isOco ? '' : 'The order becomes an OCO: the take-profit limit above, and a stop-loss; whichever fills first cancels the other.';
   $('ordSlNote').textContent = t; $('ordSlNote').hidden = !t;
@@ -2715,6 +2755,8 @@ function ocoBody(o, tp, sl, tif) {
 }
 // Alpaca can't change a multi-leg order's time in force in place: such a change is a cancel & re-place
 const tifRecreate = (c) => !!c && c.mleg && !c.place && !c.swap && $('ordTif').value !== (c.order.time_in_force === 'day' ? 'day' : 'gtc');
+// a multi-leg order's new quantity goes the same way
+const qtyRecreate = (c) => !!c && c.mleg && c.qtyEdit && !c.place && !c.swap && qtyNow(c) !== c.qty0;
 const ORD_MODE_ACCEPTED = 'This order is "accepted" (held by Alpaca until the market opens), so it can\'t be changed in place: it will be cancelled and placed again at the new price.';
 const ORD_MODE_NO_EXT = 'This order was placed without extended hours, so it only fills in the regular session, and Alpaca can\'t turn them on in place: it will be cancelled and placed again with extended hours at the new price.';
 function setOrdMode() {
@@ -2723,9 +2765,10 @@ function setOrdMode() {
   $('ordKill').textContent = 'Cancel order…'; $('ordKill').disabled = false;
   $('ordGo').disabled = false;
   const tifRe = !ordCur?.recreate0 && tifRecreate(ordCur);
-  $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate || tifRe ? 'Review cancel & re-place' : 'Review change';
-  $('ordMode').textContent = tifRe ? `Alpaca can't change the time in force of a multi-leg order in place: it will be cancelled and placed again as ${$('ordTif').value.toUpperCase()} at the new price.` : ordCur?.noExt ? ORD_MODE_NO_EXT : ORD_MODE_ACCEPTED;
-  $('ordMode').hidden = !(ordCur?.recreate || tifRe) || !!ordCur?.swap;
+  const qtyRe = !ordCur?.recreate0 && qtyRecreate(ordCur);
+  $('ordGo').textContent = ordCur?.place ? 'Review new order' : ordCur?.recreate || tifRe || qtyRe ? 'Review cancel & re-place' : 'Review change';
+  $('ordMode').textContent = tifRe ? `Alpaca can't change the time in force of a multi-leg order in place: it will be cancelled and placed again as ${$('ordTif').value.toUpperCase()} at the new price.` : qtyRe ? 'A multi-leg order\'s quantity is changed by cancelling it and placing it again with the new quantity.' : ordCur?.noExt ? ORD_MODE_NO_EXT : ORD_MODE_ACCEPTED;
+  $('ordMode').hidden = !(ordCur?.recreate || tifRe || qtyRe) || !!ordCur?.swap;
   if (ordCur?.conflicts?.length) {
     $('ordGo').textContent = 'Review cancel & re-place';
     $('ordMode').textContent = `Your open ${ordCur.conflicts.length === 1 ? 'order' : 'orders'} closing these contracts (` +
@@ -2770,7 +2813,7 @@ function newLimit() {
   const r = roundPx(ordCur, v);
   return ordCur.mleg && $('ordSide').value === 'credit' ? -r : r;
 }
-for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { setOrdMode(); $('ordErr').hidden = true; syncProfit(); regtSync(); tpSync(); });
+for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { if (ordCur?.closing) conflictSync(); setOrdMode(); $('ordErr').hidden = true; syncProfit(); slSync(); regtSync(); tpSync(); });
 // A change made once the review is showing counts as reviewed: the review is redone with it (after the
 // typing pauses), so the button stays at Confirm instead of asking for another Review click
 let reReviewTimer = 0;
@@ -2796,7 +2839,8 @@ function syncProfit() {          // price typed: show the profit it gives
   const c = ordCur;
   if (!c || c.basis === null) return;
   const nl = newLimit();
-  $('ordProfit').value = nl === null ? '' : (-signedOf(c, nl) * c.scale - c.basis).toFixed(2);
+  const part = closingPart(c);
+  $('ordProfit').value = nl === null ? '' : (-signedOf(c, nl) * part.scale - part.basis).toFixed(2);
   $('ordProfitNote').textContent = '';
 }
 $('ordProfit').addEventListener('input', () => {      // profit typed: set the price that gives it
@@ -2805,14 +2849,15 @@ $('ordProfit').addEventListener('input', () => {      // profit typed: set the p
   setOrdMode(); $('ordErr').hidden = true;
   const want = Number($('ordProfit').value);
   if ($('ordProfit').value === '' || !Number.isFinite(want)) { $('ordProfitNote').textContent = ''; return; }
-  const net = roundPx(c, -(want + c.basis) / c.scale);      // signed, debit positive
+  const part = closingPart(c);
+  const net = roundPx(c, -(want + part.basis) / part.scale);      // signed, debit positive
   if (!c.mleg && (c.order.side === 'sell' ? net > 0 : net < 0)) {
     $('ordProfitNote').textContent = `needs a ${c.order.side === 'sell' ? 'negative sale' : 'negative'} price: not possible`;
     return;
   }
   $('ordPx').value = fmtPx(c, net);
   $('ordSide').value = net < 0 ? 'credit' : 'debit';
-  const got = -net * c.scale - c.basis;
+  const got = -net * part.scale - part.basis;
   $('ordProfitNote').textContent = `→ ${dc(net, c.mleg)}` + (Math.abs(got - want) >= 0.005 ? ` (profit ${got < 0 ? '−' : ''}${money2(got)} after rounding to the cent)` : '');
   regtSync();
 });
@@ -2870,11 +2915,12 @@ $('ordGo').addEventListener('click', async () => {
   if (c.killing) setOrdMode();             // the cancel confirmation was showing: start this review afresh
   if ($('ordConfirm').hidden) {           // first click: show exactly what will be sent
     c.qtyChanged = false;
-    if (c.qtyEdit) {                      // the share count is editable for a new buy or an existing stock order
+    if (c.qtyEdit) {                      // the quantity is editable: a new buy, an existing stock order, or a closing order
       const q = Number($('ordQty').value);
-      if (!Number.isInteger(q) || q < 1 || q > 100000) { showOrdErr('Enter a whole number of shares.'); return; }
+      if (!Number.isInteger(q) || q < 1 || q > 100000) { showOrdErr(`Enter a whole number of ${c.mult === 1 ? 'shares' : c.mleg ? 'spreads' : 'contracts'}.`); return; }
+      if (c.qtyMax && q > c.qtyMax) { showOrdErr(`You hold ${c.qtyMax}: enter at most that many to close.`); return; }
       c.qty = q;
-      if (c.buyNew) c.order.qty = String(q); else c.qtyChanged = q !== c.qty0;
+      if (c.buyNew || c.closing) c.order.qty = String(q); else c.qtyChanged = q !== c.qty0;
     }
     c.tif = $('ordTif').value;
     c.tifChanged = !c.place && c.tif !== (c.order.time_in_force === 'day' ? 'day' : 'gtc');
@@ -2900,7 +2946,7 @@ $('ordGo').addEventListener('click', async () => {
     c.tpChanged = !!c.tpOk && c.tp !== c.tp0;
     // turning a plain order into an OCO: cancel it and place the OCO (Alpaca can't convert in place)
     c.convert = !!sl && !c.isOco && !c.place;
-    c.recreate = c.recreate0 || c.convert || tifRecreate(c);
+    c.recreate = c.recreate0 || c.convert || tifRecreate(c) || qtyRecreate(c);
     // only the take-profit changed: it is saved in this browser, and nothing is sent to Alpaca
     c.tpOnly = nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged && c.tpChanged;
     if (c.tpOnly) {
@@ -2930,7 +2976,7 @@ $('ordGo').addEventListener('click', async () => {
       }
     }
     // a closing order that would leave a short leg uncovered: Alpaca rejects it, so it is stopped here
-    const unc = c.closing ? uncoveredBy(c.order) : null;
+    const unc = c.closing ? uncoveredBy(c.order) : c.qtyChanged && c.mult === 100 ? uncoveredBy({ ...c.order, qty: String(c.qty) }) : null;
     if (unc?.calls.length) {
       showOrdErr(`This order would leave ${unc.calls.map(occTxt).join(', ')} uncovered: a short call needs a long call on the same underlying expiring the same day or later, or 100 shares, and Alpaca would reject it. Nothing was sent.`);
       return;
@@ -2979,13 +3025,13 @@ $('ordGo').addEventListener('click', async () => {
     const T = c.tif.toUpperCase();
     const tifNote = T === 'DAY' ? ' DAY: cancelled at the end of the session (placed outside market hours, it waits for the next one).'
       : ' GTC: works until filled or cancelled (Alpaca ends it after 90 days).';
-    const qtyChg = c.qtyChanged ? `; shares ${c.qty0} → ${c.qty}` : '';
+    const qtyChg = c.qtyChanged ? `; ${c.mult === 1 ? 'shares' : 'quantity'} ${c.qty0} → ${c.qty}` : '';
     const tifChg = (c.qtyChanged ? qtyChg : '') + (c.tifChanged ? `; time in force ${(c.order.time_in_force || '').toUpperCase()} → ${T}` : '');
     const units = c.mult === 1 ? c.qty + ' sh' : c.qty + ' × 100';
     $('ordConfirm').textContent = (c.buyNew
       ? `Buy ${c.qty} ${c.order.symbol} with a ${T} limit at ${money2(nl)} (about ${money2(nl * c.qty)} if it fills, before fees).` + tifNote
       : c.convert
-      ? `Cancel this order, then place a ${T} OCO for the same ${c.qty} sh: take-profit ${money2(nl)}${slTxt}. ` +
+      ? `Cancel this order, then place a ${T} OCO for ${c.qtyChanged ? '' : 'the same '}${c.qty} sh: take-profit ${money2(nl)}${slTxt}. ` +
         'Two separate steps: if Alpaca rejects the OCO, the original order is placed again.'
       : c.closing && c.conflicts?.length
       ? `Cancel your open ${c.conflicts.length === 1 ? 'order' : 'orders'} (${c.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ')}), ` +
@@ -3014,7 +3060,7 @@ $('ordGo').addEventListener('click', async () => {
       : c.place
       ? `Place a new ${T} order with the same legs and quantity as the cancelled one, at ${dc(nl, c.mleg)} (${units}: ${sideTot} if it fills, before fees).` + tifNote
       : c.recreate
-      ? `Cancel this order, then place the same legs and quantity as a ${T} order${c.noExt && !c.sl ? ' with extended hours' : ''} at the new limit: ${what}. ` +
+      ? `Cancel this order, then place the same legs ${c.qtyChanged ? `with quantity ${c.qty} (was ${c.qty0})` : 'and quantity'} as a ${T} order${c.noExt && !c.sl ? ' with extended hours' : ''} at the new limit: ${what}. ` +
         'Two separate steps: if Alpaca rejects the new order, the original order is placed again at its old price.'
       : `Replace the order's limit ${what}${tifChg}. Alpaca cancels the old order and places the new one at once.`) +
       (c.tp ? ` Take-profit: once it fills, this app places a GTC closing order for what filled at ${c.tp}% of the premium, while it is open on a device signed in to this account.` : c.tpChanged ? ' The take-profit is removed.' : '') + bpNote;
