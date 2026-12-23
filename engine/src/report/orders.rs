@@ -1128,7 +1128,12 @@ impl<'a> Report<'a> {
                 format!("Unrealized adds up to the position’s: {} share{} at {} = {}, less their cost basis of {}, is {}.", util::g(p.qty), if p.qty.abs() == 1.0 { "" } else { "s" }, util::num(p.price, 4),
                     money(p.market_value, false, 2), money(basis, false, 2), money(p.market_value - basis, true, 2))
             };
-            opts.push_str(&format!("<option value=\"tx_{}\" data-o=\"{}\">{}</option>", n, esc(&p.symbol), esc(&p.symbol)));
+            let mut label = format!("{} · {} sh", p.symbol, util::g(p.qty));
+            if !p.market_value.is_nan() {
+                let upl = p.market_value - basis;
+                label.push_str(&format!(" · {} · P&L {}{}", money(p.market_value, false, 2), money(upl, true, 2), if basis != 0.0 { format!(" ({})", pct(upl / basis.abs(), true, 1)) } else { String::new() }));
+            }
+            opts.push_str(&format!("<option value=\"tx_{}\" data-o=\"{}\">{}</option>", n, esc(&p.symbol), esc(&label)));
             views.push_str(&format!("<div class=\"interp-view\" id=\"tx_{}\"{}>{}<p class=\"note\">{}</p></div>", n, if n == 0 { "" } else { " hidden" },
                 table(&t, &format!("t_tx_{}", n), &["Realized", "Unrealized"]), note));
         }

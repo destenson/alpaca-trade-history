@@ -867,6 +867,8 @@ fn stock_transactions_add_up_to_the_unrealized_pnl() {
     let c = rows("CCC");
     assert_eq!(c.len(), 1);
     assert_eq!([&c[0][2], &c[0][4], &c[0][5], &c[0][8], &c[0][9]], ["-15.0", "10.0", "-5.0", "-5.0", "-5.0"]);
+    // the dropdown names each position's size, value and P&L
+    assert!(html.contains("data-o=\"AAA\">AAA · 30 sh · $735.00 · P&amp;L +$75.00 (+11.4%)</option>"));
     // the shared copy lists no positions, so no transactions either
     assert!(!out["share"].as_str().unwrap().contains("t_tx_"));
 }
