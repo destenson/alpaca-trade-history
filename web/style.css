@@ -92,6 +92,9 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 #ordDlg .ordwhat, #ignDlg .ordwhat { margin: 0 0 6px; font-size: 13.5px; }
 #ordDlg .muted, #ignDlg .muted { margin-bottom: 12px; }
 #ordDlg .ordrow, #ignDlg .ordrow { display: flex; gap: 10px; align-items: flex-end; }
+/* the quantity is a narrow field: no spinner arrows over its number */
+#ordQty { appearance: textfield; -moz-appearance: textfield; }
+#ordQty::-webkit-inner-spin-button, #ordQty::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 #ignDlg .ordrow { margin-bottom: 12px; }
 #ignDlg .ordrow label.grow { flex: 1; }
 #ordDlg select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
