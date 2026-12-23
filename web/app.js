@@ -2440,12 +2440,18 @@ async function showRegt(c) {
   $('ordRegT').hidden = !w;
   $('ordRegT').textContent = w || '';
 }
-// Open limit orders (option legs, simple or multi-leg) that close any contract new closing order `o` closes
+// Open limit orders (stock, option or multi-leg) that close any shares or contract new closing order `o` closes
 function closingConflicts(o) {
   const mine = o.legs?.length ? o.legs : [o];
   const live = (x) => !['canceled', 'filled', 'expired', 'rejected', 'done_for_day', 'replaced', 'pending_cancel'].includes(x.status);
   return lastOrders.filter((x) => live(x) && x.type === 'limit' && x.limit_price != null && (x.order_class === 'mleg' || x.order_class === 'simple' || !x.order_class) &&
-    (x.legs?.length ? x.legs : [x]).some((l) => OCC.test(l.symbol || '') && mine.some((m) => m.symbol === l.symbol && m.side === l.side)));
+    (x.legs?.length ? x.legs : [x]).some((l) => l.symbol && mine.some((m) => m.symbol === l.symbol && m.side === l.side)));
+}
+// Every open order closing what new closing order `o` closes, the kinds the popup can't cancel and place again (a stop,
+// an OCO) too: they reserve shares and contracts at Alpaca just the same
+function closingOrders(o) {
+  const mine = o.legs?.length ? o.legs : [o];
+  return lastOrders.filter((x) => (x.order_class === 'mleg' && x.legs?.length ? x.legs : [x]).some((l) => mine.some((m) => m.symbol === l.symbol && m.side === l.side)));
 }
 const occTxt = (sym) => { const m = OCC.exec(sym || ''); return m ? `${m[1]} ${m[2].slice(2, 4)}/${m[2].slice(4, 6)} ${+m[4] / 1000}${m[3]}` : sym; };
 // What a closing order would leave uncovered once it fills: each short call needs a long call on the same
@@ -2488,6 +2494,10 @@ function uncoveredBy(o) {
 // An order that closes (sells or buys back) a position: Alpaca keeps those contracts or shares reserved for
 // it until its cancel completes, so a new order closing them is refused while the cancel is pending
 const holdsQty = (o) => (o.legs?.length ? o.legs : [o]).some((l) => /_to_close$/.test(l.position_intent || '') || (!OCC.test(l.symbol || '') && l.side === 'sell'));
+// Whether Alpaca holds the cancel of an order closing a position until the open: outside the regular session, unless it
+// is a stock order while a stock session trades (pre-market, after hours, overnight), which cancels right away
+const cancelHeld = (o) => (o.legs?.length ? o.legs : [o]).some((l) => OCC.test(l.symbol || '')) || !stockLive(Date.now());
+const reservedTxt = (os) => (os.every((o) => !o.legs?.length && !OCC.test(o.symbol || '')) ? 'shares' : 'contracts');
 // Contracts the cancelled closing orders close that the new one doesn't: left with no closing order
 function leftOpen(c) {
   const n = new Map();
@@ -2586,14 +2596,18 @@ function openOrderDialog(d, place = false) {
   // that has a closing order for all of it): those are cancelled in the same step and this one placed
   // a roll: the open orders closing the contracts it closes (a take-profit's closing order) are cancelled the same way
   ordCur.conflicts = ordCur.closing ? closingConflicts(o) : ordCur.roll ? closingConflicts({ legs: o.legs.filter((l) => /_to_close$/.test(l.position_intent)) }) : [];
-  if (ordCur.conflicts.length) ordCur.overlap = '';
   ordCur.conflictsAll = ordCur.conflicts;
+  ordCur.closingAll = ordCur.closing ? closingOrders(o) : [];
+  // the warning stays for orders the popup can't cancel and place again
+  ordCur.overlapAll = !ordCur.conflicts.length || ordCur.closingAll.length > ordCur.conflicts.length ? ordCur.overlap : '';
+  ordCur.overlap = ordCur.overlapAll;
   if (ordCur.closing) conflictSync();
   $('ordWhat').textContent = `${label} · ${qty} ${mleg ? (qty === 1 ? 'spread' : 'spreads') : !isOpt ? (qty === 1 ? 'share' : 'shares') : (qty === 1 ? 'contract' : 'contracts')} · ${(o.time_in_force || '').toUpperCase()} · ${o.status}` +
     (lastCreds?.env === 'paper' ? ' · paper account' : ' · LIVE account');
   const refs = [[o.synthetic ? null : place ? 'was' : 'now', mleg ? lim : (o.side === 'sell' ? -lim : lim)], ['mid', num(ref.mid)], ['natural', num(ref.natural)], ['est.', num(ref.est)]]
     .filter(([k, v]) => k !== null && v !== null).map(([k, v]) => `${k} ${dc(v, true)}`);
-  $('ordRefs').textContent = refs.join(' · ');
+  ordCur.refsText = refs.join(' · ');
+  $('ordRefs').textContent = ordCur.refsText;
   // an order that opens contracts expiring today or on the next trading day: say so, loudly
   {
     const x = expWarning(o);
@@ -2610,10 +2624,7 @@ function openOrderDialog(d, place = false) {
   $('ordSideL').hidden = !mleg;
   $('ordPx').previousSibling.textContent = mleg ? 'New limit (per spread)' : `New limit (per contract, ${o.side === 'sell' ? 'sell' : 'buy'})`;
   setOrdMode();
-  if (ordCur.overlap) {     // kept in the reference line so it stays visible while typing
-    $('ordRefs').textContent = `⚠ Already being closed by another open order: ${ordCur.overlap}. Alpaca may refuse a second ` +
-      'closing order for the same contracts; change or cancel that one instead (Positions tab).';
-  }
+  showOverlap(ordCur);
   if (NOT_REPLACEABLE[o.status] && !ordCur.recreate && !place) {
     $('ordErr').textContent = `Alpaca can't change an order while it is ${NOT_REPLACEABLE[o.status]}. Try again in a moment.`;
     $('ordErr').hidden = false;
@@ -2686,16 +2697,22 @@ function closingPart(c) {
   const basis = f === 1 ? c.basis : typeof b === 'number' ? b : c.mult === 100 && c.value !== null && f < 1 ? c.basis - (1 - f) * c.value : c.basis * f;
   return { basis, scale: c.scale * f };
 }
+// orders already closing the position: kept in the reference line so the warning stays visible while typing
+function showOverlap(c) {
+  $('ordRefs').textContent = !c.overlap ? c.refsText : `⚠ Already being closed by another open order: ${c.overlap}. Alpaca may refuse a second ` +
+    `closing order for the same ${c.mult === 1 ? 'shares' : 'contracts'}; change or cancel that one instead (Positions tab).`;
+}
 // the open closing orders the new one must replace: none while the position covers them and the typed quantity together
 function conflictSync() {
   const c = ordCur, q = qtyNow(c), units = (o, l) => (o.legs?.length ? (+l.ratio_qty || 1) : 1);
   const fits = (c.order.legs?.length ? c.order.legs : [c.order]).every((l) => {
     const held = Math.abs(+(lastPositions.find((x) => x.symbol === l.symbol)?.qty || 0));
-    const taken = c.conflictsAll.reduce((t, o) => t + (o.legs?.length ? o.legs : [o]).filter((m) => m.symbol === l.symbol && m.side === l.side)
+    const taken = c.closingAll.reduce((t, o) => t + (o.order_class === 'mleg' && o.legs?.length ? o.legs : [o]).filter((m) => m.symbol === l.symbol && m.side === l.side)
       .reduce((u, m) => u + units(o, m) * (+o.qty - (+o.filled_qty || 0)), 0), 0);
     return taken + units(c.order, l) * q <= held + 1e-9;
   });
   c.conflicts = fits ? [] : c.conflictsAll;
+  c.overlap = fits ? '' : c.overlapAll;
 }
 // stop-loss inputs: enabled with the checkbox; the note shows the P&L at the stop against the cost basis
 function slVals() {
@@ -2772,7 +2789,7 @@ function setOrdMode() {
   $('ordMode').hidden = !(ordCur?.recreate || tifRe || qtyRe) || !!ordCur?.swap;
   if (ordCur?.conflicts?.length) {
     $('ordGo').textContent = 'Review cancel & re-place';
-    $('ordMode').textContent = `Your open ${ordCur.conflicts.length === 1 ? 'order' : 'orders'} closing these contracts (` +
+    $('ordMode').textContent = `Your open ${ordCur.conflicts.length === 1 ? 'order' : 'orders'} closing these ${reservedTxt(ordCur.conflicts)} (` +
       ordCur.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ') +
       `) will be cancelled and ${ordCur.roll ? 'the roll' : 'this closing order'} placed instead.`;
     $('ordMode').hidden = false;
@@ -2814,7 +2831,7 @@ function newLimit() {
   const r = roundPx(ordCur, v);
   return ordCur.mleg && $('ordSide').value === 'credit' ? -r : r;
 }
-for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { if (ordCur?.closing) conflictSync(); setOrdMode(); $('ordErr').hidden = true; syncProfit(); slSync(); regtSync(); tpSync(); });
+for (const id of ['ordPx', 'ordSide', 'ordQty', 'ordTif']) $(id).addEventListener('input', () => { if (ordCur?.closing) { conflictSync(); showOverlap(ordCur); } setOrdMode(); $('ordErr').hidden = true; syncProfit(); slSync(); regtSync(); tpSync(); });
 // A change made once the review is showing counts as reviewed: the review is redone with it (after the
 // typing pauses), so the button stays at Confirm instead of asking for another Review click
 let reReviewTimer = 0;
@@ -2970,9 +2987,9 @@ $('ordGo').addEventListener('click', async () => {
       let closed = false;
       try { closed = (await new Alpaca(lastCreds).clock())?.is_open === false; } catch (_) { /* unknown: let Alpaca decide */ }
       // a stock order without extended hours isn't at an exchange outside the regular session: its cancel is immediate
-      const atExchange = kill.filter((x) => holdsQty(x) && x.status !== 'accepted' && !(x === c.order && c.noExt));
+      const atExchange = kill.filter((x) => holdsQty(x) && x.status !== 'accepted' && !(x === c.order && c.noExt) && cancelHeld(x));
       if (closed && atExchange.length) {
-        showOrdErr(`The market is closed, and Alpaca holds the cancel of ${atExchange.length === 1 ? 'an order' : 'orders'} already at the exchange (${atExchange.map((x) => legText(x)).join('; ')}) until the open, keeping ${atExchange.length === 1 ? 'its' : 'their'} contracts reserved, so it would refuse the new order. Try again once the market opens. Nothing was sent.`);
+        showOrdErr(`The market is closed, and Alpaca holds the cancel of ${atExchange.length === 1 ? 'an order' : 'orders'} already at the exchange (${atExchange.map((x) => legText(x)).join('; ')}) until the open, keeping ${atExchange.length === 1 ? 'its' : 'their'} ${reservedTxt(atExchange)} reserved, so it would refuse the new order. Try again once the market opens. Nothing was sent.`);
         return;
       }
     }
@@ -3184,7 +3201,8 @@ $('ordGo').addEventListener('click', async () => {
   // Outside market hours Alpaca holds the cancel ("pending_cancel") until the open: the order can't fill
   // meanwhile, so the new order is placed right away and queues for the open.
   let st = '', closedMkt = false;
-  try { closedMkt = (await api.clock())?.is_open === false; } catch (_) { /* unknown: wait for the cancel */ }
+  const killedOrders = c.conflicts?.length ? c.conflicts : [c.swap || c.order];
+  try { closedMkt = (await api.clock())?.is_open === false && killedOrders.some(cancelHeld); } catch (_) { /* unknown: wait for the cancel */ }
   const sts = [];
   for (let k = 0, t0 = Date.now(); k < killed.length; k++) {
     for (let i = 0; Date.now() - t0 < 120e3; i++) {
@@ -3198,7 +3216,7 @@ $('ordGo').addEventListener('click', async () => {
   }
   // the worst outcome decides: a fill, then a cancel not yet confirmed, then pending until the open
   // a pending cancel of an order that closes a position keeps its contracts reserved: no new order can close them
-  const holding = (c.conflicts?.length ? c.conflicts : [c.swap || c.order]).some(holdsQty);
+  const holding = killedOrders.some(holdsQty);
   const okSt = (x) => x === 'canceled' || x === 'expired' || x === 'rejected' || (x === 'pending_cancel' && closedMkt && !holding);
   st = sts.find((x) => x === 'filled') ?? sts.find((x) => !okSt(x)) ?? sts.find((x) => x === 'pending_cancel') ?? sts[0] ?? '';
   if (killRefused && st !== 'filled' && okSt(st)) {     // one of several couldn't be cancelled: put the others back
@@ -3213,7 +3231,7 @@ $('ordGo').addEventListener('click', async () => {
   }
   if (st === 'filled') { await afterOrderChange(`· ${c.und} order filled before it could be cancelled; nothing new was placed`, true); return; }
   if (st === 'pending_cancel' && closedMkt && holding) {
-    await stuck(`Alpaca accepted the cancel but holds it until the market opens, and keeps the contracts reserved for the old order until then, so the new order couldn't be placed. The old order won't fill meanwhile; once the market opens it is cancelled, and you can place the new one then.`);
+    await stuck(`Alpaca accepted the cancel but holds it until the market opens, and keeps the ${reservedTxt(killedOrders)} reserved for the old order until then, so the new order couldn't be placed. The old order won't fill meanwhile; once the market opens it is cancelled, and you can place the new one then.`);
     return;
   }
   if (!okSt(st)) {
