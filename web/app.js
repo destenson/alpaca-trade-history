@@ -8,6 +8,7 @@ import * as stream from './stream.js';
 import { BENCHMARKS } from './benchmarks.js';
 import { initBacktest } from './backtest.js';
 import { qrSvg } from './qr.js';
+import './bugreport.js';
 import { nyDay as nyDayOf, nyMin as nyMinOf, nyAt, regularOpen, stockLive, inRegularHours, justClosed, optionsOpen, nextOptionsOpen, REGULAR_CLOSE, SIP_DELAY_MS, latestSessionOpen } from './hours.js';
 
 const STORE_KEY = 'alpaca-analyzer.credentials.v1';
@@ -1326,9 +1327,9 @@ async function checkForUpdate() {
   if (st.querySelector('.linkbtn')) return true;       // already offered
   st.classList.remove('err');
   if (!$('lock').hidden) {              // kept unlocked: the reload reopens the report by itself
-    // never while the reader is busy: an order popup open, or re-pricing edits; reload once they're done
-    if ($('ordDlg').open || rpEdited()) {
-      st.textContent = '· A new version is live: it loads when you close the order popup.';
+    // never while the reader is busy: an order or bug report popup open, or re-pricing edits; reload once they're done
+    if ($('ordDlg').open || $('repDlg').open || rpEdited()) {
+      st.textContent = `· A new version is live: it loads when you close the ${$('repDlg').open ? 'bug report' : 'order'} popup.`;
       reloadWhenIdle = true;
       return true;
     }
@@ -2892,8 +2893,8 @@ $('ordKill').addEventListener('click', async () => {
   await afterOrderChange(st === 'canceled' ? `· ${c.und} order cancelled` : `· ${c.und} cancel requested (status ${st || 'unknown'})`, st !== 'canceled');
 });
 $('ordCancel').addEventListener('click', () => $('ordDlg').close());
-$('ordDlg').addEventListener('close', () => {
-  if (reloadWhenIdle && !rpEdited()) setTimeout(() => { if (!$('ordDlg').open) checkForUpdate(); }, 1500);
+for (const id of ['ordDlg', 'repDlg']) $(id).addEventListener('close', () => {
+  if (reloadWhenIdle && !rpEdited()) setTimeout(() => { if (!$('ordDlg').open && !$('repDlg').open) checkForUpdate(); }, 1500);
 });
 async function afterOrderChange(msg, err) {
   $('ordDlg').close();

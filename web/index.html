@@ -293,6 +293,25 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <button type="button" id="ignGo" class="primary">Apply</button>
   </div>
 </dialog>
+<!-- the bug report popup (bugreport.js), and the outline of what it is about -->
+<dialog id="repDlg" aria-labelledby="repTitle">
+  <h3 id="repTitle">Report a bug or request a feature</h3>
+  <p class="ordwhat"><b id="repWhat"></b></p>
+  <fieldset class="seg" aria-label="Kind">
+    <label><input type="radio" name="repKind" value="bug" checked> Bug</label>
+    <label><input type="radio" name="repKind" value="feature"> Feature request</label>
+  </fieldset>
+  <div class="ordrow"><label class="grow">Note<textarea id="repNote" rows="3" placeholder="What's wrong, or what should it do?"></textarea></label></div>
+  <div class="ordrow"><label class="grow">Report text (edit anything before you send it)<textarea id="repText" rows="9" spellcheck="false"></textarea></label></div>
+  <p class="muted">GitHub issues on this repo are public.</p>
+  <div class="ordbtns">
+    <button type="button" id="repClose" class="ghost">Close</button>
+    <span class="grow"></span>
+    <a id="repGh" class="ghost" target="_blank" rel="noopener">Open GitHub issue</a>
+    <button type="button" id="repCopy" class="primary">Copy report</button>
+  </div>
+</dialog>
+<div id="repRing" popover="manual"></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -85,34 +85,46 @@ main:has(#result:not([hidden])) { padding-left: 0; padding-right: 0; }
 .updnote { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
 
 /* change an order's limit price */
-#ordDlg, #ignDlg { width: min(460px, calc(100vw - 32px)); border: 1px solid var(--ring); border-radius: 12px; padding: 18px 20px;
+#ordDlg, #ignDlg, #repDlg { width: min(460px, calc(100vw - 32px)); border: 1px solid var(--ring); border-radius: 12px; padding: 18px 20px;
   background: var(--surface); color: var(--ink); box-shadow: 0 12px 40px rgba(0,0,0,.3); }
-#ordDlg::backdrop, #ignDlg::backdrop { background: rgba(0,0,0,.35); }
-#ordDlg h3, #ignDlg h3 { margin: 0 0 8px; font-size: 16px; }
-#ordDlg .ordwhat, #ignDlg .ordwhat { margin: 0 0 6px; font-size: 13.5px; }
-#ordDlg .muted, #ignDlg .muted { margin-bottom: 12px; }
-#ordDlg .ordrow, #ignDlg .ordrow { display: flex; gap: 10px; align-items: flex-end; }
+#ordDlg::backdrop, #ignDlg::backdrop, #repDlg::backdrop { background: rgba(0,0,0,.35); }
+#ordDlg h3, #ignDlg h3, #repDlg h3 { margin: 0 0 8px; font-size: 16px; }
+#ordDlg .ordwhat, #ignDlg .ordwhat, #repDlg .ordwhat { margin: 0 0 6px; font-size: 13.5px; }
+#ordDlg .muted, #ignDlg .muted, #repDlg .muted { margin-bottom: 12px; }
+#ordDlg .ordrow, #ignDlg .ordrow, #repDlg .ordrow { display: flex; gap: 10px; align-items: flex-end; }
 /* the quantity is a narrow field: no spinner arrows over its number */
 #ordQty { appearance: textfield; -moz-appearance: textfield; }
 #ordQty::-webkit-inner-spin-button, #ordQty::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-#ignDlg .ordrow { margin-bottom: 12px; }
-#ignDlg .ordrow label.grow { flex: 1; }
+#ignDlg .ordrow, #repDlg .ordrow { margin-bottom: 12px; }
+#ignDlg .ordrow label.grow, #repDlg .ordrow label.grow { flex: 1; }
 #ordDlg select { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
   border-radius: 8px; padding: 8px 10px; }
 #ordDlg .ordconfirm { margin: 14px 0 0; padding: 10px 12px; border-radius: 8px; font-size: 13.5px;
   background: color-mix(in srgb, var(--accent) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); }
-#ordDlg .ordbtns, #ignDlg .ordbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+#ordDlg .ordbtns, #ignDlg .ordbtns, #repDlg .ordbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 /* the Ignore popup's lists: scroll within the popup */
 #ignDlg .ignlist { max-height: 30vh; overflow: auto; display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; }
 /* the Ignore popup fits the window: its lists shrink to make room, and only they scroll */
 #ignDlg[open] { display: flex; flex-direction: column; max-height: calc(100vh - 32px); overflow: hidden; box-sizing: border-box; }
 #ignDlg[open] > * { flex: none; }
 #ignDlg[open] > .ignlist { flex: 0 1 auto; min-height: 52px; }
+/* the bug report popup (bugreport.js): its fields look like the inputs, and its link like the button beside it */
+#repDlg textarea { font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--axis);
+  border-radius: 8px; padding: 8px 10px; width: 100%; resize: vertical; }
+#repDlg #repText { font-size: 12.5px; }
+#repDlg :is(textarea, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#repDlg .seg { margin-bottom: 12px; }
+#repDlg .ordwhat { overflow-wrap: anywhere; }
+#repDlg .ordbtns { flex-wrap: wrap; }
+#repDlg a.ghost { font-size: 13.5px; border-radius: 8px; padding: 8px 14px; color: var(--ink); border: 1px solid var(--axis); text-decoration: none; }
+/* what a Ctrl+click would report, outlined while Ctrl is held and while the popup is open */
+#repRing { position: fixed; inset: auto; margin: 0; padding: 0; overflow: hidden; pointer-events: none; border: 2px solid var(--accent);
+  border-radius: 6px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .cancelled { margin: 16px 0 0; font-size: 13.5px; }
 .cancelled h3 { font-size: 14px; margin: 0 0 6px; }
 .cancelled ul { margin: 0; padding-left: 20px; }
 .cancelled li { margin: 3px 0; }
-#ordDlg .ordbtns .grow, #ignDlg .ordbtns .grow { flex: 1; }
+#ordDlg .ordbtns .grow, #ignDlg .ordbtns .grow, #repDlg .ordbtns .grow { flex: 1; }
 #ordDlg button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
 #ordDlg #ordProfitRow { margin-top: 10px; }
 #ordDlg #ordProfitNote { padding-bottom: 9px; }

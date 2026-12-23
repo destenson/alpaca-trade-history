@@ -13,6 +13,7 @@
 - `stream.js` — Alpaca's websocket streams (order events, stock prints, option quotes), held by one tab per account and shared with the others; what it receives goes into `data.js`'s cache.
 - `benchmarks.js` — the default benchmarks (the only place they are written; the engine compiles it in, so keep it one array of quoted symbols).
 - `qr.js` — QR codes drawn in the page (Overview's "Open on another device" card), so a code carrying the keys is never sent to a QR service.
+- `bugreport.js` — the bug report popup (Ctrl+click or Ctrl+B): names the spot picked and writes the report's text. It leaves numbers out, because a GitHub issue is public.
 - `payoff.js` — the payoff chart drawing, shared with the report because the engine compiles this file in.
 - `style.css` — theme tokens and layout.
 - `engine-worker.js` — starts the engine in a worker, so a run never blocks scrolling.

@@ -205,6 +205,10 @@ analysis engine in `engine/`, written in Rust and compiled to WebAssembly (about
   fills would leave a symbol's net position different from what the account holds, a red warning names it with
   its position before and after. Search and From/To dates narrow the fills list. The list is saved in this
   browser.
+* **Bug reports and feature requests**: Ctrl+click anything on the page, or point at it and press Ctrl+B, for a
+  popup that names it, takes a note, and shows the report's text to edit. Copy report puts it on the clipboard;
+  Open GitHub issue opens it as a new issue on this repository, which is public, for you to submit. Table and
+  tile values are left out.
 * **Reconciliation**: the ledger's open quantities are compared to Alpaca's positions; any mismatch
   (e.g. history that starts mid-position) is listed on the notes tab.
 
