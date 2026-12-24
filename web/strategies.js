@@ -2263,8 +2263,6 @@ export function initStrategies(loadScript, acct) {
     editingBanner();
     renderOrders(false); renderPositions(false);
     update();
-    // the builder is far below the positions list: Roll… brings it into view, where the roll is set up
-    if (mode === 'roll') $('sEditing').scrollIntoView({ block: 'center' });
     const exps = [...$('sExp').options].map((o) => o.value), next = exps[exps.indexOf(exp) + 1];
     if (mode === 'roll' && exps.includes(exp) && next) { st.exp = next; $('sExp').value = next; await loadExp(false); }
   }
