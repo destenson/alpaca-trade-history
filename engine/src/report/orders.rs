@@ -106,7 +106,7 @@ fn order_actions(o: &PendingOrder) -> String {
         esc(&id), esc(&refs), explore)
 }
 
-fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {
+pub(super) fn order_cell(o: &PendingOrder, text: String, prefill: Option<f64>) -> Cell {
     if o.id.is_empty() || o.net_is_estimate || o.net.is_none() || text == "–" {
         return Cell::s(text);
     }

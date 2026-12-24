@@ -206,7 +206,8 @@ impl<'a> Report<'a> {
             .f("P&L at natural", super::fm(true, 2))
             .f("P&L at model", super::fm(true, 2))
             .tip("Days", "Calendar days held: from opening to closing, or to now while still open.")
-            .f("P&L if filled", super::fm(true, 2))
+            // a roll order's cell is its text ("roll at" its limit), not a number
+            .f("P&L if filled", { let m = super::fm(true, 2); move |c: &Cell| match c { Cell::Order(t, _, _) => t.clone(), _ => m(c) } })
             .f("Return on risk", super::fp(true, 0))
             .priced(self.priced_cols(&["P&L", "Return on risk"]));
         let mut rows: Vec<&ComboRow> = c.iter().collect();
@@ -237,6 +238,7 @@ impl<'a> Report<'a> {
         }
         let splits = self.closer_splits();
         let bands = if self.share { HashMap::new() } else { self.position_bands() };
+        let pending = if self.share { vec![] } else { O::parse_orders(&self.a.bundle.orders) };
         for r in rows {
             if let Some(parts) = splits.get(&r.combo_id).filter(|_| r.is_open) {
                 self.push_split_rows(&mut tb, r, parts, spots[r.underlying.as_str()], &mark, &models, &bands);
@@ -278,7 +280,11 @@ impl<'a> Report<'a> {
                         v["profit"] = json!(true);
                         Cell::OrderF(*f, id.clone(), v.to_string())
                     }
-                    _ => Cell::N,
+                    // no order closes just these legs, but a roll does: its limit, opening the order popup to change it
+                    _ => match held_by.get(&r.combo_id).filter(|_| r.is_open).and_then(|h| roll_order_of(h, &pending)) {
+                        Some(o) => super::orders::order_cell(o, format!("roll at {}", super::orders::px(o.net, o.net_is_estimate)), None),
+                        None => Cell::N,
+                    },
                 },
                 Cell::F(r.ror),
             ]);
@@ -1417,6 +1423,21 @@ pub fn closer(a: &crate::analysis::Analysis, legs: &[(String, f64)], basis: f64,
         }
     };
     (id, refs.to_string(), fill)
+}
+
+/// An open limit roll order for held legs `held` (symbol -> contracts, signed): it closes every one of them in full and
+/// opens other contracts.
+fn roll_order_of<'o>(held: &BTreeMap<String, f64>, orders: &'o [O::PendingOrder]) -> Option<&'o O::PendingOrder> {
+    let held: Vec<(&String, f64)> = held.iter().filter(|(_, q)| q.abs() > 1e-9).map(|(s, q)| (s, *q)).collect();
+    if held.is_empty() {
+        return None;
+    }
+    orders.iter().find(|o| {
+        o.order_type == "limit"
+            && o.legs.iter().any(|l| l.intent == "open")
+            && held.iter().all(|(s, q)| o.legs.iter().any(|l| &l.symbol == *s && l.intent == "close" && (l.ratio * o.units + q).abs() < 1e-9))
+            && o.legs.iter().all(|l| l.intent == "open" || held.iter().any(|(s, _)| *s == &l.symbol))
+    })
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
