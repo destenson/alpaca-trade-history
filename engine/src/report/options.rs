@@ -888,7 +888,15 @@ impl<'a> Report<'a> {
                 }
                 for (l, basis, xs, now, what) in cands {
                     let (id, _, fill) = closer(a, &l, basis, f64::NAN, &orders, "0");
-                    let Some((pnl, net)) = fill else { continue };
+                    let Some((pnl, net)) = fill else {
+                        if let Some((id, line)) = roll_line(&l, &orders, &what, &whole.x) {
+                            if !seen.contains(&id) {
+                                seen.push(id);
+                                lines.push(line);
+                            }
+                        }
+                        continue;
+                    };
                     if seen.contains(&id) {
                         continue;
                     }
@@ -911,7 +919,7 @@ impl<'a> Report<'a> {
                 .f("Unrealized", super::fm(true, 2))
                 .f("P&L at natural", super::fm(true, 2))
                 .f("P&L at model", super::fm(true, 2))
-                .f("P&L if filled", super::fm(true, 2))
+                .f("P&L if filled", { let m = super::fm(true, 2); move |c: &Cell| match c { Cell::Order(t, _, _) => t.clone(), _ => m(c) } })
                 .f("Max gain", super::flim())
                 .f("Max loss", super::flim_loss())
                 .f("Δ sh", super::fnum(1))
@@ -940,7 +948,7 @@ impl<'a> Report<'a> {
                                 v["profit"] = json!(true);
                                 Cell::OrderF(pnl, id, v.to_string())
                             }
-                            _ => Cell::N,
+                            _ => roll_cell(&l, &orders).unwrap_or(Cell::N),
                         },
                         None => Cell::N,
                     },
@@ -1060,6 +1068,9 @@ impl<'a> Report<'a> {
                         if let Some(p) = fills_here(&grp.curve_x, &today_y, pnl, und, &price) {
                             points.push(p);
                         }
+                    } else if let Some(c) = roll_cell(&l, &orders) {
+                        close_cell = c;
+                        lines.extend(roll_line(&l, &orders, "", &grp.curve_x).map(|x| x.1));
                     }
                 }
                 let fig = self.payoff(&fid, json!({"x": jraw(&grp.curve_x), "lines": lines, "points": points, "mark": mark, "spot": jf(spot), "spotText": format!("spot ${}", util::commas(spot, 2)),
@@ -1071,7 +1082,7 @@ impl<'a> Report<'a> {
                     .f("Unrealized", super::fm(true, 2))
                     .f("P&L at natural", super::fm(true, 2))
                     .f("P&L at model", super::fm(true, 2))
-                    .f("P&L if filled", super::fm(true, 2))
+                    .f("P&L if filled", { let m = super::fm(true, 2); move |c: &Cell| match c { Cell::Order(t, _, _) => t.clone(), _ => m(c) } })
                     .f("Max gain", super::flim())
                     .f("Max loss", super::flim_loss())
                     .f("Δ sh", super::fnum(1))
@@ -1423,6 +1434,23 @@ pub fn closer(a: &crate::analysis::Analysis, legs: &[(String, f64)], basis: f64,
         }
     };
     (id, refs.to_string(), fill)
+}
+
+/// The P&L if filled cell of an open roll order for legs `l` (see `roll_order_of`): "roll at" its limit, opening the order popup
+fn roll_cell(l: &[(String, f64)], orders: &[O::PendingOrder]) -> Option<Cell> {
+    let held: BTreeMap<String, f64> = l.iter().cloned().collect();
+    roll_order_of(&held, orders).map(|o| super::orders::order_cell(o, format!("roll at {}", super::orders::px(o.net, o.net_is_estimate)), None))
+}
+
+/// A payoff chart's legend entry for an open roll order for legs `l`, with the order's id: no line (what closing them makes isn't known before the
+/// fill), its limit and what it opens; over `xs`, so the unified hover lists it
+fn roll_line(l: &[(String, f64)], orders: &[O::PendingOrder], what: &str, xs: &[f64]) -> Option<(String, Value)> {
+    let held: BTreeMap<String, f64> = l.iter().cloned().collect();
+    let o = roll_order_of(&held, orders)?;
+    let opens = o.legs.iter().filter(|x| x.intent == "open").map(|x| format!("{}{} {}", if x.ratio > 0.0 { "+" } else { "−" }, util::g((x.ratio * o.units).abs()), super::leg(&x.symbol))).collect::<Vec<_>>().join(", ");
+    let what = if what.is_empty() { String::new() } else { format!(" ({})", what) };
+    Some((o.id.clone(), json!({"kind": "close", "name": format!("Roll order{} at {}: closes these legs and opens {}", what, super::orders::px(o.net, o.net_is_estimate), opens),
+        "y": xs.iter().map(|_| Value::Null).collect::<Vec<_>>(), "tag": "roll order"})))
 }
 
 /// An open limit roll order for held legs `held` (symbol -> contracts, signed): it closes every one of them in full and
