@@ -10,7 +10,7 @@ const REPO = 'https://github.com/destenson/alpaca-trade-history';
 const VERSION = (location.pathname.includes('/dev/') ? 'dev ' : '') + (new URL(import.meta.url).searchParams.get('v') || 'local');
 const dlg = $('repDlg'), ring = $('repRing');
 const clean = (s) => (s || '').replace(/[📈▲▼▾▸✎]/gu, '').replace(/\s+/g, ' ').trim();
-const own = (el) => { const c = el.cloneNode(true); c.querySelectorAll('button, select, input, svg').forEach((x) => x.remove()); return clean(c.textContent); };
+const own = (el) => { const c = el.cloneNode(true); c.querySelectorAll('button, select, input, svg, .xbadge').forEach((x) => x.remove()); return clean(c.textContent); };
 // words quoted from the page: shortened, and with dollar amounts left out
 const quote = (s) => { s = clean(s).replace(/[−-]?\$\s?[\d,.]+/g, '$…'); return s ? '“' + (s.length > 50 ? s.slice(0, 48).trimEnd() + '…' : s) + '”' : ''; };
 // a row goes by its first cell with words in it (the first column may be just a number)
@@ -22,6 +22,13 @@ const nameOf = (el) => {
   if (el.matches('select, input, textarea')) return clean(el.getAttribute('aria-label') || (el.labels?.[0] && own(el.labels[0])) || el.placeholder || el.title);
   return el.matches('label') ? own(el) : el.textContent;
 };
+
+// which one it is, when the same card shows several controls with the same name
+function nth(t, card) {
+  if (!t.matches('button, a, select, input, textarea')) return '';
+  const name = clean(nameOf(t)), same = [...card.querySelectorAll(t.tagName)].filter((x) => x.offsetParent && clean(nameOf(x)) === name);
+  return same.length > 1 ? ` (${same.indexOf(t) + 1} of ${same.length})` : '';
+}
 
 // the part of a chart at a point: Plotly covers its drawing with one drag layer, so look underneath it
 function chartPart(plot, x, y) {
@@ -77,7 +84,9 @@ function describe(x, y) {
     const part = t.closest('.tl') ? 'title' : t.closest('.tv') ? 'number' : t.closest('.td') ? 'small print' : '';
     return done(t, [clean(card.querySelector('.tl')?.textContent) + ' tile', part]);
   }
-  const title = card.matches('#strat, #bt') ? '' : own(card.querySelector(':scope > summary, h3, .sliveh b, .sgname') || document.createElement('i')) || quote(own(card)) || 'Card';
+  const named = card.matches('#strat, #bt') ? '' : own(card.querySelector(':scope > summary, h3, .sliveh b, .sgname') || document.createElement('i')) || quote(own(card)) || 'Card';
+  // the builder is headed by its strategy's name alone, which a position or an order can share
+  const title = card.matches('.sbody') ? `Strategy builder › ${named}` : named;
   if (plot) {
     const c = chartPart(plot, x, y);
     return done(c ? c.el : plot, [title, 'chart', c && c.name]);
@@ -87,7 +96,10 @@ function describe(x, y) {
     const inner = t !== cell && !t.matches('b, .cur, .legs') ? kindOf(t) : '';
     return done(inner ? t : cell, [title, inner && inner !== 'text' ? inner : ''], { col: clean(table.tHead?.rows[0]?.cells[cell.cellIndex]?.textContent), row: cell.matches('td') ? rowName(cell.parentElement) : '' });
   }
-  return done(t, [title, piece(card)]);
+  // the explorer's lists of open positions and open orders: which one, without its quantity
+  const li = card.matches('.sorders') && t.closest('li');
+  if (li) return done(t, [title, piece(li)], { row: own(li.querySelector('b') || li).replace(/ · ×[\d,.]+/, '') });
+  return done(t, [title, piece(card) + nth(t, card)]);
 }
 const short = (d) => [d.tab, ...d.path, d.whole && 'whole tab', d.col && d.col + ' column', d.row && d.row + ' row'].filter(Boolean).join(' › ');
 
