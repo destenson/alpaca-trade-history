@@ -2637,7 +2637,8 @@ function openOrderDialog(d, place = false) {
   ordCur.bases = Array.isArray(ref.bases) && ref.bases.length === qty ? ref.bases : null;
   ordCur.value = num(ref.target) !== null && basis !== null ? basis + ref.target : null;       // what all of it is worth now
   $('ordProfitRow').hidden = ordCur.basis === null;
-  // stock closing orders can carry a stop-loss: an OCO (take-profit limit + stop) — Alpaca has no OCO for options
+  // a new stock closing order can carry a stop-loss: an OCO (take-profit limit + stop) — Alpaca has no OCO for options.
+  // An open plain order isn't offered one; an open OCO shows its stop, to change it
   const isOco = o.order_class === 'oco';
   const stopLeg = isOco ? (o.legs || []).find((l) => l.stop_price != null) : null;
   ordCur.isOco = isOco;
@@ -2645,7 +2646,7 @@ function openOrderDialog(d, place = false) {
   if (ordCur.swap) $('ordMode').hidden = true;
   ordCur.stopLeg = stopLeg;
   ordCur.ocoOk = !mleg && ordCur.mult === 1 && o.type === 'limit' && Number.isInteger(+o.qty) &&
-    (isOco || ordCur.basis !== null || /_to_close$/.test(o.position_intent || ''));
+    (isOco || (place && (ordCur.basis !== null || /_to_close$/.test(o.position_intent || ''))));
   $('ordSlRow').hidden = !ordCur.ocoOk;
   $('ordSlOn').checked = isOco; $('ordSlOn').disabled = isOco;
   $('ordSl').value = stopLeg ? (+stopLeg.stop_price).toString() : '';
@@ -2962,9 +2963,7 @@ $('ordGo').addEventListener('click', async () => {
     }
     c.tp = tp ? tp.pct : null;
     c.tpChanged = !!c.tpOk && c.tp !== c.tp0;
-    // turning a plain order into an OCO: cancel it and place the OCO (Alpaca can't convert in place)
-    c.convert = !!sl && !c.isOco && !c.place;
-    c.recreate = c.recreate0 || c.convert || tifRecreate(c) || qtyRecreate(c);
+    c.recreate = c.recreate0 || tifRecreate(c) || qtyRecreate(c);
     // only the take-profit changed: it is saved in this browser, and nothing is sent to Alpaca
     c.tpOnly = nl === c.lim && !c.place && !c.swap && !slChanged && !c.tifChanged && !c.qtyChanged && c.tpChanged;
     if (c.tpOnly) {
@@ -3048,9 +3047,6 @@ $('ordGo').addEventListener('click', async () => {
     const units = c.mult === 1 ? c.qty + ' sh' : c.qty + ' × 100';
     $('ordConfirm').textContent = (c.buyNew
       ? `Buy ${c.qty} ${c.order.symbol} with a ${T} limit at ${money2(nl)} (about ${money2(nl * c.qty)} if it fills, before fees).` + tifNote
-      : c.convert
-      ? `Cancel this order, then place a ${T} OCO for ${c.qtyChanged ? '' : 'the same '}${c.qty} sh: take-profit ${money2(nl)}${slTxt}. ` +
-        'Two separate steps: if Alpaca rejects the OCO, the original order is placed again.'
       : c.closing && c.conflicts?.length
       ? `Cancel your open ${c.conflicts.length === 1 ? 'order' : 'orders'} (${c.conflicts.map((x) => `${legText(x)}, quantity ${x.qty}, at ${dc(swapLim(x), true)}`).join('; ')}), ` +
         `then place a new ${T} closing order for these legs at ${dc(nl, c.mleg)} (${units}: ${sideTot} if it fills, before fees). ` +
@@ -3249,7 +3245,7 @@ $('ordGo').addEventListener('click', async () => {
       await afterOrderChange(`· ${c.und}: open closing ${c.conflicts.length === 1 ? 'order' : 'orders'} cancelled and the ${c.roll ? 'roll order' : 'new closing order'} placed at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
       return;
     }
-    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.convert ? ' as an OCO' : c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}${c.noExt && !c.sl ? ' with extended hours' : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
+    await afterOrderChange(`· ${c.und} order ${c.swap ? 'replaced by the changed order' : `${inPlaceRefused ? 'couldn\'t be changed in place, so it was ' : ''}cancelled and placed again${c.tifChanged ? ` as ${c.tif.toUpperCase()}` : ''}${c.noExt && !c.sl ? ' with extended hours' : ''}`} at ${dc(nl, c.mleg)} (Alpaca status: ${res?.status || 'sent'}${st === 'pending_cancel' ? '; the old order\'s cancel is pending until the open' : ''})`);
   } catch (e) {
     if (e.network) {
       await stuck(`The old order was cancelled, and the new one may or may not have reached Alpaca (${e.message}). Check the open orders before placing it again.`);
