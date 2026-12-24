@@ -2263,6 +2263,8 @@ export function initStrategies(loadScript, acct) {
     editingBanner();
     renderOrders(false); renderPositions(false);
     update();
+    // the builder is far below the positions list: Roll… brings it into view, where the roll is set up
+    if (mode === 'roll') $('sEditing').scrollIntoView({ block: 'center' });
     const exps = [...$('sExp').options].map((o) => o.value), next = exps[exps.indexOf(exp) + 1];
     if (mode === 'roll' && exps.includes(exp) && next) { st.exp = next; $('sExp').value = next; await loadExp(false); }
   }
@@ -2695,8 +2697,9 @@ export function initStrategies(loadScript, acct) {
     for (const l of st.posx.legs) {
       if (l.t === 'S') continue;
       const now = st.quotes[l.symbol] || {}, q = { ...(st.rollQ?.[l.symbol] || {}) };
-      if (now.bid != null && now.ask != null) Object.assign(q, { bid: now.bid, ask: now.ask });
-      if (q.bid == null || q.ask == null) return null;
+      if (now.ask != null) Object.assign(q, { bid: now.bid, ask: now.ask });
+      if (q.ask == null) return null;
+      if (q.bid == null) q.bid = 0;          // no bid (a contract about to expire worthless): it sells for nothing
       const p = kind === 'natural' ? (l.n > 0 ? q.bid : q.ask) : kind === 'model' ? modelPx(q) || (q.bid + q.ask) / 2 : (q.bid + q.ask) / 2;
       v += l.n * p * 100;
     }
@@ -3176,13 +3179,14 @@ export function initStrategies(loadScript, acct) {
     // price per order unit (debit positive): closing at the quotes plus opening at your limit / mid / natural
     const qt = (sym) => st.quotes[sym] || {};
     const closeAt = (how) => old.reduce((a, l) => {
-      const b = qt(l.symbol);
-      if (a === null || b.bid == null || b.ask == null) return null;
+      const b = { ...qt(l.symbol) };
+      if (a === null || b.ask == null) return null;
+      if (b.bid == null) b.bid = 0;          // no bid (a contract about to expire worthless): it sells for nothing
       const p = how === 'mid' ? (b.bid + b.ask) / 2 : (l.n > 0 ? b.bid : b.ask);
       return a - l.n * p;
     }, 0);
     const cm = closeAt('mid'), cn = closeAt('nat');
-    if (cm === null) { status('No live bid and ask for the position\'s contracts: refresh quotes and try again.', true); return; }
+    if (cm === null) { status('No live ask for the position\'s contracts: refresh quotes and try again.', true); return; }
     const per = (closeAmt, openNet) => (closeAmt + openNet * st.qty) / q;
     const pay = analyze(neu.map((l) => ({ t: l.t, q: l.r * st.qty, strike: l.strike, cost: 0 })));
     acct.roll(order, {
