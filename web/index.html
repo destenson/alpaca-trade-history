@@ -251,12 +251,6 @@ try { const t = localStorage.getItem('alpaca-analyzer.theme'); if (t === 'light'
     <label>Profit if filled ($, vs. cost basis)<input id="ordProfit" type="number" step="1" inputmode="decimal" autocomplete="off"></label>
     <span id="ordProfitNote" class="muted"></span>
   </div>
-  <div class="ordrow" id="ordSlRow" hidden>
-    <label class="check slon"><input type="checkbox" id="ordSlOn"> Stop-loss (OCO)</label>
-    <label>Stop price<input id="ordSl" type="number" step="0.01" min="0" inputmode="decimal" autocomplete="off"></label>
-    <label>Stop limit (optional)<input id="ordSlLim" type="number" step="0.01" min="0" inputmode="decimal" autocomplete="off"></label>
-  </div>
-  <p id="ordSlNote" class="muted" hidden></p>
   <div class="ordrow" id="ordTpRow" hidden>
     <label class="check slon"><input type="checkbox" id="ordTpOn"> Take-profit when filled</label>
     <label>Profit (% of premium)<input id="ordTp" type="number" step="1" min="1" inputmode="decimal" autocomplete="off"></label>
